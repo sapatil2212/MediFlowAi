@@ -84,9 +84,16 @@ import {
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 import {
+  buildPrescriptionPdf,
+  loadLogoForPdf,
+  recoverRxDetails,
+  type RxDetails,
+} from "../../lib/prescription-pdf";
+import {
   getCurrentUserServerFn,
   logoutServerFn,
   getClinicProfileServerFn,
+  uploadClinicLogoServerFn,
   updateProfileServerFn,
   updatePasswordServerFn,
   sendEmailChangeOtpServerFn,
@@ -1410,6 +1417,7 @@ function MedicalDashboardPage() {
       instructions: string;
     }>;
     advice?: string;
+    labTests?: Array<{ name: string; instructions?: string }>;
   } | null>(null);
 
   // Vitals states
@@ -1619,6 +1627,32 @@ function MedicalDashboardPage() {
   useEffect(() => {
     if (user) fetchMySubscription();
   }, [user, fetchMySubscription]);
+
+  // Letterhead details for prescriptions (Settings > Clinic Profile).
+  const [clinicLetterhead, setClinicLetterhead] = useState<{
+    address: string;
+    phone: string;
+    email: string;
+    logoUrl: string | null;
+  }>({ address: "", phone: "", email: "", logoUrl: null });
+  useEffect(() => {
+    if (!user?.tenantId) return;
+    let cancelled = false;
+    getClinicProfileServerFn()
+      .then((p: any) => {
+        if (cancelled || !p) return;
+        setClinicLetterhead({
+          address: String(p.address || "").trim(),
+          phone: String(p.phone || "").trim(),
+          email: String(p.email || "").trim(),
+          logoUrl: p.logoUrl || null,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.tenantId]);
 
   // First-login welcome modal — shown once per browser after signup/first login.
   const [showWelcomeModal, setShowWelcomeModal] = useState(false);
@@ -2626,6 +2660,14 @@ function MedicalDashboardPage() {
   const [profileSuccess, setProfileSuccess] = useState("");
   const [profileError, setProfileError] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
+  // Clinic information (address / public email) and logo
+  const [profileEmail, setProfileEmail] = useState("");
+  const [profileAddress, setProfileAddress] = useState("");
+  const [clinicLogoUrl, setClinicLogoUrl] = useState<string | null>(null);
+  const [logoPreview, setLogoPreview] = useState<string | null>(null);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [logoError, setLogoError] = useState("");
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
   // Profile photo upload
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
@@ -2974,11 +3016,19 @@ function MedicalDashboardPage() {
           name: profileName,
           phone: profilePhone,
           clinicName: profileClinic,
-          practiceSize: profilePracticeSize,
+          practiceSize: profilePracticeSize || "Solo Practice",
+          email: profileEmail.trim(),
+          address: profileAddress.trim(),
         },
       });
       if (res.success) {
         setProfileSuccess("Clinic profile updated successfully!");
+        setClinicLetterhead((prev) => ({
+          ...prev,
+          address: profileAddress.trim(),
+          phone: profilePhone.trim(),
+          email: profileEmail.trim(),
+        }));
         setUser((prev) =>
           prev
             ? {
@@ -3394,6 +3444,9 @@ function MedicalDashboardPage() {
               setProfileName(res.clinicianName || "");
               setProfilePhone(res.phone || "");
               setProfilePracticeSize(res.practiceSize || "");
+              setProfileEmail((res as any).email || "");
+              setProfileAddress((res as any).address || "");
+              setClinicLogoUrl((res as any).logoUrl || null);
             } else {
               // If there's no data in database, show empty/blank
               setProfileClinic("");
@@ -4441,6 +4494,7 @@ function MedicalDashboardPage() {
           diagnosis: res.diagnosis,
           medications: res.medications,
           advice: res.advice,
+          labTests: (res as any).labTests || [],
         });
         showToast("success", "Clinical audio parsed and analyzed by Gemini AI!");
       }
@@ -4466,6 +4520,11 @@ function MedicalDashboardPage() {
     }
     if (voiceRxResult.medications) {
       setPrescriptionMedications(voiceRxResult.medications);
+    }
+    if (voiceRxResult.labTests && voiceRxResult.labTests.length > 0) {
+      setConsultationLabTests(
+        voiceRxResult.labTests.map((t) => ({ name: t.name, instructions: t.instructions || "" })),
+      );
     }
 
     setIsVoiceRxModalOpen(false);
@@ -4494,6 +4553,15 @@ function MedicalDashboardPage() {
         setConsultationDiagnosis(res.diagnosis || "");
         setPrescriptionMedications(res.medications || []);
         setConsultationAdvice(res.advice || "");
+        const aiTests = ((res as any).labTests || []) as Array<{
+          name: string;
+          instructions?: string;
+        }>;
+        if (aiTests.length > 0) {
+          setConsultationLabTests(
+            aiTests.map((t) => ({ name: t.name, instructions: t.instructions || "" })),
+          );
+        }
         showToast("success", "Clinical prescription populated successfully by Gemini AI!");
       }
     } catch (e: any) {
@@ -4577,6 +4645,8 @@ function MedicalDashboardPage() {
             patientId: targetId,
             medications: prescriptionMedications,
             notes: consultationAdvice,
+            // Everything else the PDF prints, so a past prescription re-exports in full.
+            details: buildRxDetails(),
           },
         });
       }
@@ -4694,471 +4764,138 @@ function MedicalDashboardPage() {
     notes?: string | null;
     createdAt?: string | Date | null;
     patient?: { name?: string; patientNo?: string; phone?: string; email?: string } | null;
+    /** Consultation snapshot saved with the prescription (rebuilt for older rows). */
+    details?: RxDetails | null;
+  };
+
+  /** Doctor + department of a visit, filled from the directory when missing. */
+  const withDoctorInfo = (details: RxDetails): RxDetails => {
+    const visit = { ...(details.visit || {}) };
+    const doc =
+      (visit.doctorId && doctors.find((x) => x.id === visit.doctorId)) ||
+      (visit.doctorName &&
+        doctors.find(
+          (x) => String(x.name).trim().toLowerCase() === visit.doctorName!.trim().toLowerCase(),
+        )) ||
+      null;
+    if (doc) {
+      visit.doctorName = visit.doctorName || doc.name;
+      visit.doctorQualifications = visit.doctorQualifications || doc.qualifications || "";
+      visit.departmentName =
+        visit.departmentName ||
+        doc.departmentName ||
+        departments.find((x) => x.id === doc.departmentId)?.name ||
+        "";
+    }
+    return { ...details, visit };
+  };
+
+  /** Snapshot of the consultation currently open in the form. */
+  const buildRxDetails = (): RxDetails => {
+    const apt = selectedAptForConsultation;
+    return withDoctorInfo({
+      visit: {
+        doctorId: apt?.doctorId || "",
+        doctorName: apt?.doctorName || "",
+        departmentName: apt?.departmentName || "",
+        doctorQualifications: apt?.doctorQualifications || "",
+        tokenNo: apt?.tokenNo ?? null,
+        timeSlot: apt?.timeSlot || "",
+        dateTime: apt?.dateTime
+          ? typeof apt.dateTime === "string"
+            ? apt.dateTime
+            : new Date(apt.dateTime).toISOString()
+          : "",
+        reason: apt?.reason || "",
+        appointmentType: apt?.appointmentType || "",
+        consultationMode: apt?.consultationMode || "",
+      },
+      vitals: {
+        bp: vitalBP,
+        pulse: vitalPulse,
+        temp: vitalTemp,
+        spo2: vitalSpO2,
+        resp: vitalRespRate,
+        weight: vitalWeight,
+        height: vitalHeight,
+      },
+      chiefComplaint: consultationChiefComplaint,
+      diagnosis: consultationDiagnosis,
+      labTests: consultationLabTests
+        .filter((t) => String(t.name || "").trim())
+        .map((t) => ({ name: t.name.trim(), instructions: (t.instructions || "").trim() })),
+      referrals: consultationReferrals.map((r) => ({
+        department: departments.find((d) => d.id === r.departmentId)?.name || r.departmentId || "",
+        doctor: (r.doctorId && doctors.find((d) => d.id === r.doctorId)?.name) || "",
+        notes: r.notes || "",
+      })),
+      followUpDate: consultationFollowUpDate,
+      followUpNotes: consultationFollowUpNotes,
+      fee: Number(consultationFee) || 0,
+    });
   };
 
   /**
-   * Exports the prescription as a PDF. Called with no argument it renders the
-   * prescription currently open in the consultation form; passed a stored record
-   * it renders that one instead. A stored record only holds its medications and
-   * advice, so the live-only clinical sections (vitals, complaint, diagnosis,
-   * labs, follow-up) are omitted rather than printed with stale form values.
+   * Exports the prescription as a PDF. With no argument it renders the
+   * consultation open in the form; passed a stored record it renders that one
+   * from the snapshot saved with it (or rebuilt from the same-day SOAP note and
+   * appointment for prescriptions saved before snapshots existed).
    */
-  const handleDownloadPrescriptionPDF = (override?: StoredRxExport) => {
+  const handleDownloadPrescriptionPDF = async (override?: StoredRxExport) => {
     try {
+      const logo = await loadLogoForPdf(clinicLetterhead.logoUrl);
       const isStored = !!override;
-      const meds = override ? override.medications || [] : prescriptionMedications;
-      const adviceText = override ? override.notes || "" : consultationAdvice;
-      const apt = isStored ? null : selectedAptForConsultation;
+      const details = withDoctorInfo(override ? override.details || {} : buildRxDetails());
+      const visit = details.visit || {};
 
-      const doc = new jsPDF({ unit: "mm", format: "a4" });
-      const pageW = doc.internal.pageSize.getWidth();
-      const pageH = doc.internal.pageSize.getHeight();
-      const L = 14;
-      const R = pageW - 14;
-      const W = R - L;
-      const FOOTER_SPACE = 22;
-
-      // ── Who / where ─────────────────────────────────────────────
-      const clinicName = user?.clinicName || "BookMyTime Medical Center";
-      const visitDoctor = apt?.doctorId ? doctors.find((d) => d.id === apt.doctorId) : null;
-      const doctorName = apt?.doctorName || visitDoctor?.name || user?.name || "";
-      const doctorQualifications =
-        visitDoctor?.qualifications || (user as any)?.qualifications || "";
-      const departmentName =
-        visitDoctor?.departmentName ||
-        departments.find((d) => d.id === visitDoctor?.departmentId)?.name ||
-        "";
-      const isBranchUser = (user as any)?.role === "location";
-      const branchName = isBranchUser ? (user as any)?.locationName || "" : "Main Branch";
-      const branchAddress = isBranchUser ? (user as any)?.locationAddress || "" : "";
-      const clinicPhone = (user as any)?.phone || "";
-      const clinicEmail = (user as any)?.email || "";
-
-      // ── Patient & visit ─────────────────────────────────────────
       const targetPatient: any =
         override?.patient ||
         patientsList.find((p) => p.id === (selectedPatient?.id || scribePatientId)) ||
         selectedPatient;
+      const apt = isStored ? null : selectedAptForConsultation;
       const patientName = targetPatient?.name || apt?.name || "N/A";
-      const patientID = targetPatient?.patientNo || apt?.patientId || "-";
-      const patientPhone = targetPatient?.phone || apt?.phone || "-";
-      const ageGender = [
-        targetPatient?.age ? `${targetPatient.age} yrs` : "",
-        targetPatient?.gender || "",
-      ]
-        .filter(Boolean)
-        .join(" / ");
-      const issuedOn = isStored
-        ? override?.createdAt
+      const issuedOn = visit.dateTime
+        ? new Date(visit.dateTime)
+        : override?.createdAt
           ? new Date(override.createdAt)
-          : new Date()
-        : apt?.dateTime
-          ? new Date(apt.dateTime)
           : new Date();
-      const fmtDate = (d: Date) =>
-        d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
-      const visitTime = isStored
-        ? issuedOn.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })
-        : apt?.timeSlot || "-";
-      const token = apt?.tokenNo ? `#${apt.tokenNo}` : "-";
-      const visitType = isStored
-        ? "Chart record"
-        : apt?.consultationMode === "video"
-          ? "Video consultation"
-          : apt?.appointmentType || "OPD";
-      const rxNo = `RX-${issuedOn.getFullYear()}${String(issuedOn.getMonth() + 1).padStart(2, "0")}${String(issuedOn.getDate()).padStart(2, "0")}-${String(apt?.tokenNo ?? override?.rxId?.slice(0, 4) ?? "0").toUpperCase()}`;
 
-      // ── Palette & helpers ───────────────────────────────────────
-      const accent: [number, number, number] = [12, 114, 114];
-      const accentSoft: [number, number, number] = [232, 244, 244];
-      const ink: [number, number, number] = [30, 35, 40];
-      const muted: [number, number, number] = [105, 113, 121];
-      const hairline: [number, number, number] = [214, 220, 226];
-      const zebra: [number, number, number] = [248, 250, 251];
-      const setColor = (c: [number, number, number]) => doc.setTextColor(c[0], c[1], c[2]);
-
-      let y = 0;
-      const ensureSpace = (needed: number) => {
-        if (y + needed > pageH - FOOTER_SPACE) {
-          doc.addPage();
-          y = 18;
-        }
-      };
-      const lastY = (fallback: number) => (doc as any).lastAutoTable?.finalY ?? fallback;
-
-      // Section heading: accent bar + title.
-      const section = (title: string) => {
-        ensureSpace(16);
-        doc.setFillColor(accent[0], accent[1], accent[2]);
-        doc.rect(L, y - 3.6, 1.2, 4.6, "F");
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(9.5);
-        setColor(accent);
-        doc.text(title.toUpperCase(), L + 3, y);
-        y += 3;
-      };
-
-      const baseTable = {
-        theme: "grid" as const,
-        margin: { left: L, right: pageW - R, bottom: FOOTER_SPACE, top: 18 },
-        styles: {
-          fontSize: 8.5,
-          cellPadding: 2.2,
-          textColor: ink as any,
-          lineColor: hairline as any,
-          lineWidth: 0.2,
-          valign: "middle" as const,
+      // A branch login prints its own branch; everyone else prints the main
+      // branch with the address saved in Settings > Clinic Profile.
+      const isBranchUser = (user as any)?.role === "location";
+      const doc = buildPrescriptionPdf({
+        clinic: {
+          name: user?.clinicName || "BookMyTime Medical Center",
+          branchName: isBranchUser ? (user as any)?.locationName || "Branch" : "Main Branch",
+          branchAddress: isBranchUser
+            ? (user as any)?.locationAddress || ""
+            : clinicLetterhead.address || "",
+          phone: clinicLetterhead.phone || (user as any)?.phone || "",
+          email: clinicLetterhead.email || (user as any)?.email || "",
+          logo,
         },
-        headStyles: {
-          fillColor: accent as any,
-          textColor: [255, 255, 255] as any,
-          fontStyle: "bold" as const,
-          fontSize: 8,
+        patient: {
+          name: patientName,
+          id: String(targetPatient?.patientNo || apt?.patientId || "-"),
+          phone: String(targetPatient?.phone || apt?.phone || "-"),
+          ageGender: [
+            targetPatient?.age ? `${targetPatient.age} yrs` : "",
+            targetPatient?.gender && targetPatient.gender !== "Not specified"
+              ? targetPatient.gender
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" / "),
         },
-        alternateRowStyles: { fillColor: zebra as any },
-      };
+        issuedOn,
+        rxId: override?.rxId,
+        details,
+        medications: override ? override.medications || [] : prescriptionMedications,
+        advice: override ? override.notes || "" : consultationAdvice,
+        fallbackDoctorName: user?.name || "",
+      });
 
-      // Key/value grid (2 pairs per row) with shaded labels.
-      const infoGrid = (pairs: [string, string][]) => {
-        const body: string[][] = [];
-        for (let i = 0; i < pairs.length; i += 2) {
-          const a = pairs[i];
-          const b = pairs[i + 1] ?? ["", ""];
-          body.push([a[0], a[1] || "-", b[0], b[0] ? b[1] || "-" : ""]);
-        }
-        autoTable(doc, {
-          ...baseTable,
-          startY: y,
-          body,
-          alternateRowStyles: undefined,
-          columnStyles: {
-            0: {
-              fontStyle: "bold",
-              fillColor: accentSoft as any,
-              textColor: muted as any,
-              cellWidth: 30,
-            },
-            1: { cellWidth: W / 2 - 30 },
-            2: {
-              fontStyle: "bold",
-              fillColor: accentSoft as any,
-              textColor: muted as any,
-              cellWidth: 30,
-            },
-            3: { cellWidth: W / 2 - 30 },
-          },
-        });
-        y = lastY(y) + 7;
-      };
-
-      const textBlock = (text: string) => {
-        autoTable(doc, {
-          ...baseTable,
-          startY: y,
-          body: [[text]],
-          alternateRowStyles: undefined,
-          styles: { ...baseTable.styles, fontSize: 9.5, cellPadding: 3 },
-        });
-        y = lastY(y) + 7;
-      };
-
-      // ── Letterhead ──────────────────────────────────────────────
-      doc.setFillColor(accent[0], accent[1], accent[2]);
-      doc.rect(0, 0, pageW, 3, "F");
-
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(17);
-      setColor(accent);
-      doc.text(clinicName, L, 15);
-
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(8.5);
-      setColor(muted);
-      let hy = 20.5;
-      const headLines = [
-        branchName,
-        branchAddress,
-        [clinicPhone && `Tel: ${clinicPhone}`, clinicEmail && clinicEmail]
-          .filter(Boolean)
-          .join("   |   "),
-      ].filter(Boolean);
-      for (const line of headLines) {
-        const wrapped: string[] = doc.splitTextToSize(line, W * 0.58);
-        doc.text(wrapped, L, hy);
-        hy += wrapped.length * 4;
-      }
-
-      if (doctorName) {
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(12);
-        setColor(ink);
-        doc.text(doctorName, R, 15, { align: "right" });
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(8.5);
-        setColor(muted);
-        let dy = 20.5;
-        for (const line of [doctorQualifications, departmentName].filter(Boolean)) {
-          const wrapped: string[] = doc.splitTextToSize(line, W * 0.4);
-          doc.text(wrapped, R, dy, { align: "right" });
-          dy += wrapped.length * 4;
-        }
-        hy = Math.max(hy, dy);
-      }
-
-      y = Math.max(hy, 28) + 1;
-      doc.setDrawColor(accent[0], accent[1], accent[2]);
-      doc.setLineWidth(0.6);
-      doc.line(L, y, R, y);
-
-      // Title bar
-      y += 7;
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(12);
-      setColor(ink);
-      doc.text("PRESCRIPTION", L, y);
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(8.5);
-      setColor(muted);
-      doc.text(`${rxNo}   |   ${fmtDate(issuedOn)}`, R, y, { align: "right" });
-      y += 6;
-
-      // ── Patient & visit details ─────────────────────────────────
-      section("Patient & visit details");
-      infoGrid([
-        ["Patient name", patientName],
-        ["Patient ID", String(patientID)],
-        ["Age / Gender", ageGender],
-        ["Phone", String(patientPhone)],
-        ["Visit date", fmtDate(issuedOn)],
-        ["Time slot", visitTime],
-        ["Token", token],
-        ["Visit type", visitType],
-        ["Doctor", doctorName],
-        ["Department", departmentName],
-        ["Branch", branchName],
-        ["Reason", apt?.reason || ""],
-      ]);
-
-      if (!isStored) {
-        // ── Vitals ────────────────────────────────────────────────
-        const vitals: [string, string, string][] = [
-          ["Blood pressure", vitalBP, "mmHg"],
-          ["Pulse", vitalPulse, "bpm"],
-          ["Temperature", vitalTemp, "°F"],
-          ["SpO2", vitalSpO2, "%"],
-          ["Respiratory rate", vitalRespRate, "/min"],
-          ["Weight", vitalWeight, "kg"],
-          ["Height", vitalHeight, "cm"],
-        ].filter(([, v]) => v && String(v).trim()) as [string, string, string][];
-        const w = Number(vitalWeight);
-        const h = Number(vitalHeight) / 100;
-        if (w > 0 && h > 0) vitals.push(["BMI", (w / (h * h)).toFixed(1), "kg/m²"]);
-        if (vitals.length > 0) {
-          section("Vitals");
-          const perRow = 4;
-          const head = [] as string[];
-          const vals = [] as string[];
-          const rows: string[][] = [];
-          vitals.forEach(([label, value, unit], i) => {
-            head.push(label);
-            vals.push(`${value} ${unit}`);
-            if ((i + 1) % perRow === 0 || i === vitals.length - 1) {
-              while (head.length < perRow) {
-                head.push("");
-                vals.push("");
-              }
-              rows.push([...head], [...vals]);
-              head.length = 0;
-              vals.length = 0;
-            }
-          });
-          autoTable(doc, {
-            ...baseTable,
-            startY: y,
-            body: rows,
-            alternateRowStyles: undefined,
-            didParseCell: (cell: any) => {
-              if (cell.section !== "body") return;
-              if (cell.row.index % 2 === 0) {
-                cell.cell.styles.fontStyle = "bold";
-                cell.cell.styles.fontSize = 7.5;
-                cell.cell.styles.textColor = muted;
-                cell.cell.styles.fillColor = accentSoft;
-              } else {
-                cell.cell.styles.fontSize = 10;
-                cell.cell.styles.fontStyle = "bold";
-              }
-            },
-          } as any);
-          y = lastY(y) + 7;
-        }
-
-        // ── Clinical notes ───────────────────────────────────────
-        if (consultationChiefComplaint.trim()) {
-          section("Chief complaint");
-          textBlock(consultationChiefComplaint.trim());
-        }
-        if (consultationDiagnosis.trim()) {
-          section("Diagnosis");
-          textBlock(consultationDiagnosis.trim());
-        }
-      }
-
-      // ── Rx ────────────────────────────────────────────────────
-      section("Rx - Medications");
-      if (meds.length > 0) {
-        autoTable(doc, {
-          ...baseTable,
-          startY: y,
-          head: [["#", "Medicine", "Dosage", "Frequency", "Route", "Duration", "Instructions"]],
-          body: meds.map((m: any, i: number) => [
-            String(i + 1),
-            m.name || "",
-            m.dosage || "",
-            m.frequency || "",
-            m.route || "",
-            m.duration || "",
-            m.instructions || "",
-          ]),
-          columnStyles: {
-            0: { cellWidth: 8, halign: "center" },
-            1: { fontStyle: "bold", cellWidth: 40 },
-            6: { cellWidth: 46 },
-          },
-        });
-        y = lastY(y) + 7;
-      } else {
-        textBlock("No medicines prescribed.");
-      }
-
-      if (!isStored) {
-        // ── Investigations ───────────────────────────────────────
-        if (consultationLabTests.length > 0) {
-          section("Investigations advised");
-          autoTable(doc, {
-            ...baseTable,
-            startY: y,
-            head: [["#", "Test", "Instructions"]],
-            body: consultationLabTests.map((t, i) => [
-              String(i + 1),
-              t.name || "",
-              t.instructions || "-",
-            ]),
-            columnStyles: {
-              0: { cellWidth: 8, halign: "center" },
-              1: { fontStyle: "bold", cellWidth: 70 },
-            },
-          });
-          y = lastY(y) + 7;
-        }
-
-        // ── Referrals ────────────────────────────────────────────
-        if (consultationReferrals.length > 0) {
-          section("Referrals");
-          autoTable(doc, {
-            ...baseTable,
-            startY: y,
-            head: [["#", "Department", "Doctor", "Notes"]],
-            body: consultationReferrals.map((r, i) => [
-              String(i + 1),
-              departments.find((d) => d.id === r.departmentId)?.name || r.departmentId || "-",
-              (r.doctorId && doctors.find((d) => d.id === r.doctorId)?.name) || "-",
-              r.notes || "-",
-            ]),
-            columnStyles: { 0: { cellWidth: 8, halign: "center" } },
-          });
-          y = lastY(y) + 7;
-        }
-      }
-
-      // ── Advice ────────────────────────────────────────────────
-      if (adviceText.trim()) {
-        section("Advice & instructions");
-        textBlock(adviceText.trim());
-      }
-
-      // ── Follow-up & fee ──────────────────────────────────────
-      if (!isStored) {
-        const rows: [string, string][] = [];
-        if (consultationFollowUpDate) {
-          const [fy, fm, fd] = consultationFollowUpDate.split("-").map(Number);
-          rows.push([
-            "Follow-up on",
-            new Date(fy, (fm || 1) - 1, fd || 1).toLocaleDateString("en-GB", {
-              weekday: "short",
-              day: "2-digit",
-              month: "long",
-              year: "numeric",
-            }),
-          ]);
-          if (consultationFollowUpNotes.trim())
-            rows.push(["Follow-up notes", consultationFollowUpNotes.trim()]);
-        }
-        if (Number(consultationFee) > 0) {
-          rows.push(["Consultation fee", `Rs. ${Number(consultationFee).toLocaleString("en-IN")}`]);
-        }
-        if (rows.length > 0) {
-          section("Follow-up & billing");
-          autoTable(doc, {
-            ...baseTable,
-            startY: y,
-            body: rows,
-            alternateRowStyles: undefined,
-            columnStyles: {
-              0: {
-                fontStyle: "bold",
-                fillColor: accentSoft as any,
-                textColor: muted as any,
-                cellWidth: 40,
-              },
-            },
-          });
-          y = lastY(y) + 7;
-        }
-      }
-
-      // ── Signature ────────────────────────────────────────────
-      ensureSpace(28);
-      const sigY = y + 16;
-      doc.setDrawColor(muted[0], muted[1], muted[2]);
-      doc.setLineWidth(0.3);
-      doc.line(R - 60, sigY, R, sigY);
-      doc.setFont("helvetica", "bold");
-      doc.setFontSize(9.5);
-      setColor(ink);
-      doc.text(doctorName || "Doctor", R, sigY + 5, { align: "right" });
-      doc.setFont("helvetica", "normal");
-      doc.setFontSize(8);
-      setColor(muted);
-      if (doctorQualifications) doc.text(doctorQualifications, R, sigY + 9, { align: "right" });
-      doc.text("Signature & stamp", R, sigY + (doctorQualifications ? 13 : 9), { align: "right" });
-
-      // ── Footer on every page ─────────────────────────────────
-      const pages = doc.getNumberOfPages();
-      for (let p = 1; p <= pages; p++) {
-        doc.setPage(p);
-        doc.setDrawColor(hairline[0], hairline[1], hairline[2]);
-        doc.setLineWidth(0.3);
-        doc.line(L, pageH - 15, R, pageH - 15);
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(7.5);
-        setColor(muted);
-        doc.text(
-          `${clinicName}${branchName ? ` - ${branchName}` : ""}   |   ${rxNo}`,
-          L,
-          pageH - 10,
-        );
-        doc.text(`Page ${p} of ${pages}`, R, pageH - 10, { align: "right" });
-        doc.text(
-          "Electronically generated prescription. Valid only with the doctor's signature. Not for medico-legal use.",
-          L,
-          pageH - 6,
-        );
-      }
-
-      doc.save(
-        `Prescription_${patientName.replace(/\s+/g, "_")}_${issuedOn.toISOString().split("T")[0]}.pdf`,
-      );
+      doc.save(`Prescription_${patientName.replace(/\s+/g, "_")}_${toLocalIsoDate(issuedOn)}.pdf`);
       showToast("success", "Prescription downloaded successfully!");
     } catch (pdfErr: any) {
       console.error("[PDF Export Error]:", pdfErr);
@@ -5190,8 +4927,10 @@ function MedicalDashboardPage() {
           clinicName: user?.clinicName || "BookMyTime Medical Center",
           // A stored prescription holds only its medications and advice, so the
           // live form's complaint/diagnosis must not leak into a past record.
-          chiefComplaint: isStored ? "" : consultationChiefComplaint,
-          diagnosis: isStored ? "" : consultationDiagnosis,
+          chiefComplaint: isStored
+            ? override?.details?.chiefComplaint || ""
+            : consultationChiefComplaint,
+          diagnosis: isStored ? override?.details?.diagnosis || "" : consultationDiagnosis,
           medications: isStored ? override?.medications || [] : prescriptionMedications,
           advice: isStored ? override?.notes || "" : consultationAdvice,
         },
@@ -6703,6 +6442,15 @@ function MedicalDashboardPage() {
                                           medications: rx.medications || [],
                                           notes: rx.notes,
                                           createdAt: rx.createdAt,
+                                          details:
+                                            rx.details ||
+                                            recoverRxDetails({
+                                              prescriptionCreatedAt: rx.createdAt,
+                                              soapNotes: patientChartData?.soapNotes,
+                                              appointments: patientChartData?.appointments,
+                                              departmentNameById: (id) =>
+                                                departments.find((x) => x.id === id)?.name,
+                                            }),
                                           patient: {
                                             name: patientChartData?.patient?.name,
                                             patientNo: patientChartData?.patient?.patientNo,
@@ -7245,98 +6993,100 @@ function MedicalDashboardPage() {
                         exit={{ opacity: 0, y: -8 }}
                         className="space-y-6 animate-fade-in"
                       >
-                        {/* Header Toolbar: stays pinned while the consultation scrolls */}
-                        <div className="sticky top-0 z-30 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white/95 backdrop-blur border border-zinc-150 p-4 rounded-2xl shadow-sm">
-                          <div className="flex items-center gap-3">
-                            <button
-                              type="button"
-                              onClick={() => setSelectedAptForConsultation(null)}
-                              className="inline-flex items-center justify-center p-2 rounded-full border border-zinc-200 hover:bg-zinc-50 text-zinc-500 hover:text-zinc-700 transition-colors cursor-pointer"
-                            >
-                              <ChevronLeft className="h-5 w-5" />
-                            </button>
-                            <div>
-                              <h2 className="text-sm font-bold text-zinc-900 flex items-center gap-2">
-                                Prescription
-                              </h2>
-                              <p className="text-xs text-zinc-500 font-medium">
-                                {selectedAptForConsultation.name} ·{" "}
-                                {selectedAptForConsultation.patientId || "PT-0005"}
-                              </p>
+                        {/* Header Toolbar: pinned directly under the dashboard navbar */}
+                        <div className="sticky -top-6 z-30 -mx-6 -mt-6 px-6 pt-6 pb-3 bg-zinc-50">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white border border-zinc-150 p-4 rounded-2xl shadow-sm">
+                            <div className="flex items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedAptForConsultation(null)}
+                                className="inline-flex items-center justify-center p-2 rounded-full border border-zinc-200 hover:bg-zinc-50 text-zinc-500 hover:text-zinc-700 transition-colors cursor-pointer"
+                              >
+                                <ChevronLeft className="h-5 w-5" />
+                              </button>
+                              <div>
+                                <h2 className="text-sm font-bold text-zinc-900 flex items-center gap-2">
+                                  Prescription
+                                </h2>
+                                <p className="text-xs text-zinc-500 font-medium">
+                                  {selectedAptForConsultation.name} ·{" "}
+                                  {selectedAptForConsultation.patientId || "PT-0005"}
+                                </p>
+                              </div>
                             </div>
-                          </div>
 
-                          {/* Header Actions */}
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={handleAIAssist}
-                              disabled={isAIAssisting}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 bg-purple-50 text-purple-700 border border-purple-200/80 hover:bg-purple-100/70 text-xs font-extrabold rounded-full transition-all cursor-pointer active:scale-95 disabled:opacity-50 shadow-none"
-                            >
-                              {isAIAssisting ? (
-                                <>
+                            {/* Header Actions */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={handleAIAssist}
+                                disabled={isAIAssisting}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 bg-purple-50 text-purple-700 border border-purple-200/80 hover:bg-purple-100/70 text-xs font-extrabold rounded-full transition-all cursor-pointer active:scale-95 disabled:opacity-50 shadow-none"
+                              >
+                                {isAIAssisting ? (
+                                  <>
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    Assisting...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Sparkles className="h-3.5 w-3.5" />
+                                    AI Assist
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={handleStartVoiceRx}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200/80 hover:bg-emerald-100/70 text-xs font-extrabold rounded-full transition-all cursor-pointer active:scale-95 shadow-none"
+                              >
+                                <Mic className="h-3.5 w-3.5" />
+                                Voice Rx
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadPrescriptionPDF()}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50 text-xs font-extrabold rounded-full transition-all cursor-pointer active:scale-95 shadow-none"
+                              >
+                                <FileDown className="h-3.5 w-3.5 text-zinc-500" />
+                                Download PDF
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleEmailPrescription()}
+                                disabled={isEmailingPrescription}
+                                className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50 text-xs font-extrabold rounded-full transition-all cursor-pointer active:scale-95 disabled:opacity-50 shadow-none"
+                              >
+                                {isEmailingPrescription ? (
+                                  <>
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />
+                                    Emailing...
+                                  </>
+                                ) : (
+                                  <>
+                                    <Mail className="h-3.5 w-3.5 text-zinc-500" />
+                                    Email
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={handleSaveConsultationAndPrescription}
+                                disabled={isSavingPrescription}
+                                className="inline-flex items-center gap-1.5 px-5 py-2 bg-black text-white text-xs font-extrabold rounded-full hover:opacity-95 transition-all cursor-pointer active:scale-95 disabled:bg-zinc-150 disabled:text-zinc-450 shadow-none"
+                              >
+                                {isSavingPrescription ? (
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  Assisting...
-                                </>
-                              ) : (
-                                <>
-                                  <Sparkles className="h-3.5 w-3.5" />
-                                  AI Assist
-                                </>
-                              )}
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={handleStartVoiceRx}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-50 text-emerald-700 border border-emerald-200/80 hover:bg-emerald-100/70 text-xs font-extrabold rounded-full transition-all cursor-pointer active:scale-95 shadow-none"
-                            >
-                              <Mic className="h-3.5 w-3.5" />
-                              Voice Rx
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleDownloadPrescriptionPDF()}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50 text-xs font-extrabold rounded-full transition-all cursor-pointer active:scale-95 shadow-none"
-                            >
-                              <FileDown className="h-3.5 w-3.5 text-zinc-500" />
-                              Download PDF
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => handleEmailPrescription()}
-                              disabled={isEmailingPrescription}
-                              className="inline-flex items-center gap-1.5 px-4 py-2 bg-white border border-zinc-200 text-zinc-700 hover:bg-zinc-50 text-xs font-extrabold rounded-full transition-all cursor-pointer active:scale-95 disabled:opacity-50 shadow-none"
-                            >
-                              {isEmailingPrescription ? (
-                                <>
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-500" />
-                                  Emailing...
-                                </>
-                              ) : (
-                                <>
-                                  <Mail className="h-3.5 w-3.5 text-zinc-500" />
-                                  Email
-                                </>
-                              )}
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={handleSaveConsultationAndPrescription}
-                              disabled={isSavingPrescription}
-                              className="inline-flex items-center gap-1.5 px-5 py-2 bg-black text-white text-xs font-extrabold rounded-full hover:opacity-95 transition-all cursor-pointer active:scale-95 disabled:bg-zinc-150 disabled:text-zinc-450 shadow-none"
-                            >
-                              {isSavingPrescription ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Save className="h-3.5 w-3.5" />
-                              )}
-                              Save
-                            </button>
+                                ) : (
+                                  <Save className="h-3.5 w-3.5" />
+                                )}
+                                Save
+                              </button>
+                            </div>
                           </div>
                         </div>
 
@@ -11827,233 +11577,223 @@ function MedicalDashboardPage() {
                         </div>
                       ) : (
                         <div className="space-y-6 animate-in fade-in duration-300">
-                          {/* 1. Clinic Booking Portal Section */}
-                          <div className="space-y-4">
-                            <div className="flex items-center gap-2">
-                              <Building2 className="h-4 w-4 text-brand" />
-                              <h4 className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
-                                Patient Appointment Portal
-                              </h4>
-                            </div>
+                          {/* Portal + logo, side by side on wide screens */}
+                          <div className="grid gap-6 lg:grid-cols-2 items-start">
+                            {/* 1. Clinic Booking Portal Section */}
+                            <div className="space-y-4 rounded-2xl border border-zinc-150 p-4">
+                              <div className="flex items-center gap-2">
+                                <Building2 className="h-4 w-4 text-brand" />
+                                <h4 className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
+                                  Patient Appointment Portal
+                                </h4>
+                              </div>
 
-                            <div className="space-y-3">
-                              <div className="space-y-1.5">
-                                <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
-                                  Booking Form URL
-                                </span>
-                                <div className="flex flex-col sm:flex-row gap-2">
-                                  <input
-                                    type="text"
-                                    value={
-                                      typeof window !== "undefined"
-                                        ? `${window.location.origin}/book/${user?.tenantId}`
-                                        : ""
-                                    }
-                                    readOnly
-                                    className="w-full rounded-full border border-zinc-200 bg-zinc-50 px-4 py-2 text-xs text-zinc-750 font-semibold focus:outline-none select-all"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleCopyLink(
+                              <div className="space-y-3">
+                                <div className="space-y-1.5">
+                                  <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
+                                    Booking Form URL
+                                  </span>
+                                  <div className="flex flex-col sm:flex-row gap-2">
+                                    <input
+                                      type="text"
+                                      value={
                                         typeof window !== "undefined"
                                           ? `${window.location.origin}/book/${user?.tenantId}`
-                                          : "",
-                                      )
-                                    }
-                                    className="rounded-full bg-zinc-950 hover:bg-zinc-850 px-4 py-2 text-xs font-semibold text-white transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-                                  >
-                                    {copiedLink ? (
-                                      <>
-                                        <Check className="h-3.5 w-3.5 text-emerald-400" /> Copied
-                                      </>
-                                    ) : (
-                                      <>
-                                        <Copy className="h-3.5 w-3.5" /> Copy Link
-                                      </>
-                                    )}
-                                  </button>
-                                </div>
-                              </div>
-
-                              <div className="flex flex-col sm:flex-row items-center gap-4 p-4 rounded-2xl bg-zinc-50 border border-zinc-150">
-                                {user?.tenantId ? (
-                                  <div className="bg-white p-2.5 rounded-xl border border-zinc-200 shrink-0">
-                                    <img
-                                      src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(typeof window !== "undefined" ? `${window.location.origin}/book/${user?.tenantId}` : "")}`}
-                                      alt="Booking QR Code"
-                                      className="h-24 w-24 object-contain"
+                                          : ""
+                                      }
+                                      readOnly
+                                      className="w-full rounded-full border border-zinc-200 bg-zinc-50 px-4 py-2 text-xs text-zinc-750 font-semibold focus:outline-none select-all"
                                     />
-                                  </div>
-                                ) : (
-                                  <div className="h-24 w-24 bg-zinc-100 rounded-xl border border-zinc-200 animate-pulse shrink-0" />
-                                )}
-                                <div className="space-y-2 text-left w-full">
-                                  <h5 className="text-xs font-bold text-zinc-850">
-                                    Clinic Booking QR Code
-                                  </h5>
-                                  <p className="text-[10px] text-zinc-400 leading-normal">
-                                    Display or print this QR code in your clinic. Patients can scan
-                                    it using any mobile device to immediately book appointments in
-                                    your scheduling portal.
-                                  </p>
-                                  <div className="flex gap-2">
-                                    <a
-                                      href={`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(typeof window !== "undefined" ? `${window.location.origin}/book/${user?.tenantId}` : "")}`}
-                                      target="_blank"
-                                      rel="noreferrer"
-                                      className="rounded-full bg-white hover:bg-zinc-100 text-zinc-700 border border-zinc-200 text-[10px] font-bold px-3 py-1.5 transition-colors cursor-pointer inline-flex items-center gap-1"
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleCopyLink(
+                                          typeof window !== "undefined"
+                                            ? `${window.location.origin}/book/${user?.tenantId}`
+                                            : "",
+                                        )
+                                      }
+                                      className="rounded-full bg-zinc-950 hover:bg-zinc-850 px-4 py-2 text-xs font-semibold text-white transition-all cursor-pointer inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
                                     >
-                                      <ExternalLink className="h-3 w-3" /> View Large QR
-                                    </a>
+                                      {copiedLink ? (
+                                        <>
+                                          <Check className="h-3.5 w-3.5 text-emerald-400" /> Copied
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-3.5 w-3.5" /> Copy Link
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-col sm:flex-row items-center gap-4 p-4 rounded-2xl bg-zinc-50 border border-zinc-150">
+                                  {user?.tenantId ? (
+                                    <div className="bg-white p-2.5 rounded-xl border border-zinc-200 shrink-0">
+                                      <img
+                                        src={`https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(typeof window !== "undefined" ? `${window.location.origin}/book/${user?.tenantId}` : "")}`}
+                                        alt="Booking QR Code"
+                                        className="h-24 w-24 object-contain"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <div className="h-24 w-24 bg-zinc-100 rounded-xl border border-zinc-200 animate-pulse shrink-0" />
+                                  )}
+                                  <div className="space-y-2 text-left w-full">
+                                    <h5 className="text-xs font-bold text-zinc-850">
+                                      Clinic Booking QR Code
+                                    </h5>
+                                    <p className="text-[10px] text-zinc-400 leading-normal">
+                                      Display or print this QR code in your clinic. Patients can
+                                      scan it using any mobile device to immediately book
+                                      appointments in your scheduling portal.
+                                    </p>
+                                    <div className="flex gap-2">
+                                      <a
+                                        href={`https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(typeof window !== "undefined" ? `${window.location.origin}/book/${user?.tenantId}` : "")}`}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="rounded-full bg-white hover:bg-zinc-100 text-zinc-700 border border-zinc-200 text-[10px] font-bold px-3 py-1.5 transition-colors cursor-pointer inline-flex items-center gap-1"
+                                      >
+                                        <ExternalLink className="h-3 w-3" /> View Large QR
+                                      </a>
+                                    </div>
                                   </div>
                                 </div>
                               </div>
                             </div>
-                          </div>
 
-                          <hr className="border-zinc-105" />
-
-                          {/* 2. Profile Photo Upload */}
-                          <div className="space-y-3">
-                            <div className="flex items-center gap-2">
-                              <User className="h-4 w-4 text-brand" />
-                              <h4 className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
-                                Profile Photo
-                              </h4>
-                            </div>
-                            <div className="flex items-center gap-5">
-                              {/* Avatar preview */}
-                              <div className="relative shrink-0">
-                                <div className="h-20 w-20 rounded-full overflow-hidden border-2 border-zinc-200 bg-zinc-100 flex items-center justify-center">
-                                  {photoPreview || user?.profilePhoto ? (
+                            {/* 2. Clinic Logo (printed on prescriptions) */}
+                            <div className="space-y-3 rounded-2xl border border-zinc-150 p-4">
+                              <div className="flex items-center gap-2">
+                                <Camera className="h-4 w-4 text-brand" />
+                                <h4 className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
+                                  Clinic Logo
+                                </h4>
+                              </div>
+                              <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+                                <div className="h-24 w-44 shrink-0 rounded-xl border-2 border-dashed border-zinc-200 bg-zinc-50 flex items-center justify-center overflow-hidden p-2">
+                                  {logoPreview || clinicLogoUrl ? (
                                     <img
-                                      src={photoPreview || user?.profilePhoto || ""}
-                                      alt="Profile"
-                                      className="h-full w-full object-cover"
+                                      src={logoPreview || clinicLogoUrl || ""}
+                                      alt="Clinic logo"
+                                      className="max-h-full max-w-full object-contain"
                                     />
                                   ) : (
-                                    <span className="text-xl font-black text-brand">
-                                      {user?.name
-                                        ? user.name
-                                            .split(" ")
-                                            .map((n: string) => n[0])
-                                            .slice(0, 2)
-                                            .join("")
-                                            .toUpperCase()
-                                        : "DR"}
+                                    <span className="px-2 text-center text-xs font-black text-brand leading-tight">
+                                      {profileClinic || user?.clinicName || "Your clinic"}
                                     </span>
                                   )}
                                 </div>
-                                {/* Camera overlay button */}
-                                <button
-                                  type="button"
-                                  onClick={() => photoInputRef.current?.click()}
-                                  className="absolute bottom-0 right-0 h-6 w-6 rounded-full bg-brand flex items-center justify-center shadow-md border-2 border-white hover:bg-brand-dark transition-colors cursor-pointer"
-                                >
-                                  <Camera className="h-3 w-3 text-white" />
-                                </button>
-                              </div>
-                              {/* Upload controls */}
-                              <div className="flex-1 space-y-2">
-                                <p className="text-xs font-semibold text-zinc-700">
-                                  Upload a profile photo
-                                </p>
-                                <p className="text-[10px] text-zinc-400">
-                                  JPG, PNG or WEBP · Max 5MB · Recommended 400×400px
-                                </p>
-                                <input
-                                  ref={photoInputRef}
-                                  type="file"
-                                  accept="image/jpeg,image/png,image/webp"
-                                  className="hidden"
-                                  onChange={async (e) => {
-                                    const file = e.target.files?.[0];
-                                    if (!file) return;
-                                    if (file.size > 5 * 1024 * 1024) {
-                                      setPhotoError("File too large. Max 5MB.");
-                                      return;
-                                    }
-                                    setPhotoError("");
-                                    // Preview
-                                    const reader = new FileReader();
-                                    reader.onload = (ev) =>
-                                      setPhotoPreview(ev.target?.result as string);
-                                    reader.readAsDataURL(file);
-                                    // Upload to Cloudinary
-                                    setUploadingPhoto(true);
-                                    try {
-                                      const base64 = await new Promise<string>((resolve) => {
-                                        const r = new FileReader();
-                                        r.onload = (ev) => resolve(ev.target?.result as string);
-                                        r.readAsDataURL(file);
-                                      });
-                                      const res = await uploadProfilePhotoServerFn({
-                                        data: { base64, fileName: file.name },
-                                      });
-                                      if (res.success) {
-                                        setUser((prev) =>
-                                          prev ? { ...prev, profilePhoto: res.url } : null,
-                                        );
-                                        setPhotoPreview(null);
-                                        showToast("success", "Profile photo updated!");
+                                <div className="flex-1 space-y-2">
+                                  <p className="text-xs font-semibold text-zinc-700">
+                                    Upload your clinic logo
+                                  </p>
+                                  <p className="text-[10px] text-zinc-400 leading-relaxed">
+                                    Shown at the top left of every prescription. Without a logo the
+                                    clinic name is printed instead. JPG, PNG or WEBP · Max 5MB · a
+                                    wide logo on a white or transparent background works best.
+                                  </p>
+                                  <input
+                                    ref={logoInputRef}
+                                    type="file"
+                                    accept="image/jpeg,image/png,image/webp"
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const file = e.target.files?.[0];
+                                      if (!file) return;
+                                      if (file.size > 5 * 1024 * 1024) {
+                                        setLogoError("File too large. Max 5MB.");
+                                        return;
                                       }
-                                    } catch (err: any) {
-                                      setPhotoError(err.message || "Upload failed");
-                                    } finally {
-                                      setUploadingPhoto(false);
-                                      if (photoInputRef.current) photoInputRef.current.value = "";
-                                    }
-                                  }}
-                                />
-                                <div className="flex items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => photoInputRef.current?.click()}
-                                    disabled={uploadingPhoto}
-                                    className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-4 py-1.5 text-[10px] font-bold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 transition-colors cursor-pointer"
-                                  >
-                                    {uploadingPhoto ? (
-                                      <Loader2 className="h-3 w-3 animate-spin" />
-                                    ) : (
-                                      <Upload className="h-3 w-3" />
-                                    )}
-                                    {uploadingPhoto ? "Uploading…" : "Choose Photo"}
-                                  </button>
-                                  {user?.profilePhoto && !uploadingPhoto && (
+                                      setLogoError("");
+                                      setUploadingLogo(true);
+                                      try {
+                                        const base64 = await new Promise<string>(
+                                          (resolve, reject) => {
+                                            const r = new FileReader();
+                                            r.onload = (ev) => resolve(ev.target?.result as string);
+                                            r.onerror = () =>
+                                              reject(new Error("Could not read the file"));
+                                            r.readAsDataURL(file);
+                                          },
+                                        );
+                                        setLogoPreview(base64);
+                                        const res = await uploadClinicLogoServerFn({
+                                          data: { base64 },
+                                        });
+                                        if (res.success) {
+                                          setClinicLogoUrl(res.logoUrl);
+                                          setClinicLetterhead((prev) => ({
+                                            ...prev,
+                                            logoUrl: res.logoUrl,
+                                          }));
+                                          showToast("success", "Clinic logo updated!");
+                                        }
+                                      } catch (err: any) {
+                                        setLogoError(err?.message || "Upload failed");
+                                      } finally {
+                                        setLogoPreview(null);
+                                        setUploadingLogo(false);
+                                        if (logoInputRef.current) logoInputRef.current.value = "";
+                                      }
+                                    }}
+                                  />
+                                  <div className="flex flex-wrap items-center gap-2">
                                     <button
                                       type="button"
-                                      onClick={async () => {
-                                        setUploadingPhoto(true);
-                                        setPhotoError("");
-                                        try {
-                                          await uploadProfilePhotoServerFn({
-                                            data: { base64: "", fileName: "remove", remove: true },
-                                          });
-                                          // Only clear locally once the server agreed; it used
-                                          // to clear regardless and the photo came back on reload.
-                                          setUser((prev) =>
-                                            prev ? { ...prev, profilePhoto: null } : null,
-                                          );
-                                          setPhotoPreview(null);
-                                          showToast("success", "Profile photo removed");
-                                        } catch (err: any) {
-                                          setPhotoError(err?.message || "Could not remove photo");
-                                        } finally {
-                                          setUploadingPhoto(false);
-                                        }
-                                      }}
-                                      className="inline-flex items-center gap-1 rounded-full border border-red-100 bg-red-50 px-3 py-1.5 text-[10px] font-bold text-red-500 hover:bg-red-100 cursor-pointer transition-colors"
+                                      onClick={() => logoInputRef.current?.click()}
+                                      disabled={uploadingLogo || !canManageClinicProfile}
+                                      className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-4 py-1.5 text-[10px] font-bold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 transition-colors cursor-pointer"
                                     >
-                                      <Trash2 className="h-3 w-3" /> Remove
+                                      {uploadingLogo ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <Upload className="h-3 w-3" />
+                                      )}
+                                      {uploadingLogo
+                                        ? "Uploading…"
+                                        : clinicLogoUrl
+                                          ? "Change Logo"
+                                          : "Upload Logo"}
                                     </button>
+                                    {clinicLogoUrl && !uploadingLogo && canManageClinicProfile && (
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          setUploadingLogo(true);
+                                          setLogoError("");
+                                          try {
+                                            await uploadClinicLogoServerFn({
+                                              data: { remove: true },
+                                            });
+                                            setClinicLogoUrl(null);
+                                            setClinicLetterhead((prev) => ({
+                                              ...prev,
+                                              logoUrl: null,
+                                            }));
+                                            showToast("success", "Clinic logo removed");
+                                          } catch (err: any) {
+                                            setLogoError(
+                                              err?.message || "Could not remove the logo",
+                                            );
+                                          } finally {
+                                            setUploadingLogo(false);
+                                          }
+                                        }}
+                                        className="inline-flex items-center gap-1 rounded-full border border-red-100 bg-red-50 px-3 py-1.5 text-[10px] font-bold text-red-500 hover:bg-red-100 cursor-pointer transition-colors"
+                                      >
+                                        <Trash2 className="h-3 w-3" /> Remove
+                                      </button>
+                                    )}
+                                  </div>
+                                  {logoError && (
+                                    <p className="text-[10px] font-bold text-red-500 flex items-center gap-1">
+                                      <AlertCircle className="h-3 w-3" /> {logoError}
+                                    </p>
                                   )}
                                 </div>
-                                {photoError && (
-                                  <p className="text-[10px] font-bold text-red-500 flex items-center gap-1">
-                                    <AlertCircle className="h-3 w-3" /> {photoError}
-                                  </p>
-                                )}
                               </div>
                             </div>
                           </div>
@@ -12069,11 +11809,24 @@ function MedicalDashboardPage() {
                               <div className="flex items-center gap-2">
                                 <User className="h-4 w-4 text-brand" />
                                 <h4 className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
-                                  Clinician Profile details
+                                  Clinic Information
                                 </h4>
                               </div>
 
                               <div className="grid gap-4 sm:grid-cols-2">
+                                <label className="block">
+                                  <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
+                                    Clinic / Hospital Name
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={profileClinic}
+                                    onChange={(e) => setProfileClinic(e.target.value)}
+                                    placeholder="e.g. Sunrise Multispeciality Clinic"
+                                    required
+                                    className="mt-1 block w-full rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs text-zinc-800 font-semibold focus:border-brand focus:outline-none transition-all"
+                                  />
+                                </label>
                                 <label className="block">
                                   <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
                                     Clinician Name
@@ -12087,12 +11840,15 @@ function MedicalDashboardPage() {
                                     className="mt-1 block w-full rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs text-zinc-800 font-semibold focus:border-brand focus:outline-none transition-all"
                                   />
                                 </label>
+                              </div>
+
+                              <div className="grid gap-4 sm:grid-cols-2">
                                 <label className="block">
                                   <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
-                                    Contact Phone
+                                    Phone / Mobile
                                   </span>
                                   <input
-                                    type="text"
+                                    type="tel"
                                     value={profilePhone}
                                     onChange={(e) => setProfilePhone(e.target.value)}
                                     placeholder="+91 98765 43210"
@@ -12100,39 +11856,36 @@ function MedicalDashboardPage() {
                                     className="mt-1 block w-full rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs text-zinc-800 font-semibold focus:border-brand focus:outline-none transition-all"
                                   />
                                 </label>
-                              </div>
-
-                              <div className="grid gap-4 sm:grid-cols-2">
                                 <label className="block">
                                   <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
-                                    Clinic Affiliation
+                                    Email
                                   </span>
                                   <input
-                                    type="text"
-                                    value={profileClinic}
-                                    onChange={(e) => setProfileClinic(e.target.value)}
-                                    placeholder="Clinic Name"
-                                    required
+                                    type="email"
+                                    value={profileEmail}
+                                    onChange={(e) => setProfileEmail(e.target.value)}
+                                    placeholder="clinic@example.com"
                                     className="mt-1 block w-full rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs text-zinc-800 font-semibold focus:border-brand focus:outline-none transition-all"
                                   />
                                 </label>
-                                <label className="block">
-                                  <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
-                                    Practice Size
-                                  </span>
-                                  <select
-                                    value={profilePracticeSize}
-                                    onChange={(e) => setProfilePracticeSize(e.target.value)}
-                                    className="mt-1 block w-full rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs text-zinc-850 font-semibold focus:border-brand focus:outline-none transition-all"
-                                  >
-                                    <option value="Solo Practice">Solo Practice</option>
-                                    <option value="2-5 Providers">2-5 Providers</option>
-                                    <option value="6-15 Providers">6-15 Providers</option>
-                                    <option value="16-50 Providers">16-50 Providers</option>
-                                    <option value="50+ Providers">50+ Providers</option>
-                                  </select>
-                                </label>
                               </div>
+
+                              <label className="block">
+                                <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
+                                  Address
+                                </span>
+                                <textarea
+                                  value={profileAddress}
+                                  onChange={(e) => setProfileAddress(e.target.value)}
+                                  placeholder="Building, street, area, city, PIN code"
+                                  rows={2}
+                                  maxLength={500}
+                                  className="mt-1 block w-full rounded-2xl border border-zinc-200 bg-white px-4 py-2 text-xs text-zinc-800 font-semibold focus:border-brand focus:outline-none transition-all resize-y"
+                                />
+                                <span className="mt-1 block pl-1 text-[10px] text-zinc-400">
+                                  Printed on prescriptions under the clinic name / logo.
+                                </span>
+                              </label>
 
                               {/* Profile success/error inline message */}
                               {profileSuccess && (
@@ -12161,7 +11914,7 @@ function MedicalDashboardPage() {
                                   {savingProfile && (
                                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                   )}
-                                  Save Profile Changes
+                                  Save Clinic Information
                                 </button>
                               </div>
                             </fieldset>

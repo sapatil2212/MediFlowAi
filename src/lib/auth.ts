@@ -755,13 +755,16 @@ export const getClinicProfileServerFn = createServerFn({ method: "GET" }).handle
   // Return the registration data stored in the User table so the settings
   // form fields are pre-populated instead of appearing empty.
   const userRow = await queryOne<any>(
-    "SELECT name, phone, clinicName, practiceSize, profession FROM User WHERE tenantId = ? LIMIT 1",
+    "SELECT name, email, phone, clinicName, practiceSize, profession FROM User WHERE tenantId = ? LIMIT 1",
     [user.tenantId],
   );
   if (userRow) {
     return {
       clinicianName: userRow.name || "",
       phone: userRow.phone || "",
+      email: userRow.email || "",
+      address: "",
+      logoUrl: null,
       clinicName: userRow.clinicName || "",
       practiceSize: userRow.practiceSize || "",
       profession: userRow.profession || "",
@@ -943,6 +946,78 @@ export const uploadProfilePhotoServerFn = createServerFn({ method: "POST" })
     await execute(`UPDATE ${table} SET profilePhoto = ? WHERE id = ?`, [photoUrl, user.id]);
 
     return { success: true, url: photoUrl };
+  });
+
+/**
+ * Uploads (or removes) the clinic logo printed on prescriptions. Owner-only,
+ * like the rest of the clinic profile. The image is stored on Cloudinary and its
+ * URL on ClinicProfile.logoUrl; a missing profile row is created from the
+ * owner's signup details.
+ */
+export const uploadClinicLogoServerFn = createServerFn({ method: "POST" })
+  .validator((data: { base64?: string; remove?: boolean }) => {
+    if (data?.remove) return { remove: true as const, base64: "" };
+    const base64 = String(data?.base64 ?? "");
+    if (!/^data:image\/(jpeg|png|webp);base64,/.test(base64)) {
+      throw new Error("Please upload a JPEG, PNG or WebP image.");
+    }
+    if (base64.length > MAX_PHOTO_DATA_URI_LENGTH) throw new Error("File too large. Max 5MB.");
+    return { remove: false as const, base64 };
+  })
+  .handler(async ({ data }) => {
+    const user = await verifySession();
+    if (!user || !user.tenantId) throw new Error("Unauthorized");
+    assertCanPerform(user.role, "manage_clinic_profile");
+
+    let logoUrl: string | null = null;
+    if (!data.remove) {
+      const cloudinary = await import("cloudinary");
+      const cloud = cloudinary.v2;
+      cloud.config({
+        cloud_name: process.env["CLOUDINARY_CLOUD_NAME"],
+        api_key: process.env["CLOUDINARY_API_KEY"],
+        api_secret: process.env["CLOUDINARY_API_SECRET"],
+      });
+      const result = await cloud.uploader.upload(data.base64, {
+        folder: "bookmytime/logos",
+        public_id: `logo_${user.tenantId}`,
+        overwrite: true,
+        invalidate: true,
+        // Keep the logo's own shape; only cap the size.
+        transformation: [{ width: 800, height: 400, crop: "limit" }],
+      });
+      logoUrl = result.secure_url || null;
+    }
+
+    const existing = await queryOne<any>(
+      "SELECT id FROM ClinicProfile WHERE tenantId = ? LIMIT 1",
+      [user.tenantId],
+    );
+    if (existing) {
+      await execute("UPDATE ClinicProfile SET logoUrl = ? WHERE tenantId = ?", [
+        logoUrl,
+        user.tenantId,
+      ]);
+    } else {
+      const owner = await queryOne<any>(
+        "SELECT name, phone, clinicName, practiceSize FROM User WHERE tenantId = ? LIMIT 1",
+        [user.tenantId],
+      );
+      await execute(
+        `INSERT INTO ClinicProfile (id, tenantId, clinicName, clinicianName, phone, practiceSize, logoUrl)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          generateId(),
+          user.tenantId,
+          owner?.clinicName || "",
+          owner?.name || "",
+          owner?.phone || "",
+          owner?.practiceSize || "Solo Practice",
+          logoUrl,
+        ],
+      );
+    }
+    return { success: true, logoUrl };
   });
 
 export const updatePasswordServerFn = createServerFn({ method: "POST" })
@@ -1259,9 +1334,11 @@ export const getAppointmentsServerFn = createServerFn({ method: "GET" }).handler
   if (!user || !user.tenantId) throw new Error("Unauthorized");
 
   const isDoctor = user.role === "doctor" && user.doctorId;
-  let sql = `SELECT apt.*, d.name as doctorName
+  let sql = `SELECT apt.*, d.name as doctorName, d.qualifications as doctorQualifications,
+              dept.name as departmentName
        FROM Appointment apt
        LEFT JOIN Doctor d ON apt.doctorId = d.id
+       LEFT JOIN Department dept ON d.departmentId = dept.id
        WHERE apt.tenantId = ?`;
   const params: any[] = [user.tenantId];
   // Main-branch list: branch / sub-location bookings live in their own list.
@@ -1288,6 +1365,8 @@ export const getAppointmentsServerFn = createServerFn({ method: "GET" }).handler
     status: apt.status,
     doctorId: apt.doctorId,
     doctorName: apt.doctorName || "",
+    doctorQualifications: apt.doctorQualifications || "",
+    departmentName: apt.departmentName || "",
     timeSlot: apt.timeSlot,
     whatsapp: apt.whatsapp || "",
     appointmentType: apt.appointmentType || "",
@@ -4385,12 +4464,20 @@ export const getPatientChartServerFn = createServerFn({ method: "GET" })
       })(),
       notes: r.notes,
       createdAt: r.createdAt,
+      details: (() => {
+        if (r.details == null) return null;
+        try {
+          return typeof r.details === "string" ? JSON.parse(r.details) : r.details;
+        } catch {
+          return null;
+        }
+      })(),
     }));
 
     const isDoctor = user.role === "doctor" && user.doctorId;
     // tenantId must bind every branch. It used to bind only the name match, so
     // a patientId / appointment id returned other clinics' appointments.
-    let aptSql = `SELECT a.*, d.name as doctorName FROM Appointment a LEFT JOIN Doctor d ON a.doctorId = d.id WHERE a.tenantId = ? AND (a.patientId = ? OR a.id = ? OR a.name = ?)`;
+    let aptSql = `SELECT a.*, d.name as doctorName, d.qualifications as doctorQualifications, dept.name as departmentName FROM Appointment a LEFT JOIN Doctor d ON a.doctorId = d.id LEFT JOIN Department dept ON d.departmentId = dept.id WHERE a.tenantId = ? AND (a.patientId = ? OR a.id = ? OR a.name = ?)`;
     const aptParams = [user.tenantId, data.patientId, data.patientId, patient.name];
     if (isDoctor) {
       aptSql += ` AND a.doctorId = ?`;
@@ -4669,8 +4756,12 @@ Format the output in raw JSON format with the exact structure below:
       "instructions": "Specific instructions (e.g., Take after food as needed for pain)"
     }
   ],
+  "labTests": [
+    { "name": "Test or investigation (e.g., Complete Blood Count)", "instructions": "When / how (e.g., Fasting, within 2 days)" }
+  ],
   "advice": "Diet, lifestyle, precautions, and instructions (e.g., Warm saline gargles, avoid cold items, rest)"
 }
+Include "labTests" only when investigations are clinically indicated; use an empty array otherwise.
 
 Only return a valid JSON object matching this structure. Do not wrap the JSON in markdown code blocks or add any other text outside the JSON object.`;
 
@@ -4712,6 +4803,19 @@ Only return a valid JSON object matching this structure. Do not wrap the JSON in
           diagnosis: parsed.diagnosis || "",
           medications: Array.isArray(parsed.medications) ? parsed.medications : [],
           advice: parsed.advice || "",
+          labTests: Array.isArray(parsed.labTests)
+            ? parsed.labTests
+                .map((t: any) =>
+                  typeof t === "string"
+                    ? { name: t.trim(), instructions: "" }
+                    : {
+                        name: String(t?.name ?? "").trim(),
+                        instructions: String(t?.instructions ?? "").trim(),
+                      },
+                )
+                .filter((t: any) => t.name)
+                .slice(0, 15)
+            : [],
         };
       } catch (err: any) {
         lastError = err;
@@ -4772,8 +4876,12 @@ Format the output in raw JSON format with the exact structure below:
       "instructions": "Instructions"
     }
   ],
+  "labTests": [
+    { "name": "Test or investigation (e.g., Complete Blood Count)", "instructions": "When / how (e.g., Fasting, within 2 days)" }
+  ],
   "advice": "Diet, lifestyle, precautions and instructions"
 }
+List any tests or investigations the doctor mentions in "labTests"; add clinically indicated ones only if the transcript describes a condition that needs them, otherwise use an empty array.
 
 Only return a valid JSON object matching this structure. Do not wrap the JSON in markdown code blocks or add any other text outside the JSON object.`;
 
@@ -4816,6 +4924,19 @@ Only return a valid JSON object matching this structure. Do not wrap the JSON in
           diagnosis: parsed.diagnosis || "",
           medications: Array.isArray(parsed.medications) ? parsed.medications : [],
           advice: parsed.advice || "",
+          labTests: Array.isArray(parsed.labTests)
+            ? parsed.labTests
+                .map((t: any) =>
+                  typeof t === "string"
+                    ? { name: t.trim(), instructions: "" }
+                    : {
+                        name: String(t?.name ?? "").trim(),
+                        instructions: String(t?.instructions ?? "").trim(),
+                      },
+                )
+                .filter((t: any) => t.name)
+                .slice(0, 15)
+            : [],
         };
       } catch (err: any) {
         lastError = err;
@@ -5001,10 +5122,26 @@ export const sendPrescriptionEmailServerFn = createServerFn({ method: "POST" })
   });
 
 export const savePrescriptionServerFn = createServerFn({ method: "POST" })
-  .validator((data: { patientId: string; medications: any[]; notes?: string }) => {
-    if (!data.patientId) throw new Error("Patient ID is required");
-    return data;
-  })
+  .validator(
+    (data: {
+      patientId: string;
+      medications: any[];
+      notes?: string;
+      /** Consultation snapshot printed on the PDF (visit, vitals, tests, follow-up). */
+      details?: object | null;
+    }) => {
+      if (!data.patientId) throw new Error("Patient ID is required");
+      if (data.details != null) {
+        if (typeof data.details !== "object" || Array.isArray(data.details)) {
+          throw new Error("Invalid prescription details");
+        }
+        if (JSON.stringify(data.details).length > 30000) {
+          throw new Error("Prescription details are too large");
+        }
+      }
+      return data;
+    },
+  )
   .handler(async ({ data }) => {
     const user = await verifySession();
     if (!user || !user.tenantId) throw new Error("Unauthorized");
@@ -5014,8 +5151,15 @@ export const savePrescriptionServerFn = createServerFn({ method: "POST" })
     const id = cryptoMod.randomUUID();
     const medsJson = JSON.stringify(Array.isArray(data.medications) ? data.medications : []);
     await execute(
-      `INSERT INTO Prescription (id, tenantId, patientId, medications, notes, createdAt) VALUES (?, ?, ?, ?, ?, NOW())`,
-      [id, user.tenantId, data.patientId, medsJson, data.notes || null],
+      `INSERT INTO Prescription (id, tenantId, patientId, medications, notes, details, createdAt) VALUES (?, ?, ?, ?, ?, ?, NOW())`,
+      [
+        id,
+        user.tenantId,
+        data.patientId,
+        medsJson,
+        data.notes || null,
+        data.details ? JSON.stringify(data.details) : null,
+      ],
     );
     return { success: true, prescriptionId: id };
   });

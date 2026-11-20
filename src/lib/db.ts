@@ -381,6 +381,13 @@ if (typeof window === "undefined") {
           console.error("[DB] ❌ Failed to create ClinicProfile table:", err.message);
         }
 
+        // Clinic logo (printed on prescriptions instead of the clinic name).
+        try {
+          await conn.query(`ALTER TABLE ClinicProfile ADD COLUMN logoUrl VARCHAR(500) NULL`);
+        } catch (_) {
+          /* column already exists */
+        }
+
         // Migrate: add address column to ClinicProfile if it doesn't exist
         try {
           await conn.query(`ALTER TABLE ClinicProfile ADD COLUMN address VARCHAR(500) NULL`);
@@ -710,6 +717,13 @@ if (typeof window === "undefined") {
           `);
         } catch (err: any) {
           console.error("[DB] ❌ Failed to create Prescription table:", err.message);
+        }
+        // Consultation snapshot printed on the prescription PDF. Nullable:
+        // older prescriptions keep printing just their medicines and advice.
+        try {
+          await conn.query(`ALTER TABLE Prescription ADD COLUMN details JSON NULL`);
+        } catch (_) {
+          /* column already exists */
         }
 
         // ---------------------------------------------------------------
