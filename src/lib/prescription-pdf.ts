@@ -5,10 +5,12 @@
  * every value as input and does no I/O, so the same document is produced for a
  * live consultation, a re-export from the patient chart, and the tests.
  *
- * Sections, in order: letterhead (clinic, branch + address, contact, doctor,
- * qualifications, department), title bar, patient & visit details, vitals,
- * chief complaint, diagnosis, medicines, tests suggested, referrals, advice,
- * follow-up & billing, signature (department), footer with page numbers.
+ * Layout (prescription pad): clinic name (or logo) and branch/address on the
+ * left, doctor, qualifications and department on the right, a teal rule, a
+ * boxed patient & visit block, then titled sections: patient vitals, chief
+ * complaint, primary diagnosis, Rx (medications) table, recommended lab tests,
+ * referrals, advice, follow-up details; authorized signature bottom right and
+ * an electronic-prescription footer with the bookmytime.tech link.
  */
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -84,6 +86,9 @@ const INK: [number, number, number] = [30, 35, 40];
 const MUTED: [number, number, number] = [105, 113, 121];
 const HAIRLINE: [number, number, number] = [214, 220, 226];
 const ZEBRA: [number, number, number] = [248, 250, 251];
+const BOX_FILL: [number, number, number] = [246, 248, 251];
+const BOX_LINE: [number, number, number] = [205, 214, 224];
+const ROW_FILL: [number, number, number] = [240, 242, 244];
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
 
@@ -106,7 +111,30 @@ export function prescriptionNumber(issuedOn: Date, tokenNo?: number | null, rxId
   return `RX-${stamp}-${tail}`;
 }
 
-/** Builds the document. The caller saves or emails it. */
+/** "Sep 7, 2026" */
+function fmtShort(d: Date): string {
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+}
+
+/** "September 23, 2026" */
+function fmtLong(d: Date): string {
+  return d.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+}
+
+/** "06:24 PM" from a slot label, or the visit time. */
+function fmtTime(slot: string | undefined, at: Date): string {
+  const s = String(slot ?? "").trim();
+  if (s) return s;
+  const h = at.getHours();
+  if (h === 0 && at.getMinutes() === 0) return "";
+  return `${pad2(h % 12 === 0 ? 12 : h % 12)}:${pad2(at.getMinutes())} ${h >= 12 ? "PM" : "AM"}`;
+}
+
+/**
+ * Builds the document (prescription-pad layout: clinic name and doctor on top,
+ * a boxed patient/visit block, then titled sections). The caller saves or
+ * emails it.
+ */
 export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   const { clinic, patient, details: d } = input;
   const visit = d.visit ?? {};
@@ -116,7 +144,8 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   const L = 14;
   const R = pageW - 14;
   const W = R - L;
-  const FOOTER_SPACE = 22;
+  const FOOTER_SPACE = 20;
+  const TOP = 16;
 
   const doctorName = visit.doctorName || input.fallbackDoctorName || "";
   const qualifications = visit.doctorQualifications || "";
@@ -124,400 +153,355 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   const issuedOn = input.issuedOn;
   const rxNo = prescriptionNumber(issuedOn, visit.tokenNo, input.rxId);
   const setColor = (c: [number, number, number]) => doc.setTextColor(c[0], c[1], c[2]);
+  const font = (style: "normal" | "bold" | "italic", size: number, color = INK) => {
+    doc.setFont("helvetica", style);
+    doc.setFontSize(size);
+    setColor(color);
+  };
 
   let y = 0;
   const lastY = (fallback: number) => (doc as any).lastAutoTable?.finalY ?? fallback;
   const ensureSpace = (needed: number) => {
     if (y + needed > pageH - FOOTER_SPACE) {
       doc.addPage();
-      y = 18;
+      y = TOP;
     }
   };
 
-  const base = {
-    theme: "grid" as const,
-    margin: { left: L, right: pageW - R, bottom: FOOTER_SPACE, top: 18 },
-    styles: {
-      fontSize: 8.5,
-      cellPadding: 2.2,
-      textColor: INK as any,
-      lineColor: HAIRLINE as any,
-      lineWidth: 0.2,
-      valign: "middle" as const,
-      overflow: "linebreak" as const,
-    },
-    headStyles: {
-      fillColor: ACCENT as any,
-      textColor: [255, 255, 255] as any,
-      fontStyle: "bold" as const,
-      fontSize: 8,
-    },
-    alternateRowStyles: { fillColor: ZEBRA as any },
-  };
-  const labelCell = {
-    fontStyle: "bold" as const,
-    fillColor: ACCENT_SOFT as any,
-    textColor: MUTED as any,
-    cellWidth: 30,
-  };
-
-  const section = (title: string) => {
-    ensureSpace(18);
-    doc.setFillColor(ACCENT[0], ACCENT[1], ACCENT[2]);
-    doc.rect(L, y - 3.6, 1.2, 4.6, "F");
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(9.5);
-    setColor(ACCENT);
-    doc.text(title.toUpperCase(), L + 3, y);
+  // Section heading: teal title with a hairline across the page under it.
+  const section = (title: string, upper = true) => {
+    ensureSpace(16);
     y += 3;
+    font("bold", 10.5, ACCENT);
+    doc.text(upper ? title.toUpperCase() : title, L, y);
+    y += 2.2;
+    doc.setDrawColor(HAIRLINE[0], HAIRLINE[1], HAIRLINE[2]);
+    doc.setLineWidth(0.3);
+    doc.line(L, y, R, y);
+    y += 5;
   };
-  const textBlock = (text: string) => {
-    autoTable(doc, {
-      ...base,
-      startY: y,
-      body: [[text]],
-      alternateRowStyles: undefined,
-      styles: { ...base.styles, fontSize: 9.5, cellPadding: 3 },
-    });
-    y = lastY(y) + 7;
-  };
-  const infoGrid = (pairs: [string, string][]) => {
-    const body: string[][] = [];
-    for (let i = 0; i < pairs.length; i += 2) {
-      const a = pairs[i];
-      const b = pairs[i + 1] ?? ["", ""];
-      body.push([a[0], a[1] || "-", b[0], b[0] ? b[1] || "-" : ""]);
+  // Plain paragraph text under a section.
+  const paragraph = (text: string) => {
+    font("normal", 9, INK);
+    const lines: string[] = doc.splitTextToSize(text, W);
+    for (const line of lines) {
+      ensureSpace(5);
+      doc.text(line, L, y);
+      y += 4.6;
     }
-    autoTable(doc, {
-      ...base,
-      startY: y,
-      body,
-      alternateRowStyles: undefined,
-      columnStyles: {
-        0: labelCell,
-        1: { cellWidth: W / 2 - 30 },
-        2: labelCell,
-        3: { cellWidth: W / 2 - 30 },
-      },
-    });
-    y = lastY(y) + 7;
+    y += 2;
+  };
+  // "Label: value" lines laid out in equal columns.
+  const columns = (items: string[], perRow: number) => {
+    font("normal", 8.5, INK);
+    const colW = W / perRow;
+    for (let i = 0; i < items.length; i += perRow) {
+      ensureSpace(6);
+      items.slice(i, i + perRow).forEach((item, c) => {
+        const text: string[] = doc.splitTextToSize(item, colW - 3);
+        doc.text(text[0], L + c * colW, y);
+      });
+      y += 5.4;
+    }
+    y += 1.5;
   };
 
-  // ── Letterhead: logo top-left, or the clinic name when there is none ──
-  doc.setFillColor(ACCENT[0], ACCENT[1], ACCENT[2]);
-  doc.rect(0, 0, pageW, 3, "F");
-  let hy = 20.5;
+  // ── Header: clinic (or logo) left, doctor right, teal rule ───────────────
+  let leftBottom = 14;
   let drewLogo = false;
   const logo = clinic.logo;
   if (logo && logo.width > 0 && logo.height > 0) {
     try {
-      // Fit inside 55 x 18 mm, keeping the logo's proportions.
-      const scale = Math.min(55 / logo.width, 18 / logo.height);
+      // Fit inside 60 x 16 mm, keeping the logo's proportions.
+      const scale = Math.min(60 / logo.width, 16 / logo.height);
       const w = logo.width * scale;
       const h = logo.height * scale;
-      doc.addImage(logo.dataUrl, "PNG", L, 7, w, h);
-      hy = 7 + h + 4.5;
+      doc.addImage(logo.dataUrl, "PNG", L, 8, w, h);
+      leftBottom = 8 + h + 1;
       drewLogo = true;
     } catch {
       drewLogo = false;
     }
   }
   if (!drewLogo) {
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(17);
-    setColor(ACCENT);
-    doc.text(clinic.name, L, 15);
+    font("bold", 20, ACCENT);
+    const nameLines: string[] = doc.splitTextToSize(clinic.name.toUpperCase(), W * 0.6);
+    doc.text(nameLines, L, 17);
+    leftBottom = 17 + (nameLines.length - 1) * 7.5;
   }
 
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(8.5);
-  setColor(MUTED);
+  // Sub-line under the name: the branch (if any) and the pad title, then the
+  // address and contact in smaller text.
+  let hy = leftBottom + 5.5;
+  font("normal", 8.5, MUTED);
+  const padTitle = [clinic.branchName, "Prescription pad"].filter(Boolean).join("  ·  ");
+  doc.text(padTitle.toUpperCase(), L, hy);
+  hy += 4.2;
+  font("normal", 7.8, MUTED);
   const contact = [clinic.phone && `Tel: ${clinic.phone}`, clinic.email]
     .filter(Boolean)
     .join("   |   ");
-  for (const line of [clinic.branchName, clinic.branchAddress, contact].filter(Boolean)) {
-    const wrapped: string[] = doc.splitTextToSize(line, W * 0.58);
+  for (const line of [clinic.branchAddress, contact].filter(Boolean)) {
+    const wrapped: string[] = doc.splitTextToSize(line, W * 0.6);
     doc.text(wrapped, L, hy);
-    hy += wrapped.length * 4;
+    hy += wrapped.length * 3.8;
   }
 
+  let dy = 17;
   if (doctorName || department) {
-    doc.setFont("helvetica", "bold");
-    doc.setFontSize(12);
-    setColor(INK);
-    doc.text(doctorName || department, R, 15, { align: "right" });
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(8.5);
-    setColor(MUTED);
-    let dy = 20.5;
-    const lines = [qualifications, doctorName ? department && `Department: ${department}` : ""];
-    for (const line of lines.filter(Boolean) as string[]) {
-      const wrapped: string[] = doc.splitTextToSize(line, W * 0.4);
+    font("bold", 13, INK);
+    const top = (doctorName || department).toUpperCase();
+    doc.text(doc.splitTextToSize(top, W * 0.38)[0], R, dy, { align: "right" });
+    dy += 5.5;
+    font("normal", 9, MUTED);
+    // The department is shown unless the qualification line already names it.
+    const showDept =
+      doctorName && department && !qualifications.toLowerCase().includes(department.toLowerCase());
+    const sub = [qualifications, showDept ? `Department: ${department}` : ""].filter(Boolean);
+    for (const line of sub) {
+      const wrapped: string[] = doc.splitTextToSize(line, W * 0.38);
       doc.text(wrapped, R, dy, { align: "right" });
-      dy += wrapped.length * 4;
+      dy += wrapped.length * 4.2;
     }
-    hy = Math.max(hy, dy);
   }
 
-  y = Math.max(hy, 28) + 1;
-  doc.setDrawColor(ACCENT[0], ACCENT[1], ACCENT[2]);
-  doc.setLineWidth(0.6);
-  doc.line(L, y, R, y);
-
-  y += 7;
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(12);
-  setColor(INK);
-  doc.text("PRESCRIPTION", L, y);
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(8.5);
-  setColor(MUTED);
-  doc.text(`${rxNo}   |   ${fmtDate(issuedOn)}`, R, y, { align: "right" });
+  y = Math.max(hy - 1.5, dy - 1, 26);
+  doc.setFillColor(ACCENT[0], ACCENT[1], ACCENT[2]);
+  doc.rect(L, y, W, 1.3, "F");
   y += 6;
 
-  // ── Patient & visit ──────────────────────────────────────────
+  // ── Patient & visit box ──────────────────────────────────────────────────
   const followUp = parseYmd(d.followUpDate);
   const visitType =
-    visit.consultationMode === "video" ? "Video consultation" : visit.appointmentType || "OPD";
-  section("Patient & visit details");
-  infoGrid([
-    ["Patient name", patient.name],
-    ["Patient ID", patient.id],
-    ["Age / Gender", patient.ageGender],
-    ["Phone", patient.phone],
-    ["Visit date", fmtDate(issuedOn)],
-    ["Time slot", visit.timeSlot || ""],
-    ["Token no.", visit.tokenNo ? `#${visit.tokenNo}` : ""],
-    ["Visit type", visitType],
-    ["Doctor", doctorName],
-    ["Department", department],
-    // The main branch is the clinic itself, so only a sub-branch is named.
-    ...((clinic.branchName ? [["Branch", clinic.branchName]] : []) as [string, string][]),
-    ["Follow-up", followUp ? fmtDate(followUp) : ""],
-  ]);
-  if (clinic.branchAddress || visit.reason) {
-    autoTable(doc, {
-      ...base,
-      startY: y - 7,
-      body: [
-        ...(clinic.branchAddress
-          ? [[clinic.branchName ? "Branch address" : "Address", clinic.branchAddress]]
-          : []),
-        ...(visit.reason ? [["Reason for visit", visit.reason]] : []),
-      ],
-      alternateRowStyles: undefined,
-      columnStyles: { 0: labelCell },
+    visit.consultationMode === "video" ? "Video consultation" : visit.appointmentType || "";
+  const leftRows = (
+    [
+      ["Patient", patient.name],
+      ["ID", patient.id],
+      ["Phone", patient.phone],
+      ["Age / Gender", patient.ageGender],
+      // The main branch is the clinic itself, so only a sub-branch is named.
+      ["Branch", clinic.branchName],
+    ] as [string, string][]
+  ).filter(([, v]) => v && String(v).trim());
+  const time = fmtTime(visit.timeSlot, issuedOn);
+  const rightRows = (
+    [
+      ["Date", fmtShort(issuedOn)],
+      ["Time", time],
+      ["Token", visit.tokenNo ? `#${visit.tokenNo}` : ""],
+      ["Type", visitType],
+      ["Rx No", rxNo],
+    ] as [string, string][]
+  ).filter(([, v]) => v && String(v).trim());
+  const rowsCount = Math.max(leftRows.length, rightRows.length);
+  const reason = visit.reason?.trim() && !d.chiefComplaint?.trim() ? visit.reason.trim() : "";
+  const boxPad = 5;
+  const lineH = 6;
+  const reasonLines: string[] = reason
+    ? doc.splitTextToSize(`Reason for visit: ${reason}`, W - boxPad * 2)
+    : [];
+  const boxH = boxPad * 2 + rowsCount * lineH + reasonLines.length * 4.6 - 1.5;
+  doc.setFillColor(BOX_FILL[0], BOX_FILL[1], BOX_FILL[2]);
+  doc.setDrawColor(BOX_LINE[0], BOX_LINE[1], BOX_LINE[2]);
+  doc.setLineWidth(0.4);
+  doc.rect(L, y, W, boxH, "FD");
+  const colX = [L + boxPad, L + W * 0.56];
+  const rowY0 = y + boxPad + 3.2;
+  font("bold", 9, INK);
+  [leftRows, rightRows].forEach((rows, c) => {
+    rows.forEach(([label, value], r) => {
+      const text = `${label}: ${value}`;
+      const maxW = c === 0 ? W * 0.5 - boxPad : W * 0.44 - boxPad;
+      doc.text(doc.splitTextToSize(text, maxW)[0], colX[c], rowY0 + r * lineH);
     });
-    y = lastY(y) + 7;
+  });
+  if (reasonLines.length) {
+    font("normal", 8.5, INK);
+    doc.text(reasonLines, colX[0], rowY0 + rowsCount * lineH);
   }
+  y += boxH + 6;
 
-  // ── Vitals ───────────────────────────────────────────────────
+  // ── Patient vitals ───────────────────────────────────────────────────────
   const v = d.vitals ?? {};
   const vitals = (
     [
-      ["Blood pressure", v.bp, "mmHg"],
+      ["Blood Pressure", v.bp, "mmHg"],
       ["Pulse", v.pulse, "bpm"],
-      ["Temperature", v.temp, "°F"],
-      ["SpO2", v.spo2, "%"],
-      ["Resp. rate", v.resp, "/min"],
+      ["Temp", v.temp, "°F"],
+      ["Resp Rate", v.resp, "/min"],
       ["Weight", v.weight, "kg"],
       ["Height", v.height, "cm"],
+      ["SpO2", v.spo2, "%"],
     ] as [string, string | undefined, string][]
-  ).filter(([, val]) => val && String(val).trim()) as [string, string, string][];
+  )
+    .filter(([, val]) => val && String(val).trim())
+    .map(([label, val, unit]) => {
+      const value = String(val).trim();
+      // Keep a unit the clinician already typed ("98.6°F", "16/min").
+      const shown = value.toLowerCase().endsWith(unit.toLowerCase().replace("°", ""))
+        ? value
+        : unit === "%" || unit === "°F" || unit === "/min"
+          ? `${value}${unit}`
+          : `${value} ${unit}`;
+      return `${label}: ${shown}`;
+    });
   const wt = Number(v.weight);
   const ht = Number(v.height) / 100;
-  if (wt > 0 && ht > 0) vitals.push(["BMI", (wt / (ht * ht)).toFixed(1), "kg/m²"]);
+  if (wt > 0 && ht > 0) vitals.push(`BMI: ${(wt / (ht * ht)).toFixed(1)}`);
   if (vitals.length > 0) {
-    section("Vitals");
-    const perRow = 4;
-    const rows: string[][] = [];
-    for (let i = 0; i < vitals.length; i += perRow) {
-      const chunk = vitals.slice(i, i + perRow);
-      const head = chunk.map(([label]) => label);
-      const vals = chunk.map(([, value, unit]) => `${value} ${unit}`);
-      while (head.length < perRow) {
-        head.push("");
-        vals.push("");
-      }
-      rows.push(head, vals);
-    }
-    autoTable(doc, {
-      ...base,
-      startY: y,
-      body: rows,
-      alternateRowStyles: undefined,
-      didParseCell: (cell: any) => {
-        if (cell.section !== "body") return;
-        if (cell.row.index % 2 === 0) {
-          cell.cell.styles.fontStyle = "bold";
-          cell.cell.styles.fontSize = 7.5;
-          cell.cell.styles.textColor = MUTED;
-          cell.cell.styles.fillColor = ACCENT_SOFT;
-        } else {
-          cell.cell.styles.fontSize = 10;
-          cell.cell.styles.fontStyle = "bold";
-        }
-      },
-    } as any);
-    y = lastY(y) + 7;
+    section("Patient vitals");
+    columns(vitals, 4);
   }
 
   if (d.chiefComplaint?.trim()) {
     section("Chief complaint");
-    textBlock(d.chiefComplaint.trim());
+    paragraph(d.chiefComplaint.trim());
   }
   if (d.diagnosis?.trim()) {
-    section("Diagnosis");
-    textBlock(d.diagnosis.trim());
+    section("Primary diagnosis");
+    paragraph(d.diagnosis.trim());
   }
 
-  // ── Rx ───────────────────────────────────────────────────────
-  section("Rx - Medicines");
+  // ── Rx (medications) ─────────────────────────────────────────────────────
+  section("Rx (MEDICATIONS)", false);
   const meds = (input.medications ?? []).filter((m) => m && String(m.name ?? "").trim());
   if (meds.length > 0) {
+    const orNot = (s?: string) => (s && String(s).trim() ? String(s).trim() : "Not specified");
     autoTable(doc, {
-      ...base,
-      startY: y,
-      head: [["#", "Medicine", "Dosage", "Frequency", "Route", "Duration", "Instructions"]],
-      body: meds.map((m, i) => [
-        String(i + 1),
-        m.name || "",
-        m.dosage || "",
-        m.frequency || "",
-        m.route || "",
-        m.duration || "",
-        m.instructions || "",
+      theme: "plain",
+      startY: y - 2,
+      margin: { left: L, right: pageW - R, bottom: FOOTER_SPACE, top: TOP },
+      head: [["Drug Name", "Dosage", "Frequency", "Route", "Duration", "Instructions"]],
+      body: meds.map((m) => [
+        String(m.name).trim(),
+        orNot(m.dosage),
+        orNot(m.frequency),
+        orNot(m.route),
+        orNot(m.duration),
+        orNot(m.instructions),
       ]),
-      columnStyles: {
-        0: { cellWidth: 8, halign: "center" },
-        1: { fontStyle: "bold", cellWidth: 38 },
-        6: { cellWidth: 46 },
+      styles: {
+        fontSize: 8.5,
+        cellPadding: { top: 2.6, bottom: 2.6, left: 2.4, right: 2.4 },
+        textColor: INK as any,
+        overflow: "linebreak",
+        valign: "middle",
       },
-    });
-    y = lastY(y) + 7;
+      headStyles: {
+        fillColor: ACCENT as any,
+        textColor: [255, 255, 255] as any,
+        fontStyle: "bold",
+        fontSize: 8.5,
+      },
+      bodyStyles: { fillColor: [255, 255, 255] as any, textColor: [70, 76, 82] as any },
+      // First, third, ... rows shaded, as on the printed pad.
+      alternateRowStyles: { fillColor: ROW_FILL as any },
+      columnStyles: {
+        0: { cellWidth: 34, textColor: INK as any },
+        1: { cellWidth: 25 },
+        2: { cellWidth: 36 },
+        3: { cellWidth: 21 },
+        4: { cellWidth: 27 },
+      },
+    } as any);
+    y = lastY(y) + 8;
   } else {
-    textBlock("No medicines prescribed.");
+    paragraph("No medicines prescribed.");
   }
 
-  // ── Tests suggested ──────────────────────────────────────────
+  // ── Recommended lab tests ────────────────────────────────────────────────
   const tests = (d.labTests ?? []).filter((t) => t && String(t.name ?? "").trim());
-  section("Tests suggested");
   if (tests.length > 0) {
-    autoTable(doc, {
-      ...base,
-      startY: y,
-      head: [["#", "Test / Investigation", "Instructions"]],
-      body: tests.map((t, i) => [String(i + 1), t.name.trim(), t.instructions?.trim() || "-"]),
-      columnStyles: {
-        0: { cellWidth: 8, halign: "center" },
-        1: { fontStyle: "bold", cellWidth: 72 },
-      },
+    section("Recommended lab tests");
+    tests.forEach((t, i) => {
+      const extra = t.instructions?.trim() ? ` - ${t.instructions.trim()}` : "";
+      paragraph(`${i + 1}. ${t.name.trim()}${extra}`);
+      y -= 2;
     });
-    y = lastY(y) + 7;
-  } else {
-    textBlock("No tests advised.");
+    y += 2;
   }
 
-  // ── Referrals ────────────────────────────────────────────────
+  // ── Referrals ────────────────────────────────────────────────────────────
   const referrals = (d.referrals ?? []).filter((r) => r && (r.department || r.doctor || r.notes));
   if (referrals.length > 0) {
     section("Referrals");
-    autoTable(doc, {
-      ...base,
-      startY: y,
-      head: [["#", "Department", "Doctor", "Notes"]],
-      body: referrals.map((r, i) => [
-        String(i + 1),
-        r.department || "-",
-        r.doctor || "-",
-        r.notes || "-",
-      ]),
-      columnStyles: { 0: { cellWidth: 8, halign: "center" } },
+    referrals.forEach((r, i) => {
+      const who = [r.department, r.doctor].filter(Boolean).join(" - ");
+      paragraph(`${i + 1}. ${who || "Referral"}${r.notes ? `: ${r.notes}` : ""}`);
+      y -= 2;
     });
-    y = lastY(y) + 7;
+    y += 2;
   }
 
   if (input.advice?.trim()) {
     section("Advice & instructions");
-    textBlock(input.advice.trim());
+    paragraph(input.advice.trim());
   }
 
-  // ── Follow-up & billing ──────────────────────────────────────
-  const followRows: string[][] = [];
-  if (followUp) {
-    followRows.push([
-      "Next visit",
-      followUp.toLocaleDateString("en-GB", {
-        weekday: "long",
-        day: "2-digit",
-        month: "long",
-        year: "numeric",
-      }),
-    ]);
-  }
-  if (d.followUpNotes?.trim()) followRows.push(["Follow-up notes", d.followUpNotes.trim()]);
+  // ── Follow-up details ────────────────────────────────────────────────────
+  const followLines: string[] = [];
+  if (followUp) followLines.push(`Follow-up Date: ${fmtLong(followUp)}`);
+  if (d.followUpNotes?.trim()) followLines.push(`Notes: ${d.followUpNotes.trim()}`);
   if (Number(d.fee) > 0) {
-    followRows.push(["Consultation fee", `Rs. ${Number(d.fee).toLocaleString("en-IN")}`]);
+    followLines.push(`Consultation Fee: Rs. ${Number(d.fee).toLocaleString("en-IN")}`);
   }
-  if (followRows.length > 0) {
-    section("Follow-up & billing");
-    autoTable(doc, {
-      ...base,
-      startY: y,
-      body: followRows,
-      alternateRowStyles: undefined,
-      columnStyles: { 0: { ...labelCell, cellWidth: 40 } },
-    });
-    y = lastY(y) + 7;
+  if (followLines.length > 0) {
+    section("Follow-up details");
+    for (const line of followLines) {
+      paragraph(line);
+      y -= 2;
+    }
+    y += 2;
   }
 
-  // ── Signature: department under the line ─────────────────────
-  ensureSpace(30);
-  const sigY = y + 16;
-  doc.setDrawColor(MUTED[0], MUTED[1], MUTED[2]);
-  doc.setLineWidth(0.3);
-  doc.line(R - 62, sigY, R, sigY);
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(9.5);
-  setColor(INK);
-  doc.text(department ? `Department: ${department}` : doctorName || "Doctor", R, sigY + 5, {
-    align: "right",
-  });
-  doc.setFont("helvetica", "normal");
-  doc.setFontSize(8);
-  setColor(MUTED);
-  doc.text("Signature & stamp", R, sigY + 9.5, { align: "right" });
+  // ── Authorized signature, bottom right of the last page ─────────────────
+  // Anchored just above the footer line (which sits at pageH - 11), so it only
+  // moves to a new page when the content reaches that far down.
+  const sigTop = pageH - 34;
+  if (y + 2 > sigTop) {
+    doc.addPage();
+    y = TOP;
+  }
+  const sigX = R - 52;
+  doc.setDrawColor(BOX_LINE[0], BOX_LINE[1], BOX_LINE[2]);
+  doc.setLineWidth(0.4);
+  doc.line(sigX, sigTop + 4, R, sigTop + 4);
+  font("bold", 9.5, INK);
+  doc.text("Authorized Signature", sigX, sigTop + 9.5);
+  font("italic", 8.5, MUTED);
+  let sy = sigTop + 14;
+  if (doctorName) {
+    doc.text(doctorName.toUpperCase(), sigX, sy);
+    sy += 4;
+  }
+  if (department) {
+    font("normal", 8, MUTED);
+    doc.text(`Department: ${department}`, sigX, sy);
+  }
 
-  // ── Footer on every page ─────────────────────────────────────
+  // ── Footer on every page ─────────────────────────────────────────────────
   const pages = doc.getNumberOfPages();
   for (let p = 1; p <= pages; p++) {
     doc.setPage(p);
-    doc.setDrawColor(HAIRLINE[0], HAIRLINE[1], HAIRLINE[2]);
-    doc.setLineWidth(0.3);
-    doc.line(L, pageH - 15, R, pageH - 15);
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(7.5);
-    setColor(MUTED);
+    font("normal", 7.5, MUTED);
     doc.text(
-      `${clinic.name}${clinic.branchName ? ` - ${clinic.branchName}` : ""}   |   ${rxNo}`,
+      "This is an electronically generated prescription. No physical signature required.",
       L,
-      pageH - 10,
-    );
-    doc.text(`Page ${p} of ${pages}`, R, pageH - 10, { align: "right" });
-    doc.text(
-      "Electronically generated prescription. Valid only with the doctor's signature and stamp.",
-      L,
-      pageH - 6,
+      pageH - 11,
     );
     // Clickable BookMyTime link, bottom right.
     const prefix = "Powered by ";
     const linkText = "bookmytime.tech";
     const linkW = doc.getTextWidth(linkText);
     const prefixW = doc.getTextWidth(prefix);
-    doc.text(prefix, R - linkW - prefixW, pageH - 6);
+    doc.text(prefix, R - linkW - prefixW, pageH - 11);
     setColor(ACCENT);
-    doc.textWithLink(linkText, R - linkW, pageH - 6, { url: BOOKMYTIME_URL });
-    setColor(MUTED);
+    doc.textWithLink(linkText, R - linkW, pageH - 11, { url: BOOKMYTIME_URL });
+    if (pages > 1) {
+      setColor(MUTED);
+      doc.text(`Page ${p} of ${pages}`, R, pageH - 6.5, { align: "right" });
+    }
   }
   return doc;
 }
