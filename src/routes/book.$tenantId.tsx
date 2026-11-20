@@ -491,7 +491,18 @@ function PatientBookingPage() {
   // Req 6.1 — the added arm. Every hook above has already run, and the guards
   // added to the slot-loading effects keep the shared clinic paths idle here.
   if (isRestaurant) {
-    return <RestaurantBookingForm tenantId={tenantId} restaurantName={clinicName} />;
+    return (
+      <RestaurantBookingForm
+        tenantId={tenantId}
+        restaurantName={clinicName}
+        branches={locations}
+        initialBranchId={
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search).get("branch")
+            : null
+        }
+      />
+    );
   }
 
   const selectedDoctor = doctors.find((d) => d.id === selectedDoctorId);
@@ -1748,7 +1759,14 @@ export interface RestaurantBookingResponse {
 
 /** Injectable so the DOM suite can drive request/response interleavings. */
 export type FetchRestaurantAvailability = (opts: {
-  data: { tenantId: string; date: string; partySize: number; reqId: number };
+  data: {
+    tenantId: string;
+    date: string;
+    partySize: number;
+    reqId: number;
+    /** Absent = the main restaurant; otherwise an active branch. */
+    locationId?: string;
+  };
 }) => Promise<RestaurantAvailabilityResponse>;
 
 export type CreateRestaurantBooking = (opts: {
@@ -1766,6 +1784,8 @@ export type CreateRestaurantBooking = (opts: {
     specialRequests?: string;
     /** Guest's choice on the WhatsApp booking-updates checkbox. */
     whatsappConsent?: boolean;
+    /** Absent = the main restaurant; otherwise an active branch. */
+    locationId?: string;
   };
 }) => Promise<RestaurantBookingResponse>;
 
@@ -1807,7 +1827,8 @@ export type RestaurantFormAction =
   | { type: "requestFailed"; reqId: number }
   | { type: "selectSlot"; startMinutes: number }
   | { type: "activateTable"; table: LayoutTable }
-  | { type: "clearTableSelection" };
+  | { type: "clearTableSelection" }
+  | { type: "resetAvailability" };
 
 /**
  * Req 6.4 — a response is applied only when its echoed booking date and Party_Size
@@ -1931,6 +1952,16 @@ export function restaurantFormReducer(
     }
     case "clearTableSelection":
       return { ...state, selection: { ...INITIAL_TABLE_SELECTION } };
+    case "resetAvailability":
+      // A different branch has its own hours, rules and tables: nothing chosen
+      // for the previous branch still applies.
+      return {
+        ...state,
+        availability: null,
+        pendingReqId: null,
+        selectedSlotStart: null,
+        selection: tableSelectionReducer(state.selection, { type: "reset" }),
+      };
     default:
       return state;
   }
@@ -1948,7 +1979,7 @@ export function restaurantFormReducer(
  * exactly what it receives.
  */
 export type FetchPublicRestaurantMenu = (opts: {
-  data: { tenantId: string };
+  data: { tenantId: string; locationId?: string };
 }) => Promise<{ categories: MenuCategory[] }>;
 
 /**
@@ -2042,6 +2073,21 @@ export interface RestaurantBookingFormProps {
   createBooking?: CreateRestaurantBooking;
   /** Public menu read; defaults to the real server function, injected in tests. */
   fetchMenu?: FetchPublicRestaurantMenu;
+  /**
+   * The restaurant's ACTIVE branches. When there is at least one, the guest
+   * picks the main restaurant or a branch; each has its own hours, rules,
+   * tables and menu.
+   */
+  branches?: ReadonlyArray<RestaurantBookingBranch>;
+  /** A branch id from the booking link (`?branch=`), preselected when valid. */
+  initialBranchId?: string | null;
+}
+
+export interface RestaurantBookingBranch {
+  id: string;
+  name: string;
+  city?: string | null;
+  address?: string | null;
 }
 
 const inputClasses = (invalid: boolean) =>
@@ -2055,8 +2101,26 @@ export function RestaurantBookingForm({
   fetchAvailability = getRestaurantAvailabilityServerFn as unknown as FetchRestaurantAvailability,
   createBooking = createRestaurantBookingPublicServerFn as unknown as CreateRestaurantBooking,
   fetchMenu = getPublicRestaurantMenuServerFn as unknown as FetchPublicRestaurantMenu,
+  branches = [],
+  initialBranchId = null,
 }: RestaurantBookingFormProps) {
   const [state, dispatch] = useReducer(restaurantFormReducer, INITIAL_RESTAURANT_FORM_STATE);
+  // "" = the main restaurant; otherwise the id of an active branch.
+  const [branchId, setBranchId] = useState<string>(() =>
+    initialBranchId && branches.some((b) => b.id === initialBranchId) ? initialBranchId : "",
+  );
+  const selectedBranch = branches.find((b) => b.id === branchId) ?? null;
+  const locationId = selectedBranch ? selectedBranch.id : null;
+  const venueName = selectedBranch
+    ? `${restaurantName ?? ""}${restaurantName ? " · " : ""}${selectedBranch.name}`
+    : restaurantName;
+  const chooseBranch = (id: string) => {
+    if (id === branchId) return;
+    setBranchId(id);
+    setErrors({});
+    setSubmitError("");
+    dispatch({ type: "resetAvailability" });
+  };
 
   const [guestName, setGuestName] = useState("");
   const [phone, setPhone] = useState("");
@@ -2079,7 +2143,7 @@ export function RestaurantBookingForm({
   useEffect(() => {
     if (!tenantId) return;
     let cancelled = false;
-    fetchMenu({ data: { tenantId } })
+    fetchMenu({ data: locationId ? { tenantId, locationId } : { tenantId } })
       .then((response) => {
         if (!cancelled) setMenuCategories(response?.categories ?? []);
       })
@@ -2092,7 +2156,7 @@ export function RestaurantBookingForm({
     };
     // `fetchMenu` is stable for the lifetime of the mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenantId]);
+  }, [tenantId, locationId]);
 
   const availability = state.availability;
   const maxPartySize = availability?.maxPartySize ?? DEFAULT_SETTINGS.maxPartySize;
@@ -2107,26 +2171,37 @@ export function RestaurantBookingForm({
     const partySize = state.partySize;
     const date = state.date;
 
+    // A reply for a branch the guest has since left is ignored.
+    let superseded = false;
     const handle = setTimeout(() => {
       const reqId = ++reqIdRef.current;
       dispatch({ type: "requestIssued", reqId });
-      fetchAvailability({ data: { tenantId, date, partySize, reqId } })
+      fetchAvailability({
+        data: locationId
+          ? { tenantId, date, partySize, reqId, locationId }
+          : { tenantId, date, partySize, reqId },
+      })
         .then((response) => {
+          if (superseded) return;
           dispatch({
             type: "responseReceived",
             response: { ...response, reqId: response?.reqId ?? reqId },
           });
         })
         .catch((err) => {
+          if (superseded) return;
           console.error("Failed to load restaurant availability:", err);
           dispatch({ type: "requestFailed", reqId });
         });
     }, AVAILABILITY_DEBOUNCE_MS);
 
-    return () => clearTimeout(handle);
+    return () => {
+      superseded = true;
+      clearTimeout(handle);
+    };
     // `fetchAvailability` is stable for the lifetime of the mount.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tenantId, state.partySize, state.date]);
+  }, [tenantId, state.partySize, state.date, locationId]);
 
   const slots =
     availability && !availability.closed && !availability.outOfWindow ? availability.slots : [];
@@ -2178,6 +2253,7 @@ export function RestaurantBookingForm({
               : [TABLE_SELECTION_ANY],
           specialRequests,
           whatsappConsent,
+          ...(locationId ? { locationId } : {}),
         },
       });
       if (result?.success) setBooking(result);
@@ -2201,8 +2277,7 @@ export function RestaurantBookingForm({
             <div>
               <h2 className="text-lg font-bold text-zinc-900">Table Booked!</h2>
               <p className="mt-1 text-xs text-zinc-400">
-                Your table at <strong className="text-zinc-700">{restaurantName}</strong> is
-                reserved.
+                Your table at <strong className="text-zinc-700">{venueName}</strong> is reserved.
               </p>
             </div>
 
@@ -2213,6 +2288,18 @@ export function RestaurantBookingForm({
                   #{booking.tokenNo}
                 </span>
               </div>
+              {selectedBranch && (
+                <div className="flex justify-between gap-3">
+                  <span className="text-zinc-400 font-bold uppercase text-[9px]">Branch</span>
+                  <span
+                    data-testid="booking-branch"
+                    className="font-semibold text-zinc-750 text-right"
+                  >
+                    {selectedBranch.name}
+                    {selectedBranch.city ? `, ${selectedBranch.city}` : ""}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span className="text-zinc-400 font-bold uppercase text-[9px]">Table</span>
                 <span data-testid="booking-table" className="font-semibold text-zinc-750">
@@ -2256,12 +2343,77 @@ export function RestaurantBookingForm({
           <div>
             <h1 className="text-base sm:text-lg font-bold text-zinc-900">Book a Table</h1>
             <p className="text-[10px] sm:text-xs text-zinc-400">
-              Table booking portal for <strong className="text-brand">{restaurantName}</strong>
+              Table booking portal for <strong className="text-brand">{venueName}</strong>
             </p>
           </div>
         </div>
 
         <form onSubmit={handleSubmit} className="mt-6 space-y-3 sm:space-y-4" noValidate>
+          {/* Branch — only when the restaurant has at least one active branch. */}
+          {branches.length > 0 && (
+            <div className="space-y-1">
+              <span
+                id="resto-branch-label"
+                className="text-[9px] sm:text-[10px] font-bold text-zinc-400 uppercase pl-1"
+              >
+                Branch
+              </span>
+              <div
+                role="radiogroup"
+                aria-labelledby="resto-branch-label"
+                data-testid="branch-picker"
+                className="grid gap-2 sm:grid-cols-2"
+              >
+                {[
+                  {
+                    id: "",
+                    name: restaurantName || "Main restaurant",
+                    city: null,
+                    address: null,
+                    main: true,
+                  },
+                  ...branches.map((b) => ({ ...b, main: false })),
+                ].map((option) => {
+                  const selected = option.id === branchId;
+                  const place = [option.address, option.city]
+                    .filter((part) => part && String(part).trim())
+                    .join(", ");
+                  return (
+                    <button
+                      key={option.id || "main"}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      data-testid={`branch-option-${option.id || "main"}`}
+                      onClick={() => chooseBranch(option.id)}
+                      disabled={submitting}
+                      className={`flex items-start gap-2 rounded-2xl border px-3 py-2 text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                        selected
+                          ? "border-brand bg-brand/5"
+                          : "border-zinc-200 bg-white hover:bg-zinc-50"
+                      }`}
+                    >
+                      <MapPin
+                        className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${selected ? "text-brand" : "text-zinc-400"}`}
+                      />
+                      <span className="min-w-0">
+                        <span className="block truncate text-[11px] sm:text-xs font-bold text-zinc-800">
+                          {option.name}
+                        </span>
+                        <span className="block truncate text-[9px] sm:text-[10px] font-semibold text-zinc-400">
+                          {option.main ? "Main restaurant" : place || "Branch"}
+                        </span>
+                      </span>
+                      {selected && (
+                        <Check className="ml-auto mt-0.5 h-3.5 w-3.5 shrink-0 text-brand" />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Guest name */}
           <div className="space-y-1">
             <label

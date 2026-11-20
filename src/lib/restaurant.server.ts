@@ -610,6 +610,21 @@ export function settingsLocationKey(locationId?: string | null): string {
   return locationId === null || locationId === undefined ? "" : String(locationId).trim();
 }
 
+/**
+ * True when `locationId` is an ACTIVE branch of the tenant. The public booking
+ * page uses it so a guest can only book a real, active branch of this restaurant.
+ */
+export async function isActiveRestaurantBranch(
+  tenantId: string,
+  locationId: string,
+): Promise<boolean> {
+  const row = await queryOne<any>(
+    "SELECT id FROM Location WHERE id = ? AND tenantId = ? AND isActive = 1 LIMIT 1",
+    [locationId, tenantId],
+  );
+  return !!row;
+}
+
 /** The stored Service_Settings of a Location, or null when no row exists. */
 export async function getSettings(
   tenantId: string,

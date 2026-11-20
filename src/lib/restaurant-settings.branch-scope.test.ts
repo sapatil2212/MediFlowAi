@@ -96,6 +96,8 @@ describe("branch Restaurant Profile", () => {
     expect(deps.getBranchProfile).toHaveBeenCalledWith(TENANT, BRANCH);
     expect(deps.getTenantProfile).not.toHaveBeenCalled();
     expect(deps.getOnboardingProfile).not.toHaveBeenCalled();
+    // The branch's booking link preselects the branch on the public page.
+    expect(view.bookingPath).toBe(`/book/${TENANT}?branch=${BRANCH}`);
     expect(view.profile.restaurantName).toBe("");
     expect(view.profile.address).toBe("");
     expect(view.profile.contactNumber).toBe("");

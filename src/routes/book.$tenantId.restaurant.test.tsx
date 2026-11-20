@@ -243,7 +243,7 @@ const bookingResponseFor = (data: {
 // ---------------------------------------------------------------------------
 
 interface PendingAvailabilityCall {
-  data: { tenantId: string; date: string; partySize: number; reqId: number };
+  data: Parameters<FetchRestaurantAvailability>[0]["data"];
   resolve: (response: RestaurantAvailabilityResponse) => void;
   reject: (error: unknown) => void;
 }
@@ -993,5 +993,148 @@ describe("PublicRestaurantMenu and formatMenuItemPrice", () => {
     // Defensive: a non-finite or negative value never renders a broken price.
     expect(formatMenuItemPrice(Number.NaN)).toBe("₹0.00");
     expect(formatMenuItemPrice(-5)).toBe("₹0.00");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Branch picker: the guest books the main restaurant or one active branch.
+// ---------------------------------------------------------------------------
+
+const BRANCHES = [
+  { id: "br-warje", name: "Warje Branch", city: "Pune", address: "Ridhi sadan apartment" },
+  { id: "br-baner", name: "Baner Branch", city: "Pune", address: null },
+];
+
+describe("The branch picker", () => {
+  const mountWithBranches = (opts: {
+    fetchAvailability: FetchRestaurantAvailability;
+    createBooking?: CreateRestaurantBooking;
+    fetchMenu?: FetchPublicRestaurantMenu;
+    initialBranchId?: string | null;
+  }) =>
+    render(
+      <RestaurantBookingForm
+        tenantId={TENANT_ID}
+        restaurantName={RESTAURANT_NAME}
+        fetchAvailability={opts.fetchAvailability}
+        createBooking={opts.createBooking ?? forbiddenCreateBooking}
+        fetchMenu={opts.fetchMenu ?? emptyFetchMenu}
+        branches={BRANCHES}
+        initialBranchId={opts.initialBranchId ?? null}
+      />,
+    );
+
+  it("is not shown when the restaurant has no branches", () => {
+    mountForm(autoAvailability().fetchAvailability);
+    expect(screen.queryByTestId("branch-picker")).toBeNull();
+  });
+
+  it("lists the main restaurant first and defaults to it", () => {
+    mountWithBranches({ fetchAvailability: autoAvailability().fetchAvailability });
+    const options = screen.getAllByRole("radio");
+    expect(options.map((o) => o.textContent)).toEqual([
+      expect.stringContaining(RESTAURANT_NAME),
+      expect.stringContaining("Warje Branch"),
+      expect.stringContaining("Baner Branch"),
+    ]);
+    expect(screen.getByTestId("branch-option-main").getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("asks for the main restaurant's availability without a locationId", async () => {
+    const { requests, fetchAvailability } = autoAvailability();
+    mountWithBranches({ fetchAvailability });
+    choosePartySize(2);
+    chooseDate(DATES[0]);
+    await advance(AVAILABILITY_DEBOUNCE_MS);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).not.toHaveProperty("locationId");
+  });
+
+  it("sends the chosen branch to availability, the menu and the booking", async () => {
+    const { requests, fetchAvailability } = autoAvailability();
+    const { sent, createBooking } = recordingCreateBooking();
+    const menuCalls: Array<{ tenantId: string; locationId?: string }> = [];
+    const fetchMenu: FetchPublicRestaurantMenu = async ({ data }) => {
+      menuCalls.push(data);
+      return { categories: [] };
+    };
+    mountWithBranches({ fetchAvailability, createBooking, fetchMenu });
+    await flushMenu();
+
+    fireEvent.click(screen.getByTestId("branch-option-br-warje"));
+    await flushMenu();
+    expect(menuCalls.at(-1)).toEqual({ tenantId: TENANT_ID, locationId: "br-warje" });
+    expect(screen.getByText(`${RESTAURANT_NAME} · Warje Branch`)).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("Guest name"), { target: { value: "Asha" } });
+    fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "9876543210" } });
+    choosePartySize(2);
+    chooseDate(DATES[0]);
+    await advance(AVAILABILITY_DEBOUNCE_MS);
+    expect(requests.at(-1)?.locationId).toBe("br-warje");
+
+    const [firstSlotStart] = slotStartsFor(DATES[0], 2, requests.at(-1)!.reqId);
+    fireEvent.click(slotButton(firstSlotStart));
+    await submitForm();
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0].locationId).toBe("br-warje");
+    expect(screen.getByTestId("booking-branch").textContent).toContain("Warje Branch");
+  });
+
+  it("clears the chosen slot and asks again when the guest switches branch", async () => {
+    const { requests, fetchAvailability } = autoAvailability();
+    mountWithBranches({ fetchAvailability });
+    choosePartySize(2);
+    chooseDate(DATES[0]);
+    await advance(AVAILABILITY_DEBOUNCE_MS);
+    const [firstSlotStart] = slotStartsFor(DATES[0], 2, requests.at(-1)!.reqId);
+    fireEvent.click(slotButton(firstSlotStart));
+    expect(slotButton(firstSlotStart).getAttribute("aria-pressed")).toBe("true");
+
+    fireEvent.click(screen.getByTestId("branch-option-br-baner"));
+    // The previous branch's slots are gone until the new branch answers.
+    expect(renderedSlotStarts()).toEqual([]);
+    await advance(AVAILABILITY_DEBOUNCE_MS);
+    expect(requests.at(-1)?.locationId).toBe("br-baner");
+    const fresh = slotStartsFor(DATES[0], 2, requests.at(-1)!.reqId);
+    expect(renderedSlotStarts()).toEqual(fresh);
+    expect(slotButton(fresh[0]).getAttribute("aria-pressed")).not.toBe("true");
+  });
+
+  it("ignores a late reply for the branch the guest left", async () => {
+    const { calls, fetchAvailability } = manualAvailability();
+    mountWithBranches({ fetchAvailability });
+    choosePartySize(2);
+    chooseDate(DATES[0]);
+    await advance(AVAILABILITY_DEBOUNCE_MS);
+    const mainCall = calls[0];
+
+    fireEvent.click(screen.getByTestId("branch-option-br-warje"));
+    await advance(AVAILABILITY_DEBOUNCE_MS);
+    const branchCall = calls[1];
+    expect(branchCall.data).toMatchObject({ locationId: "br-warje" });
+
+    // The main restaurant's reply lands after the switch and must not render.
+    await settle(mainCall, availabilityFor(mainCall.data.reqId, DATES[0], 2));
+    expect(renderedSlotStarts()).toEqual([]);
+
+    await settle(branchCall, availabilityFor(branchCall.data.reqId, DATES[0], 2));
+    expect(renderedSlotStarts()).toEqual(slotStartsFor(DATES[0], 2, branchCall.data.reqId));
+  });
+
+  it("preselects the branch from the booking link and ignores an unknown one", () => {
+    const first = mountWithBranches({
+      fetchAvailability: autoAvailability().fetchAvailability,
+      initialBranchId: "br-baner",
+    });
+    expect(screen.getByTestId("branch-option-br-baner").getAttribute("aria-checked")).toBe("true");
+    first.unmount();
+
+    mountWithBranches({
+      fetchAvailability: autoAvailability().fetchAvailability,
+      initialBranchId: "not-a-branch",
+    });
+    expect(screen.getByTestId("branch-option-main").getAttribute("aria-checked")).toBe("true");
   });
 });

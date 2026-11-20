@@ -967,7 +967,10 @@ function buildRestaurantProfileView(
   const access = context.access as ResolvedAccess | null;
   const configPermission = access?.restaurant_config?.permission ?? null;
   return {
-    bookingPath: canonicalBookingPath(context.tenantId),
+    // A branch's link opens the booking page with that branch preselected.
+    bookingPath: context.scope.locationId
+      ? `${canonicalBookingPath(context.tenantId)}?branch=${encodeURIComponent(context.scope.locationId)}`
+      : canonicalBookingPath(context.tenantId),
     tenantId: context.tenantId,
     // The tenant profile provides every restaurant field; an absent row yields
     // fully-trimmed empty defaults from the same pure normalizer used on save.

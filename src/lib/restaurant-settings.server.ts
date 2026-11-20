@@ -1688,8 +1688,22 @@ export class RestaurantSettingsRepository {
     return this.deleteMenuCategory(scope, categoryId);
   }
 
-  async getPublicRestaurantMenu(tenantId: string): Promise<MenuCategory[]> {
-    return this.listMenu({ tenantId, locationId: null }, true);
+  /**
+   * The guest menu of the main restaurant (null) or of one ACTIVE branch. A
+   * branch id that is not an active branch of the tenant yields no menu.
+   */
+  async getPublicRestaurantMenu(
+    tenantId: string,
+    locationId: string | null = null,
+  ): Promise<MenuCategory[]> {
+    if (locationId) {
+      const branch = await this.runner.queryOne<any>(
+        "SELECT id FROM Location WHERE id = ? AND tenantId = ? AND isActive = 1 LIMIT 1",
+        [locationId, tenantId],
+      );
+      if (!branch) return [];
+    }
+    return this.listMenu({ tenantId, locationId }, true);
   }
 
   async getWhatsAppConfig(tenantId: string): Promise<WhatsAppAlertConfig | null> {

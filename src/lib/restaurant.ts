@@ -83,6 +83,7 @@ import {
   getClosuresForDate,
   getHours,
   getHoursForWeekday,
+  isActiveRestaurantBranch,
   getResolvedSettings,
   getRestaurantOverviewAnalytics,
   getTableById,
@@ -244,6 +245,25 @@ function sessionBranchLocation(user: any): string | null {
   return id;
 }
 
+/** Shown when a public request names a branch that is not an active branch of the restaurant. */
+export const MSG_BRANCH_NOT_BOOKABLE = "This branch is not taking bookings";
+
+/**
+ * The Location a PUBLIC request books at: null for the main restaurant, or the
+ * named branch after checking it is an active branch of this restaurant.
+ */
+async function requirePublicBranch(
+  tenantId: string,
+  locationId?: string | null,
+): Promise<string | null> {
+  const scoped = scopeLocation(locationId);
+  if (scoped === null) return null;
+  if (!(await isActiveRestaurantBranch(tenantId, scoped))) {
+    throw new Error(MSG_BRANCH_NOT_BOOKABLE);
+  }
+  return scoped;
+}
+
 /** Req 11.7 — an absent Location means the Primary_Location (`locationId IS NULL`). */
 function scopeLocation(locationId?: string | null): string | null {
   const raw = locationId === null || locationId === undefined ? "" : String(locationId).trim();
@@ -357,7 +377,7 @@ export const getRestaurantAvailabilityServerFn = createServerFn({ method: "GET" 
     const profile = await requireRestaurantTenant(data.tenantId);
 
     // Step 4 — snapshot in, pure computation, value out.
-    const locationId = scopeLocation(data.locationId);
+    const locationId = await requirePublicBranch(data.tenantId, data.locationId);
     const { settings, availability, tables, now } = await loadSnapshot(
       data.tenantId,
       data.date,
@@ -552,7 +572,7 @@ export const createRestaurantBookingPublicServerFn = createServerFn({ method: "P
     const profile = await requireRestaurantTenant(data.tenantId);
 
     // Step 4a — the snapshot the request is validated against.
-    const locationId = scopeLocation(data.locationId);
+    const locationId = await requirePublicBranch(data.tenantId, data.locationId);
     const partySize = Number(data.partySize);
     const date = String(data.date ?? "").trim();
     const { settings, availability, tables } = await loadSnapshot(

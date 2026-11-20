@@ -19,8 +19,9 @@ import { publicMenu, trimmedString, type MenuCategory } from "./restaurant-setti
 // repository (`./restaurant-settings.server`), the pure model helpers
 // (`./restaurant-settings-model`), `@tanstack/react-start`, and `node:crypto`.
 //
-// The projection is always primary-scope (`locationId IS NULL`, Req 9.5): the
-// public page addresses the owner's unscoped restaurant, never a branch. Row
+// The projection is the main restaurant's (`locationId IS NULL`) unless the
+// guest picked a branch, in which case it is that ACTIVE branch's own menu
+// (an unknown or inactive branch yields no menu). Row
 // access returns categories whose only items are `available`, and the pure
 // `publicMenu` projection re-applies canonical ordering and drops every empty
 // category (Req 6.10, 11.4). An `unavailable` item is therefore never exposed
@@ -33,8 +34,8 @@ import { publicMenu, trimmedString, type MenuCategory } from "./restaurant-setti
 // ---------------------------------------------------------------------------
 
 export interface PublicRestaurantMenuDependencies {
-  /** Primary-scope, available-only menu row access. */
-  getPublicRestaurantMenu(tenantId: string): Promise<MenuCategory[]>;
+  /** Available-only menu rows of the main restaurant (null) or an active branch. */
+  getPublicRestaurantMenu(tenantId: string, locationId?: string | null): Promise<MenuCategory[]>;
   /** Records a read failure with a correlation id for later diagnosis. */
   logReadFailure(correlationId: string, tenantId: string, error: unknown): void;
   /** Supplies a fresh correlation id per failed read. */
@@ -55,8 +56,8 @@ function logPublicMenuReadFailure(correlationId: string, tenantId: string, error
 // Node-only import here would break hydration on every page.
 const defaultPublicMenuDependencies = createServerOnlyFn(
   (): PublicRestaurantMenuDependencies => ({
-    getPublicRestaurantMenu: (tenantId) =>
-      restaurantSettingsRepository.getPublicRestaurantMenu(tenantId),
+    getPublicRestaurantMenu: (tenantId, locationId) =>
+      restaurantSettingsRepository.getPublicRestaurantMenu(tenantId, locationId ?? null),
     logReadFailure: logPublicMenuReadFailure,
     newCorrelationId: () => randomUUID(),
   }),
@@ -75,13 +76,16 @@ export function createPublicRestaurantMenuReader(
   };
 
   return {
-    async read(tenantId: string): Promise<MenuCategory[]> {
+    async read(tenantId: string, locationId: string | null = null): Promise<MenuCategory[]> {
       const trimmedTenantId = trimmedString(tenantId);
+      const branchId = trimmedString(locationId ?? "") || null;
       // A blank tenant id can never resolve a menu; treat it as an empty
       // informational projection rather than a hard error.
       if (!trimmedTenantId) return [];
       try {
-        const categories = await dependencies.getPublicRestaurantMenu(trimmedTenantId);
+        const categories = branchId
+          ? await dependencies.getPublicRestaurantMenu(trimmedTenantId, branchId)
+          : await dependencies.getPublicRestaurantMenu(trimmedTenantId);
         // Re-apply the pure projection so ordering and empty-category dropping
         // hold regardless of how the rows were assembled (Req 6.10, 11.4).
         return publicMenu(categories);
@@ -107,8 +111,11 @@ const publicRestaurantMenuReader = createServerOnlyFn(
  * restaurant tenant, or an empty array on failure or when no available item
  * exists.
  */
-export function getPublicRestaurantMenu(tenantId: string): Promise<MenuCategory[]> {
-  return publicRestaurantMenuReader().read(tenantId);
+export function getPublicRestaurantMenu(
+  tenantId: string,
+  locationId: string | null = null,
+): Promise<MenuCategory[]> {
+  return publicRestaurantMenuReader().read(tenantId, locationId);
 }
 
 /**
@@ -117,11 +124,12 @@ export function getPublicRestaurantMenu(tenantId: string): Promise<MenuCategory[
  * omit the menu section (Req 6.9-6.11, 9.5, 11.4).
  */
 export const getPublicRestaurantMenuServerFn = createServerFn({ method: "GET" })
-  .validator((data: { tenantId: string }) => {
+  .validator((data: { tenantId: string; locationId?: string | null }) => {
     const tenantId = trimmedString(data?.tenantId);
     if (!tenantId) throw new Error("Tenant ID is required");
-    return { tenantId };
+    const locationId = trimmedString(data?.locationId ?? "") || null;
+    return { tenantId, locationId };
   })
   .handler(async ({ data }) => ({
-    categories: await getPublicRestaurantMenu(data.tenantId),
+    categories: await getPublicRestaurantMenu(data.tenantId, data.locationId),
   }));
