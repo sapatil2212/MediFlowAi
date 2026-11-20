@@ -1372,6 +1372,7 @@ export const getAppointmentsServerFn = createServerFn({ method: "GET" }).handler
     appointmentType: apt.appointmentType || "",
     patientId: apt.patientId || "",
     tokenNo: apt.tokenNo || null,
+    locationId: apt.locationId || null,
     consultationMode: apt.consultationMode || "in_person",
     createdAt:
       apt.createdAt instanceof Date
@@ -1449,9 +1450,12 @@ export const getSubLocationBookingsServerFn = createServerFn({ method: "GET" }).
         whatsapp: apt.whatsapp || "",
         appointmentType: apt.appointmentType || "",
         tokenNo: apt.tokenNo || null,
+        patientId: apt.patientId || "",
+        consultationMode: apt.consultationMode || "in_person",
         locationId: apt.locationId,
         locationName: loc ? loc.name : "",
         locationCity: loc ? loc.city || "" : "",
+        locationAddress: loc ? [loc.address, loc.city].filter(Boolean).join(", ") : "",
         createdAt:
           apt.createdAt instanceof Date
             ? apt.createdAt.toISOString()

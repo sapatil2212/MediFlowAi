@@ -26,6 +26,9 @@ export interface RxDetails {
     reason?: string;
     appointmentType?: string;
     consultationMode?: string;
+    /** Sub-branch of the visit; empty for the main branch. */
+    branchName?: string;
+    branchAddress?: string;
   };
   vitals?: {
     bp?: string;
@@ -83,6 +86,9 @@ const HAIRLINE: [number, number, number] = [214, 220, 226];
 const ZEBRA: [number, number, number] = [248, 250, 251];
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
+
+/** Printed as a clickable link in every page footer. */
+export const BOOKMYTIME_URL = "https://bookmytime.tech";
 
 /** "2026-11-25" → local date (no UTC shift). */
 export function parseYmd(value: string | undefined | null): Date | null {
@@ -244,7 +250,7 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
     doc.setFontSize(8.5);
     setColor(MUTED);
     let dy = 20.5;
-    const lines = [qualifications, doctorName ? department && `Department of ${department}` : ""];
+    const lines = [qualifications, doctorName ? department && `Department: ${department}` : ""];
     for (const line of lines.filter(Boolean) as string[]) {
       const wrapped: string[] = doc.splitTextToSize(line, W * 0.4);
       doc.text(wrapped, R, dy, { align: "right" });
@@ -285,7 +291,8 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
     ["Visit type", visitType],
     ["Doctor", doctorName],
     ["Department", department],
-    ["Branch", clinic.branchName],
+    // The main branch is the clinic itself, so only a sub-branch is named.
+    ...((clinic.branchName ? [["Branch", clinic.branchName]] : []) as [string, string][]),
     ["Follow-up", followUp ? fmtDate(followUp) : ""],
   ]);
   if (clinic.branchAddress || visit.reason) {
@@ -293,7 +300,9 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
       ...base,
       startY: y - 7,
       body: [
-        ...(clinic.branchAddress ? [["Branch address", clinic.branchAddress]] : []),
+        ...(clinic.branchAddress
+          ? [[clinic.branchName ? "Branch address" : "Address", clinic.branchAddress]]
+          : []),
         ...(visit.reason ? [["Reason for visit", visit.reason]] : []),
       ],
       alternateRowStyles: undefined,
@@ -471,7 +480,7 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   doc.setFont("helvetica", "bold");
   doc.setFontSize(9.5);
   setColor(INK);
-  doc.text(department ? `Department of ${department}` : doctorName || "Doctor", R, sigY + 5, {
+  doc.text(department ? `Department: ${department}` : doctorName || "Doctor", R, sigY + 5, {
     align: "right",
   });
   doc.setFont("helvetica", "normal");
@@ -500,6 +509,15 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
       L,
       pageH - 6,
     );
+    // Clickable BookMyTime link, bottom right.
+    const prefix = "Powered by ";
+    const linkText = "bookmytime.tech";
+    const linkW = doc.getTextWidth(linkText);
+    const prefixW = doc.getTextWidth(prefix);
+    doc.text(prefix, R - linkW - prefixW, pageH - 6);
+    setColor(ACCENT);
+    doc.textWithLink(linkText, R - linkW, pageH - 6, { url: BOOKMYTIME_URL });
+    setColor(MUTED);
   }
   return doc;
 }

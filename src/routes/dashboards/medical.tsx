@@ -4572,6 +4572,53 @@ function MedicalDashboardPage() {
     }
   };
 
+  /** Opens the consultation / prescription form for one appointment. */
+  const startConsultation = (apt: any) => {
+    setSelectedAptForConsultation(apt);
+    const pid = resolvePatientForApt(apt);
+    setScribePatientId(pid);
+    setLiveTranscript(apt.reason || "");
+    setConsultationChiefComplaint(apt.reason || "");
+    setConsultationDiagnosis("");
+    setConsultationAdvice("");
+    setPrescriptionMedications([]);
+    setConsultationLabTests([]);
+    setConsultationReferrals([]);
+    setConsultationFollowUpDate("");
+    setConsultationFollowUpNotes("");
+    setConsultationFee(1500);
+    setConsultationPrivateNotes("");
+    setVitalBP("120/80");
+    setVitalPulse("72");
+    setVitalTemp("98.6");
+    setVitalWeight("70");
+    setVitalHeight("170");
+    setVitalSpO2("98");
+    setVitalRespRate("16");
+    setPatientChartData(null);
+    if (pid) {
+      getPatientChartServerFn({ data: { patientId: pid } })
+        .then((res) => setPatientChartData(res))
+        .catch((err) => console.error(err));
+    }
+    setActiveTab("scribe");
+  };
+
+  // The consultation stays open after "Save & Record EHR" so the doctor can
+  // download or email the prescription. A second save of the same visit asks
+  // first, because it records the consultation again.
+  const savedConsultationRef = useRef<{ aptId: string; followUpDate: string } | null>(null);
+  const [savedConsultationAptId, setSavedConsultationAptId] = useState<string | null>(null);
+  const [confirmResaveOpen, setConfirmResaveOpen] = useState(false);
+  const requestSaveConsultation = () => {
+    const aptId = selectedAptForConsultation?.id;
+    if (aptId && savedConsultationRef.current?.aptId === aptId) {
+      setConfirmResaveOpen(true);
+      return;
+    }
+    void handleSaveConsultationAndPrescription();
+  };
+
   const handleSaveConsultationAndPrescription = async () => {
     setIsSavingPrescription(true);
     try {
@@ -4685,7 +4732,10 @@ function MedicalDashboardPage() {
       // lists appointments whose reason starts with "Follow-up") stayed empty.
       let followUpCreated = false;
       let followUpError = "";
-      if (consultationFollowUpDate && selectedAptForConsultation) {
+      const followUpAlreadyBooked =
+        savedConsultationRef.current?.aptId === selectedAptForConsultation?.id &&
+        savedConsultationRef.current?.followUpDate === consultationFollowUpDate;
+      if (consultationFollowUpDate && selectedAptForConsultation && !followUpAlreadyBooked) {
         try {
           const [fy, fm, fd] = consultationFollowUpDate.split("-").map(Number);
           const followUpWhen = new Date(fy, (fm || 1) - 1, fd || 1, 9, 0, 0);
@@ -4695,21 +4745,40 @@ function MedicalDashboardPage() {
             selectedAptForConsultation.reason ||
             "Review visit"
           }`.slice(0, 250);
-          await createAppointmentServerFn({
-            data: {
-              // The server replaces this with the session's tenant.
-              tenantId: user?.tenantId || "session",
-              name: selectedAptForConsultation.name,
-              email: selectedAptForConsultation.email || "",
-              phone: selectedAptForConsultation.phone || "N/A",
-              dateTime: followUpWhen.toISOString(),
-              reason: followUpReason,
-              doctorId: selectedAptForConsultation.doctorId || undefined,
-              whatsapp: selectedAptForConsultation.whatsapp || undefined,
-              appointmentType: selectedAptForConsultation.appointmentType || undefined,
-              patientId: targetId,
-            },
-          });
+          const followUpLocationId =
+            selectedAptForConsultation.locationId ||
+            ((user as any)?.role === "location" ? (user as any)?.locationId : null);
+          if (followUpLocationId) {
+            // A sub-branch visit's follow-up belongs to the same branch.
+            await createSubLocationBookingServerFn({
+              data: {
+                name: selectedAptForConsultation.name,
+                email: selectedAptForConsultation.email || undefined,
+                phone: selectedAptForConsultation.phone || undefined,
+                locationId: followUpLocationId,
+                doctorId: selectedAptForConsultation.doctorId || undefined,
+                dateTime: followUpWhen.toISOString(),
+                reason: followUpReason,
+                appointmentType: selectedAptForConsultation.appointmentType || undefined,
+              },
+            });
+          } else {
+            await createAppointmentServerFn({
+              data: {
+                // The server replaces this with the session's tenant.
+                tenantId: user?.tenantId || "session",
+                name: selectedAptForConsultation.name,
+                email: selectedAptForConsultation.email || "",
+                phone: selectedAptForConsultation.phone || "N/A",
+                dateTime: followUpWhen.toISOString(),
+                reason: followUpReason,
+                doctorId: selectedAptForConsultation.doctorId || undefined,
+                whatsapp: selectedAptForConsultation.whatsapp || undefined,
+                appointmentType: selectedAptForConsultation.appointmentType || undefined,
+                patientId: targetId,
+              },
+            });
+          }
           followUpCreated = true;
         } catch (fuErr: any) {
           followUpError = fuErr?.message || "Could not create the follow-up appointment.";
@@ -4729,17 +4798,19 @@ function MedicalDashboardPage() {
         );
       }
 
-      // Reset form
-      setConsultationChiefComplaint("");
-      setConsultationDiagnosis("");
-      setConsultationAdvice("");
-      setPrescriptionMedications([]);
-      setConsultationLabTests([]);
-      setConsultationReferrals([]);
-      setConsultationFollowUpDate("");
-      setConsultationFollowUpNotes("");
-      setConsultationPrivateNotes("");
-      setSelectedAptForConsultation(null);
+      // Stay on this prescription: the form keeps its values so the PDF can be
+      // downloaded or emailed right away. Later saves reuse the same patient.
+      setScribePatientId(targetId);
+      if (selectedAptForConsultation?.id) {
+        savedConsultationRef.current = {
+          aptId: selectedAptForConsultation.id,
+          followUpDate: consultationFollowUpDate,
+        };
+        setSavedConsultationAptId(selectedAptForConsultation.id);
+        setSelectedAptForConsultation((prev: any) =>
+          prev ? { ...prev, status: "Completed", patientId: prev.patientId || targetId } : prev,
+        );
+      }
 
       // Refresh appointments and patients lists
       await fetchAppointments();
@@ -4790,6 +4861,29 @@ function MedicalDashboardPage() {
     return { ...details, visit };
   };
 
+  /**
+   * The sub-branch an appointment belongs to, for the prescription letterhead.
+   * Main-branch visits return nothing, so the clinic itself is printed.
+   */
+  const visitBranchOf = (apt: any): { branchName?: string; branchAddress?: string } => {
+    if (!apt) return {};
+    if ((user as any)?.role === "location") {
+      return {
+        branchName: (user as any)?.locationName || "Branch",
+        branchAddress: (user as any)?.locationAddress || "",
+      };
+    }
+    if (!apt.locationId) return {};
+    const loc = subLocations.find((l: any) => l.id === apt.locationId);
+    return {
+      branchName: apt.branchName || apt.locationName || loc?.name || "Branch",
+      branchAddress:
+        apt.branchAddress ||
+        apt.locationAddress ||
+        (loc ? [loc.address, loc.city].filter(Boolean).join(", ") : ""),
+    };
+  };
+
   /** Snapshot of the consultation currently open in the form. */
   const buildRxDetails = (): RxDetails => {
     const apt = selectedAptForConsultation;
@@ -4809,6 +4903,7 @@ function MedicalDashboardPage() {
         reason: apt?.reason || "",
         appointmentType: apt?.appointmentType || "",
         consultationMode: apt?.consultationMode || "",
+        ...visitBranchOf(apt),
       },
       vitals: {
         bp: vitalBP,
@@ -4860,18 +4955,34 @@ function MedicalDashboardPage() {
           ? new Date(override.createdAt)
           : new Date();
 
-      // A branch login prints its own branch; everyone else prints the main
-      // branch with the address saved in Settings > Clinic Profile.
+      // A sub-branch visit (from a branch login or Sub Dep. Bookings) prints
+      // that branch and its address; a main-branch visit prints the clinic with
+      // the address saved in Settings > Clinic Profile.
       const isBranchUser = (user as any)?.role === "location";
+      const visitBranch = visit.branchName
+        ? { name: visit.branchName, address: visit.branchAddress || "" }
+        : null;
       const doc = buildPrescriptionPdf({
         clinic: {
           name: user?.clinicName || "BookMyTime Medical Center",
-          branchName: isBranchUser ? (user as any)?.locationName || "Branch" : "Main Branch",
-          branchAddress: isBranchUser
-            ? (user as any)?.locationAddress || ""
-            : clinicLetterhead.address || "",
-          phone: clinicLetterhead.phone || (user as any)?.phone || "",
-          email: clinicLetterhead.email || (user as any)?.email || "",
+          // The main branch is the clinic itself: no branch name is printed.
+          branchName: visitBranch
+            ? visitBranch.name
+            : isBranchUser
+              ? (user as any)?.locationName || "Branch"
+              : "",
+          branchAddress: visitBranch
+            ? visitBranch.address
+            : isBranchUser
+              ? (user as any)?.locationAddress || ""
+              : clinicLetterhead.address || "",
+          // A branch login's session carries the branch's own phone and email.
+          phone: isBranchUser
+            ? (user as any)?.phone || clinicLetterhead.phone || ""
+            : clinicLetterhead.phone || (user as any)?.phone || "",
+          email: isBranchUser
+            ? (user as any)?.email || clinicLetterhead.email || ""
+            : clinicLetterhead.email || (user as any)?.email || "",
           logo,
         },
         patient: {
@@ -6196,7 +6307,7 @@ function MedicalDashboardPage() {
                 <div className="grid gap-6 lg:grid-cols-3">
                   {/* Left Column: Demographics */}
                   <div className="lg:col-span-1 space-y-4">
-                    <div className="rounded-2xl border border-zinc-200/80 bg-white p-5 space-y-4 shadow-sm">
+                    <div className="rounded-2xl border border-zinc-200/80 bg-white p-5 space-y-4">
                       <h4 className="text-[10px] font-bold text-zinc-400 uppercase tracking-wide border-b border-zinc-100 pb-2">
                         Patient Information
                       </h4>
@@ -6318,7 +6429,7 @@ function MedicalDashboardPage() {
                     </div>
 
                     {/* Tab content view */}
-                    <div className="rounded-2xl border border-zinc-200/80 bg-white p-5 space-y-4 shadow-sm min-h-[400px]">
+                    <div className="rounded-2xl border border-zinc-200/80 bg-white p-5 space-y-4 min-h-[400px]">
                       {/* CONSULTATION HISTORY */}
                       {patientProfileTab === "consultations" && (
                         <div className="space-y-4">
@@ -6340,7 +6451,7 @@ function MedicalDashboardPage() {
                               {patientChartData.soapNotes.map((note: any, idx: number) => (
                                 <div
                                   key={note.id || idx}
-                                  className="rounded-xl border border-zinc-150 bg-zinc-50/20 p-4 space-y-3 text-xs shadow-sm text-left"
+                                  className="rounded-xl border border-zinc-150 bg-zinc-50/20 p-4 space-y-3 text-xs text-left"
                                 >
                                   <div className="flex items-center justify-between border-b border-zinc-100 pb-2">
                                     <span className="font-extrabold text-zinc-700">
@@ -6418,7 +6529,7 @@ function MedicalDashboardPage() {
                               {patientChartData.prescriptions.map((rx: any, idx: number) => (
                                 <div
                                   key={rx.id || idx}
-                                  className="rounded-xl border border-zinc-150 bg-zinc-50/20 p-4 space-y-3 shadow-sm text-xs text-left"
+                                  className="rounded-xl border border-zinc-150 bg-zinc-50/20 p-4 space-y-3 text-xs text-left"
                                 >
                                   <div className="flex items-center justify-between border-b border-zinc-100 pb-2">
                                     <span className="font-extrabold text-zinc-700">
@@ -7075,17 +7186,34 @@ function MedicalDashboardPage() {
 
                               <button
                                 type="button"
-                                onClick={handleSaveConsultationAndPrescription}
+                                onClick={requestSaveConsultation}
                                 disabled={isSavingPrescription}
                                 className="inline-flex items-center gap-1.5 px-5 py-2 bg-black text-white text-xs font-extrabold rounded-full hover:opacity-95 transition-all cursor-pointer active:scale-95 disabled:bg-zinc-150 disabled:text-zinc-450 shadow-none"
                               >
                                 {isSavingPrescription ? (
                                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : savedConsultationAptId === selectedAptForConsultation.id ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
                                 ) : (
                                   <Save className="h-3.5 w-3.5" />
                                 )}
-                                Save
+                                {isSavingPrescription
+                                  ? "Saving…"
+                                  : savedConsultationAptId === selectedAptForConsultation.id
+                                    ? "Saved to EHR"
+                                    : "Save & Record EHR"}
                               </button>
+                              <ConfirmDialog
+                                open={confirmResaveOpen}
+                                title="Save this consultation again?"
+                                message="It is already recorded in the patient's EHR. Saving again adds another record with the current details."
+                                confirmLabel="Save again"
+                                onCancel={() => setConfirmResaveOpen(false)}
+                                onConfirm={async () => {
+                                  setConfirmResaveOpen(false);
+                                  await handleSaveConsultationAndPrescription();
+                                }}
+                              />
                             </div>
                           </div>
                         </div>
@@ -8707,23 +8835,50 @@ function MedicalDashboardPage() {
                       </div>
                     )}
 
-                    {/* Add Patient Card Form */}
+                    {/* Add / Edit Patient pop-up */}
                     <AnimatePresence>
                       {isAddingPatient && (
                         <motion.div
-                          initial={{ opacity: 0, height: 0 }}
-                          animate={{ opacity: 1, height: "auto" }}
-                          exit={{ opacity: 0, height: 0 }}
-                          className="overflow-hidden"
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={{ opacity: 0 }}
+                          className="fixed inset-0 z-[120] flex items-start sm:items-center justify-center overflow-y-auto bg-black/45 p-4 backdrop-blur-sm"
+                          role="dialog"
+                          aria-modal="true"
+                          aria-label={editingPatient ? "Edit patient" : "Create patient"}
+                          onClick={() => {
+                            if (savingPatient) return;
+                            clearPatientForm();
+                            setIsAddingPatient(false);
+                          }}
                         >
-                          <form
+                          <motion.form
+                            initial={{ opacity: 0, scale: 0.97, y: 12 }}
+                            animate={{ opacity: 1, scale: 1, y: 0 }}
+                            exit={{ opacity: 0, scale: 0.97, y: 12 }}
+                            transition={{ duration: 0.18 }}
+                            onClick={(e) => e.stopPropagation()}
                             onSubmit={handleAddPatientSubmit}
-                            className="rounded-2xl border border-zinc-200 bg-white p-5 grid gap-4 sm:grid-cols-4 items-end"
+                            className="relative my-auto w-full max-w-3xl rounded-2xl border border-zinc-200 bg-white p-6 shadow-2xl grid gap-4 sm:grid-cols-4 items-end"
                           >
-                            <div className="sm:col-span-4 font-bold text-xs text-zinc-800 border-b border-zinc-100 pb-2 mb-2">
-                              {editingPatient
-                                ? `Edit Patient Registry File (${editingPatient.patientNo})`
-                                : "Create New Patient Registry File"}
+                            <div className="sm:col-span-4 flex items-center justify-between gap-3 border-b border-zinc-100 pb-3 mb-1">
+                              <h3 className="font-bold text-sm text-zinc-900">
+                                {editingPatient
+                                  ? `Edit Patient Registry File (${editingPatient.patientNo})`
+                                  : "Create New Patient Registry File"}
+                              </h3>
+                              <button
+                                type="button"
+                                aria-label="Close"
+                                disabled={savingPatient}
+                                onClick={() => {
+                                  clearPatientForm();
+                                  setIsAddingPatient(false);
+                                }}
+                                className="rounded-full p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 cursor-pointer disabled:opacity-50"
+                              >
+                                <X className="h-4 w-4" />
+                              </button>
                             </div>
                             <div className="space-y-1">
                               <label className="text-[10px] font-bold text-zinc-400 uppercase">
@@ -8848,7 +9003,7 @@ function MedicalDashboardPage() {
                                   : "Create Patient Profile"}
                               </button>
                             </div>
-                          </form>
+                          </motion.form>
                         </motion.div>
                       )}
                     </AnimatePresence>
@@ -9888,6 +10043,23 @@ function MedicalDashboardPage() {
                                       </td>
                                       <td className="px-4 py-3">
                                         <div className="flex items-center justify-center gap-1">
+                                          {isTabAllowed("scribe") && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                startConsultation({
+                                                  ...b,
+                                                  branchName: b.locationName,
+                                                  branchAddress: b.locationAddress,
+                                                })
+                                              }
+                                              className="inline-flex items-center gap-1 bg-black text-white hover:opacity-90 transition-all font-bold px-2.5 py-1 rounded-full text-[10px] cursor-pointer shrink-0"
+                                              title="Start Consultation"
+                                            >
+                                              <Stethoscope className="h-3 w-3" />
+                                              Consult
+                                            </button>
+                                          )}
                                           <button
                                             type="button"
                                             onClick={() => setSubLocViewing(b)}
