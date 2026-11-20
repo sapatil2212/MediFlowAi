@@ -25,6 +25,9 @@ import { AnimatedSearch } from "@/components/ui/AnimatedSearch";
 import {
   Activity,
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ArrowUpRight,
   BarChart3,
   Building2,
@@ -73,6 +76,7 @@ import {
   Utensils,
   UtensilsCrossed,
   X,
+  XCircle,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -146,8 +150,12 @@ import { OperatingHours } from "../../components/restaurant/OperatingHours";
 import { RestaurantProfilePanel } from "../../components/restaurant/RestaurantProfilePanel";
 import { TableManager } from "../../components/restaurant/TableManager";
 import { WalkInDrawer } from "../../components/restaurant/WalkInDrawer";
+import { RestaurantCalendar } from "../../components/restaurant/RestaurantCalendar";
 import { WhatsAppAlertsSettings } from "../../components/restaurant/WhatsAppAlertsSettings";
-import ManagePlansPanel from "../../components/settings/ManagePlansPanel";
+import ManagePlansPanel, {
+  type ManagePlansCheckoutRequest,
+} from "../../components/settings/ManagePlansPanel";
+import WelcomeTrialModal, { canShowWelcomeTrial } from "../../components/WelcomeTrialModal";
 import { RestaurantBranchSettings } from "../../components/restaurant/RestaurantBranchSettings";
 import WhatsAppHub from "../../components/WhatsAppHub";
 import { HelpSupportCard } from "../../components/HelpSupportCard";
@@ -1170,8 +1178,13 @@ function OverviewPanel({
   );
 }
 
+/** The Calendar tab: month / week / day views like the healthcare dashboards. */
 function CalendarPanel() {
-  const [date, setDate] = useState(localToday);
+  return <RestaurantCalendar renderDayFooter={(date) => <DayOccupancyPanel date={date} />} />;
+}
+
+/** Table occupancy per booking slot for one date (shown under the Day view). */
+function DayOccupancyPanel({ date }: { date: string }) {
   const [data, setData] = useState<OverviewView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -1196,31 +1209,19 @@ function CalendarPanel() {
   }, [date]);
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h3 className="text-sm font-bold text-zinc-850">Calendar</h3>
-          <p className="mt-1 text-[10px] font-semibold text-zinc-400">
-            Occupied and available tables per booking slot.
-          </p>
-        </div>
-        <label className="block">
-          <span className={labelClass}>Date</span>
-          <input
-            type="date"
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            className={cn(inputClass, "w-44")}
-          />
-        </label>
+    <div className="space-y-4">
+      <div>
+        <h3 className="text-sm font-bold text-zinc-850">Table occupancy</h3>
+        <p className="mt-1 text-[10px] font-semibold text-zinc-400">
+          Occupied and available tables per booking slot on {date}.
+        </p>
       </div>
-
       {error ? (
         <div className="flex items-center gap-2 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-xs font-semibold text-rose-700">
           <AlertCircle className="h-4 w-4" /> {error}
         </div>
       ) : loading ? (
-        <div className="flex justify-center py-12">
+        <div className="flex justify-center py-8">
           <Loader2 className="h-5 w-5 animate-spin text-zinc-300" />
         </div>
       ) : data ? (
@@ -1266,7 +1267,51 @@ interface BookingsPageView {
   page: number;
   pageSize: number;
   totalPages: number;
+  /** Counts over the same filters, for the stat cards (null if unavailable). */
+  summary?: {
+    total: number;
+    guests: number;
+    today: number;
+    upcoming: number;
+    pending: number;
+    confirmed: number;
+    seated: number;
+    completed: number;
+    cancelled: number;
+    noShow: number;
+  } | null;
 }
+
+/** Sort choices of the Bookings List (keys accepted by the server). */
+const BOOKING_SORT_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "Default (date, then time)" },
+  { value: "date", label: "Booking date & time" },
+  { value: "booked", label: "Date booked" },
+  { value: "guest", label: "Guest name" },
+  { value: "party", label: "Party size" },
+  { value: "token", label: "Token number" },
+  { value: "status", label: "Status" },
+  { value: "table", label: "Table" },
+];
+
+/** `YYYY-MM-DD` of today + `offset` days in the browser's zone. */
+function dateOffset(offset: number): string {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** Quick date ranges for the Bookings List. */
+const DATE_PRESETS: { key: string; label: string; range: () => [string, string] }[] = [
+  { key: "today", label: "Today", range: () => [dateOffset(0), dateOffset(0)] },
+  { key: "tomorrow", label: "Tomorrow", range: () => [dateOffset(1), dateOffset(1)] },
+  { key: "next7", label: "Next 7 days", range: () => [dateOffset(0), dateOffset(6)] },
+  { key: "next30", label: "Next 30 days", range: () => [dateOffset(0), dateOffset(29)] },
+  { key: "upcoming", label: "Upcoming", range: () => [dateOffset(0), ""] },
+  { key: "past7", label: "Last 7 days", range: () => [dateOffset(-7), dateOffset(-1)] },
+  { key: "past30", label: "Last 30 days", range: () => [dateOffset(-30), dateOffset(-1)] },
+];
 
 /** A Dining_Table as the area/table filter selects and the reassign control need it. */
 type TableOption = Pick<DiningTable, "id" | "name" | "seatCapacity" | "area" | "state">;
@@ -1298,6 +1343,13 @@ function BookingsListPanel({
   // The two search boxes debounce into the committed criteria above.
   const [nameInput, setNameInput] = useState("");
   const [phoneInput, setPhoneInput] = useState("");
+  // One search over name, phone, email, token, table and notes.
+  const [searchInput, setSearchInput] = useState("");
+  const [search, setSearch] = useState("");
+  const [partyMin, setPartyMin] = useState("");
+  const [partyMax, setPartyMax] = useState("");
+  const [sortBy, setSortBy] = useState("");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
   const [page, setPage] = useState(1);
   const [reload, setReload] = useState(0);
@@ -1342,10 +1394,11 @@ function BookingsListPanel({
     const timer = setTimeout(() => {
       setGuestName(nameInput.trim());
       setGuestPhone(phoneInput.trim());
+      setSearch(searchInput.trim());
       setPage(1);
     }, 350);
     return () => clearTimeout(timer);
-  }, [nameInput, phoneInput]);
+  }, [nameInput, phoneInput, searchInput]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1375,6 +1428,11 @@ function BookingsListPanel({
         tableId: tableId || null,
         guestName: guestName || null,
         guestPhone: guestPhone || null,
+        search: search || null,
+        partyMin: partyMin ? Number(partyMin) : null,
+        partyMax: partyMax ? Number(partyMax) : null,
+        sortBy: sortBy || null,
+        sortDir: sortBy ? sortDir : null,
         page,
       },
     })
@@ -1390,7 +1448,22 @@ function BookingsListPanel({
     return () => {
       cancelled = true;
     };
-  }, [dateFrom, dateTo, statuses, area, tableId, guestName, guestPhone, page, reload]);
+  }, [
+    dateFrom,
+    dateTo,
+    statuses,
+    area,
+    tableId,
+    guestName,
+    guestPhone,
+    search,
+    partyMin,
+    partyMax,
+    sortBy,
+    sortDir,
+    page,
+    reload,
+  ]);
 
   const areas = useMemo(() => {
     const seen = new Set<string>();
@@ -1413,8 +1486,32 @@ function BookingsListPanel({
     setTableId("");
     setNameInput("");
     setPhoneInput("");
+    setSearchInput("");
+    setPartyMin("");
+    setPartyMax("");
+    setSortBy("");
+    setSortDir("desc");
     setPage(1);
   }, []);
+
+  const applyDatePreset = (key: string) => {
+    const preset = DATE_PRESETS.find((p) => p.key === key);
+    if (!preset) return;
+    const [from, to] = preset.range();
+    setDateFrom(from);
+    setDateTo(to);
+    setPage(1);
+  };
+  const activePreset = DATE_PRESETS.find((p) => {
+    const [from, to] = p.range();
+    return from === dateFrom && to === dateTo;
+  })?.key;
+
+  // A status card filters the list to that status alone (click again to clear).
+  const filterOnlyStatus = (status: string) => {
+    setPage(1);
+    setStatuses((prev) => (prev.length === 1 && prev[0] === status ? [] : [status]));
+  };
 
   const changeStatus = useCallback(
     async (row: BookingRowView, status: string) => {
@@ -1610,8 +1707,195 @@ function BookingsListPanel({
         </div>
       </div>
 
+      {/* ── Stat cards (same filters as the list; status cards filter on click) ── */}
+      {(() => {
+        const s = data?.summary;
+        const cards: {
+          label: string;
+          value: number;
+          icon: LucideIcon;
+          tone: string;
+          status?: string;
+          hint?: string;
+        }[] = [
+          { label: "Reservations", value: s?.total ?? data?.total ?? 0, icon: ClipboardList, tone: "text-zinc-900" },
+          { label: "Guests (covers)", value: s?.guests ?? 0, icon: Users, tone: "text-brand", hint: "Total party size" },
+          { label: "Today", value: s?.today ?? 0, icon: CalendarDays, tone: "text-sky-600" },
+          { label: "Upcoming", value: s?.upcoming ?? 0, icon: Clock, tone: "text-indigo-600", hint: "Not yet served" },
+          { label: "Pending", value: s?.pending ?? 0, icon: Clock, tone: "text-amber-600", status: "Pending" },
+          { label: "Confirmed", value: s?.confirmed ?? 0, icon: CheckCircle2, tone: "text-emerald-600", status: "Confirmed" },
+          { label: "Seated", value: s?.seated ?? 0, icon: Utensils, tone: "text-teal-600", status: "Seated" },
+          { label: "Completed", value: s?.completed ?? 0, icon: Check, tone: "text-zinc-600", status: "Completed" },
+          { label: "Cancelled", value: s?.cancelled ?? 0, icon: XCircle, tone: "text-rose-600", status: "Cancelled" },
+          { label: "No Show", value: s?.noShow ?? 0, icon: AlertCircle, tone: "text-orange-600", status: "No Show" },
+        ];
+        return (
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+            {cards.map((card) => {
+              const Icon = card.icon;
+              const active = !!card.status && statuses.length === 1 && statuses[0] === card.status;
+              const body = (
+                <>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                      {card.label}
+                    </span>
+                    <Icon className={cn("h-4 w-4", card.tone)} />
+                  </div>
+                  <p className={cn("mt-2 text-2xl font-black tracking-tight", card.tone)}>
+                    {loading && !data ? "–" : card.value}
+                  </p>
+                  {card.hint && (
+                    <p className="text-[10px] font-semibold text-zinc-400">{card.hint}</p>
+                  )}
+                </>
+              );
+              return card.status ? (
+                <button
+                  key={card.label}
+                  type="button"
+                  onClick={() => filterOnlyStatus(card.status!)}
+                  aria-pressed={active}
+                  title={`Show only ${card.status} bookings`}
+                  className={cn(
+                    "rounded-2xl border bg-white p-4 text-left transition-all cursor-pointer hover:border-zinc-300",
+                    active ? "border-zinc-900 ring-1 ring-zinc-900" : "border-zinc-200",
+                  )}
+                >
+                  {body}
+                </button>
+              ) : (
+                <div key={card.label} className="rounded-2xl border border-zinc-200 bg-white p-4">
+                  {body}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
+
       {/* ── Filters (Date Range, Area, Table, Name, Phone, Status) ── */}
       <div className={cn(cardClass, "space-y-4")}>
+        {/* Search everything + quick dates + sort */}
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
+          <label className="block flex-1">
+            <span className={labelClass}>Search</span>
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+              <input
+                type="text"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="Name, phone, email, token, table or notes"
+                aria-label="Search bookings"
+                className={cn(inputClass, "pl-9 text-xs")}
+              />
+            </div>
+          </label>
+          <label className="block lg:w-60">
+            <span className={labelClass}>Sort by</span>
+            <div className="flex items-center gap-1.5">
+              <select
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value);
+                  setPage(1);
+                }}
+                aria-label="Sort bookings by"
+                className={inputClass}
+              >
+                {BOOKING_SORT_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!sortBy}
+                onClick={() => {
+                  setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+                  setPage(1);
+                }}
+                aria-label={sortDir === "asc" ? "Ascending, switch to descending" : "Descending, switch to ascending"}
+                title={sortBy ? (sortDir === "asc" ? "Ascending" : "Descending") : "Pick a sort field first"}
+                className="mt-1 shrink-0 rounded-full border border-zinc-200 bg-white p-2 text-zinc-600 hover:bg-zinc-50 disabled:opacity-40 cursor-pointer"
+              >
+                {!sortBy ? (
+                  <ArrowUpDown className="h-3.5 w-3.5" />
+                ) : sortDir === "asc" ? (
+                  <ArrowUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ArrowDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </label>
+          <div className="flex gap-2 lg:w-56">
+            <label className="block flex-1">
+              <span className={labelClass}>Party min</span>
+              <input
+                type="number"
+                min={1}
+                value={partyMin}
+                onChange={(e) => {
+                  setPartyMin(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Any"
+                className={inputClass}
+              />
+            </label>
+            <label className="block flex-1">
+              <span className={labelClass}>Party max</span>
+              <input
+                type="number"
+                min={1}
+                value={partyMax}
+                onChange={(e) => {
+                  setPartyMax(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Any"
+                className={inputClass}
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <span className={labelClass}>Dates:</span>
+          {DATE_PRESETS.map((preset) => (
+            <button
+              key={preset.key}
+              type="button"
+              onClick={() => applyDatePreset(preset.key)}
+              aria-pressed={activePreset === preset.key}
+              className={cn(
+                "rounded-full border px-3 py-1 text-[10px] font-bold transition-all cursor-pointer",
+                activePreset === preset.key
+                  ? "border-zinc-900 bg-zinc-900 text-white"
+                  : "border-zinc-200 bg-white text-zinc-500 hover:text-zinc-800",
+              )}
+            >
+              {preset.label}
+            </button>
+          ))}
+          {(dateFrom || dateTo) && (
+            <button
+              type="button"
+              onClick={() => {
+                setDateFrom("");
+                setDateTo("");
+                setPage(1);
+              }}
+              className="rounded-full border border-zinc-200 px-3 py-1 text-[10px] font-bold text-zinc-400 hover:text-zinc-700 cursor-pointer"
+            >
+              All dates
+            </button>
+          )}
+        </div>
+
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <label className="block">
             <span className={labelClass}>From date</span>
@@ -4134,6 +4418,9 @@ function RestaurantDashboardPage() {
   const [checkingAuth, setCheckingAuth] = useState(true);
 
   const [walkInOpen, setWalkInOpen] = useState(false);
+  // First-login welcome pop-up with the plans, as on the category dashboards.
+  const [showWelcomeModal, setShowWelcomeModal] = useState(false);
+  const [checkoutRequest, setCheckoutRequest] = useState<ManagePlansCheckoutRequest | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
@@ -4270,6 +4557,38 @@ function RestaurantDashboardPage() {
     setWalkInOpen(true);
   }, []);
 
+  // Shown once per browser to the owner of an unpaid (trial) workspace, using
+  // the same key and rule as the category dashboards.
+  useEffect(() => {
+    if (!user?.id || typeof window === "undefined") return;
+    if (!canShowWelcomeTrial(user)) return;
+    const key = `bmt_welcome_seen_${user.id}`;
+    try {
+      if (!window.localStorage.getItem(key)) {
+        window.localStorage.setItem(key, "1");
+        setShowWelcomeModal(true);
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [user]);
+
+  // The pop-up's Pay / AutoPay buttons open Manage Plans and start that exact
+  // checkout there, so payment runs through the one billing implementation.
+  const requestCheckout = useCallback(
+    (plan: string, mode: ManagePlansCheckoutRequest["mode"]) => {
+      if (plan !== "Basic" && plan !== "Premium") {
+        setShowWelcomeModal(false);
+        setActiveTab("Manage Plans");
+        return;
+      }
+      setShowWelcomeModal(false);
+      setActiveTab("Manage Plans");
+      setCheckoutRequest({ id: Date.now(), plan, mode });
+    },
+    [],
+  );
+
   // Re-reads the session after a payment or an AutoPay mandate is verified, so
   // the plan-derived gating recomputes from the new subscription.
   const refreshSessionUser = useCallback(async () => {
@@ -4340,6 +4659,7 @@ function RestaurantDashboardPage() {
             permission={(featureAccess?.plans?.permission ?? "none") as RestaurantPermission}
             returnTabParam="Manage Plans"
             onAccountRefresh={refreshSessionUser}
+            requestedCheckout={checkoutRequest}
           />
         );
       default:
@@ -4724,6 +5044,15 @@ function RestaurantDashboardPage() {
           ))}
         </AnimatePresence>
       </div>
+
+      <WelcomeTrialModal
+        open={showWelcomeModal}
+        onClose={() => setShowWelcomeModal(false)}
+        user={user}
+        processingPlan={null}
+        onPayNow={(plan) => requestCheckout(plan, "pay")}
+        onAutoPay={(plan) => requestCheckout(plan, "autopay")}
+      />
     </div>
   );
 }

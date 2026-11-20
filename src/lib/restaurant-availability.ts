@@ -21,6 +21,10 @@
  * Because it is pure it is the primary target of the property-based test suite.
  */
 
+// Morning / Afternoon / Evening windows: pure helpers shared with the clinic
+// schedule (no I/O there either).
+import { parseSessionsColumn, sessionWindows, type DaySessions } from "./day-sessions";
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -52,6 +56,12 @@ export interface DayHours {
   dayOfWeek: number;
   openTime: string; // "HH:MM"
   closeTime: string; // "HH:MM"
+  /**
+   * Optional Morning / Afternoon / Evening service windows. When present they
+   * replace the single open -> close window (openTime/closeTime then hold the
+   * earliest start and latest end).
+   */
+  sessions?: DaySessions | null;
   isClosed: boolean;
 }
 
@@ -269,8 +279,14 @@ export function isBookingStatus(s: unknown): s is BookingStatus {
   return (BOOKING_STATUSES as readonly string[]).includes(String(s));
 }
 
-/** Permitted Slot_Interval values in minutes (Req 4.3). */
+/**
+ * Common Slot_Interval values in minutes. Any whole number inside
+ * `LIMITS.slotInterval` is accepted; these are only suggestions.
+ */
 export const SLOT_INTERVALS = [15, 30, 60] as const;
+
+/** `advanceBookingWindow` value meaning "no limit" (the field is optional). */
+export const NO_ADVANCE_LIMIT = 0;
 
 /** The documented per-field Service_Settings defaults (Req 1.5, 4.3-4.7). */
 export const DEFAULT_SETTINGS: ServiceSettings = {
@@ -292,7 +308,9 @@ export const LIMITS = {
   guestName: { min: 1, max: 100 },
   businessName: { min: 1, max: 100 },
   phoneDigits: { min: 7, max: 15 },
-  turnTime: { min: 30, max: 240 },
+  // A table is held for one slot, so the hold follows the slot interval.
+  slotInterval: { min: 5, max: 240 },
+  turnTime: { min: 5, max: 240 },
   maxPartySize: { min: 1, max: 30 },
   advanceBookingWindow: { min: 1, max: 365 },
   minLeadTime: { min: 0, max: 1440 },
@@ -400,13 +418,13 @@ export const MSG_PHONE_DIGITS = `Phone number must contain between ${LIMITS.phon
 /** Req 1.6 */
 export const MSG_RESTAURANT_NAME_LENGTH = `Restaurant name must be between ${LIMITS.businessName.min} and ${LIMITS.businessName.max} characters`;
 /** Req 4.3 */
-export const MSG_SLOT_INTERVAL = `Slot interval must be one of ${SLOT_INTERVALS.join(", ")} minutes`;
+export const MSG_SLOT_INTERVAL = `Slot interval must be a whole number of minutes between ${LIMITS.slotInterval.min} and ${LIMITS.slotInterval.max}`;
 /** Req 4.4 */
 export const MSG_TURN_TIME = `Turn time must be a whole number of minutes between ${LIMITS.turnTime.min} and ${LIMITS.turnTime.max}`;
 /** Req 4.5 */
 export const MSG_MAX_PARTY_SIZE = `Max party size must be a whole number between ${LIMITS.maxPartySize.min} and ${LIMITS.maxPartySize.max}`;
 /** Req 4.6 */
-export const MSG_ADVANCE_WINDOW = `Advance booking window must be a whole number of days between ${LIMITS.advanceBookingWindow.min} and ${LIMITS.advanceBookingWindow.max}`;
+export const MSG_ADVANCE_WINDOW = `Advance booking window must be a whole number of days between ${LIMITS.advanceBookingWindow.min} and ${LIMITS.advanceBookingWindow.max}, or empty for no limit`;
 /** Req 4.7 */
 export const MSG_MIN_LEAD_TIME = `Minimum lead time must be a whole number of minutes between ${LIMITS.minLeadTime.min} and ${LIMITS.minLeadTime.max}`;
 /** Req 4.2 */
@@ -526,6 +544,21 @@ export function generateSlotStarts(
 ): number[] {
   if (!hours || hours.isClosed) return [];
 
+  // Split service (e.g. breakfast 07:00-12:00 and dinner 17:00-23:00): every
+  // window gets its own slots, so nothing is offered while the kitchen is shut.
+  const sessions = parseSessionsColumn(hours.sessions);
+  if (sessions) {
+    const resolvedForSessions = resolveSettings(settings);
+    const out: number[] = [];
+    for (const w of sessionWindows(sessions)) {
+      const last = w.endMin - resolvedForSessions.turnTime;
+      for (let start = w.startMin; start <= last; start += resolvedForSessions.slotInterval) {
+        out.push(start);
+      }
+    }
+    return out;
+  }
+
   const open = parseClock(hours.openTime);
   const close = parseClock(hours.closeTime);
   if (open === null || close === null) return [];
@@ -568,9 +601,11 @@ export function resolveSettings(
 ): ServiceSettings {
   const s = input ?? {};
 
-  const slotInterval = (SLOT_INTERVALS as readonly number[]).includes(s.slotInterval as number)
-    ? (s.slotInterval as number)
-    : DEFAULT_SETTINGS.slotInterval;
+  const slotInterval = inRangeOrDefault(
+    s.slotInterval,
+    LIMITS.slotInterval,
+    DEFAULT_SETTINGS.slotInterval,
+  );
 
   const timezone =
     typeof s.timezone === "string" && s.timezone.trim().length > 0
@@ -585,11 +620,14 @@ export function resolveSettings(
       LIMITS.maxPartySize,
       DEFAULT_SETTINGS.maxPartySize,
     ),
-    advanceBookingWindow: inRangeOrDefault(
-      s.advanceBookingWindow,
-      LIMITS.advanceBookingWindow,
-      DEFAULT_SETTINGS.advanceBookingWindow,
-    ),
+    advanceBookingWindow:
+      s.advanceBookingWindow === NO_ADVANCE_LIMIT
+        ? NO_ADVANCE_LIMIT
+        : inRangeOrDefault(
+            s.advanceBookingWindow,
+            LIMITS.advanceBookingWindow,
+            DEFAULT_SETTINGS.advanceBookingWindow,
+          ),
     minLeadTime: inRangeOrDefault(s.minLeadTime, LIMITS.minLeadTime, DEFAULT_SETTINGS.minLeadTime),
     timezone,
   };
@@ -634,7 +672,10 @@ export function computeAvailability(input: AvailabilityInput): AvailabilityResul
 
   // 1. Out of window wins over every other indicator (Req 5.9, 5.11).
   const daysAhead = Number.isFinite(input.daysAhead) ? input.daysAhead : 0;
-  if (daysAhead > settings.advanceBookingWindow) {
+  if (
+    settings.advanceBookingWindow !== NO_ADVANCE_LIMIT &&
+    daysAhead > settings.advanceBookingWindow
+  ) {
     return {
       closed: false,
       outOfWindow: true,
@@ -1021,7 +1062,7 @@ export function validateServiceSettings(input: unknown): Result<ServiceSettings>
   let slotInterval = DEFAULT_SETTINGS.slotInterval;
   if (!isAbsent(raw.slotInterval)) {
     const v = toWholeNumber(raw.slotInterval);
-    if (v === null || !(SLOT_INTERVALS as readonly number[]).includes(v)) {
+    if (v === null || v < LIMITS.slotInterval.min || v > LIMITS.slotInterval.max) {
       errors.push({ field: "slotInterval", message: MSG_SLOT_INTERVAL });
     } else {
       slotInterval = v;
@@ -1044,14 +1085,18 @@ export function validateServiceSettings(input: unknown): Result<ServiceSettings>
     MSG_MAX_PARTY_SIZE,
     errors,
   );
-  const advanceBookingWindow = readRange(
-    raw.advanceBookingWindow,
-    LIMITS.advanceBookingWindow,
-    DEFAULT_SETTINGS.advanceBookingWindow,
-    "advanceBookingWindow",
-    MSG_ADVANCE_WINDOW,
-    errors,
-  );
+  // Optional: 0 means no limit on how far ahead guests may book.
+  const advanceBookingWindow =
+    toWholeNumber(raw.advanceBookingWindow) === NO_ADVANCE_LIMIT
+      ? NO_ADVANCE_LIMIT
+      : readRange(
+          raw.advanceBookingWindow,
+          LIMITS.advanceBookingWindow,
+          DEFAULT_SETTINGS.advanceBookingWindow,
+          "advanceBookingWindow",
+          MSG_ADVANCE_WINDOW,
+          errors,
+        );
   const minLeadTime = readRange(
     raw.minLeadTime,
     LIMITS.minLeadTime,
@@ -1522,7 +1567,8 @@ export const CORE_NAV_ENTRIES = [
 ] as const;
 
 /** Gated tabs of the dashboard shell. */
-export const GATED_TAB_ENTRIES = ["WhatsApp", "Manage Plans"] as const;
+// The dashboard-level WhatsApp tab was removed (alerts stay under Settings).
+export const GATED_TAB_ENTRIES = ["Manage Plans"] as const;
 
 /** Gated Settings sub-tabs. */
 export const GATED_SUB_TAB_ENTRIES = ["WhatsApp Alerts", "Multi Location", "Manage Users"] as const;
@@ -1544,7 +1590,7 @@ export const DASHBOARD_TAB_ORDER = [
   "Calendar",
   "Bookings List",
   "Guests",
-  "WhatsApp",
+  // "WhatsApp" is no longer a sidebar entry; WhatsApp alerts stay under Settings.
   "Settings",
   "Manage Plans",
 ] as const;
@@ -1555,7 +1601,6 @@ export type ConfigSubTab = (typeof CONFIG_SUB_TABS)[number];
 
 /** Gated entry to feature id mapping. */
 export const GATED_NAV_FEATURE: Record<GatedNavEntry, string> = {
-  WhatsApp: "whatsapp",
   "Manage Plans": "plans",
   "WhatsApp Alerts": "whatsapp",
   "Multi Location": "locations",

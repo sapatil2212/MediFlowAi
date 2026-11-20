@@ -6,10 +6,13 @@ import { query, queryOne, execute, withTransaction } from "./db";
 import { PROFESSION_RESTAURANT, DEFAULT_SETTINGS } from "./restaurant-availability";
 import { DEFAULT_PROFESSION, generateTenantId } from "./tenant-provisioning";
 import { normalizeBreaks, parseBreaksColumn, parseTimeToMinutes } from "./doctor-schedule-breaks";
+import { findBranchConflict } from "./doctor-branch-rules";
+import { loadDoctorBranchUsage, resolveScheduleSource } from "./doctor-location-schedule";
 import {
   MAX_SLOT_MINUTES,
   MIN_SLOT_MINUTES,
   deriveSessionsFromRange,
+  clipSlotsToHours,
   freeSlotLabels,
   generateSessionSlots,
   parseSessionsColumn,
@@ -1260,7 +1263,9 @@ export const getAppointmentsServerFn = createServerFn({ method: "GET" }).handler
        FROM Appointment apt
        LEFT JOIN Doctor d ON apt.doctorId = d.id
        WHERE apt.tenantId = ?`;
-  const params = [user.tenantId];
+  const params: any[] = [user.tenantId];
+  // Main-branch list: branch / sub-location bookings live in their own list.
+  sql += branchScope("apt", user, params);
   if (isDoctor) {
     sql += ` AND apt.doctorId = ?`;
     params.push(user.doctorId);
@@ -1685,6 +1690,57 @@ export const deleteSubLocationBookingServerFn = createServerFn({ method: "POST" 
     return { success: true };
   });
 
+// Delete several sub-location bookings at once. Scoped like the single delete:
+// only branch bookings (locationId set) of this tenant, and a location user can
+// only remove their own location's rows. Others are reported as not deleted.
+export const deleteSubLocationBookingsBulkServerFn = createServerFn({ method: "POST" })
+  .validator((data: { ids: string[] }) => {
+    if (!data || !Array.isArray(data.ids) || data.ids.length === 0) {
+      throw new Error("At least one booking must be selected");
+    }
+    return data;
+  })
+  .handler(async ({ data }) => {
+    const user = await verifySession();
+    if (!user || !user.tenantId) throw new Error("Unauthorized");
+    if (user.role !== "admin" && user.role !== "location") throw new Error("Unauthorized");
+
+    const requestedIds = Array.from(new Set(data.ids.map((id) => String(id))));
+    const placeholders = requestedIds.map(() => "?").join(", ");
+    let sql = `SELECT id, dateTime FROM Appointment
+               WHERE tenantId = ? AND locationId IS NOT NULL AND locationId != ''
+                 AND id IN (${placeholders})`;
+    const params: any[] = [user.tenantId, ...requestedIds];
+    if (user.role === "location" && user.locationId) {
+      sql += " AND locationId = ?";
+      params.push(user.locationId);
+    }
+    const owned = await query<any>(sql, params);
+    if (owned.length === 0) return { success: true, deleted: 0 };
+
+    const ownedIds = owned.map((row: any) => String(row.id));
+    await execute(
+      `DELETE FROM Appointment WHERE tenantId = ? AND id IN (${ownedIds.map(() => "?").join(", ")})`,
+      [user.tenantId, ...ownedIds],
+    );
+
+    // Renumber each affected day once so remaining tokens stay sequential.
+    const affectedDays = new Set<string>();
+    for (const row of owned) {
+      if (!row.dateTime) continue;
+      const d = new Date(row.dateTime);
+      if (!Number.isNaN(d.getTime())) affectedDays.add(d.toISOString().slice(0, 10));
+    }
+    for (const day of affectedDays) {
+      try {
+        await renumberDailyTokens(user.tenantId, day);
+      } catch (tokErr: any) {
+        console.error("[Tokens] Daily renumber failed (delete still succeeds):", tokErr?.message);
+      }
+    }
+    return { success: true, deleted: ownedIds.length };
+  });
+
 export const updateAppointmentServerFn = createServerFn({ method: "POST" })
   .validator(
     (data: {
@@ -2106,6 +2162,33 @@ export const saveClinicHoursServerFn = createServerFn({ method: "POST" })
 // Departments Settings Server Functions
 // ──────────────────────────────────────────────
 
+/**
+ * SQL fragment (starting with " AND ") limiting appointments to one branch. The main
+ * branch has no locationId; a location user is confined to their own location.
+ * Pushes any bound value onto `params`. `alias` is the table alias ("" for none).
+ */
+function branchScope(alias: string, user: any, params: any[]): string {
+  const col = alias ? `${alias}.locationId` : "locationId";
+  if (user.role === "location" && user.locationId) {
+    params.push(user.locationId);
+    return ` AND ${col} = ?`;
+  }
+  return ` AND (${col} IS NULL OR ${col} = '')`;
+}
+
+/** Exact YYYY-MM-DD of a DATE column without UTC conversion shifting local midnight. */
+function normalizeDateToYMD(val: any): string {
+  if (!val) return "";
+  if (typeof val === "string") return val.slice(0, 10);
+  if (val instanceof Date) {
+    const y = val.getFullYear();
+    const m = String(val.getMonth() + 1).padStart(2, "0");
+    const d = String(val.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  return String(val).slice(0, 10);
+}
+
 export const getDepartmentsServerFn = createServerFn({ method: "GET" }).handler(async () => {
   const user = await verifySession();
   if (!user || !user.tenantId) throw new Error("Unauthorized");
@@ -2142,6 +2225,59 @@ export const createDepartmentServerFn = createServerFn({ method: "POST" })
       user.tenantId,
       name,
     ]);
+    return { success: true };
+  });
+
+export const updateDepartmentServerFn = createServerFn({ method: "POST" })
+  .validator(
+    (data: { id: string; name: string; openTime?: string | null; closeTime?: string | null }) => {
+      if (!data?.id) throw new Error("ID is required");
+      if (!data.name) throw new Error("Name is required");
+      return data;
+    },
+  )
+  .handler(async ({ data }) => {
+    const user = await verifySession();
+    if (!user || !user.tenantId) throw new Error("Unauthorized");
+    assertCanPerform(user.role, "manage_clinic_config");
+
+    const name = String(data.name ?? "")
+      .trim()
+      .replace(/\s+/g, " ");
+    if (!name) throw new Error("Name is required");
+    if (name.length > 100) throw new Error("Department name is too long");
+
+    // Opening hours are optional; both or neither, "HH:MM", close after open.
+    const openRaw = (data.openTime ?? "").trim();
+    const closeRaw = (data.closeTime ?? "").trim();
+    let openTime: string | null = null;
+    let closeTime: string | null = null;
+    if (openRaw || closeRaw) {
+      if (!openRaw || !closeRaw) throw new Error("Set both the opening and the closing time");
+      const open = parseTimeToMinutes(openRaw);
+      const close = parseTimeToMinutes(closeRaw);
+      if (open === null || close === null) throw new Error("Use HH:MM times for department hours");
+      if (close <= open) throw new Error("Closing time must be after opening time");
+      openTime = openRaw;
+      closeTime = closeRaw;
+    }
+
+    const existing = await queryOne<any>(
+      "SELECT id FROM Department WHERE id = ? AND tenantId = ? LIMIT 1",
+      [data.id, user.tenantId],
+    );
+    if (!existing) throw new Error("Department not found");
+
+    const dup = await queryOne<any>(
+      "SELECT id FROM Department WHERE tenantId = ? AND LOWER(name) = LOWER(?) AND id != ? LIMIT 1",
+      [user.tenantId, name, data.id],
+    );
+    if (dup) throw new Error(`A department named "${name}" already exists`);
+
+    await execute(
+      "UPDATE Department SET name = ?, openTime = ?, closeTime = ? WHERE id = ? AND tenantId = ?",
+      [name, openTime, closeTime, data.id, user.tenantId],
+    );
     return { success: true };
   });
 
@@ -2347,6 +2483,7 @@ export const deleteDoctorServerFn = createServerFn({ method: "POST" })
 
     await withTransaction(async (conn) => {
       await conn.query("DELETE FROM DoctorSchedule WHERE doctorId = ?", [id]);
+      await conn.query("DELETE FROM DoctorLocationSchedule WHERE doctorId = ?", [id]);
       await conn.query("DELETE FROM DoctorLeave WHERE doctorId = ?", [id]);
       await conn.query("DELETE FROM Doctor WHERE id = ? AND tenantId = ?", [id, user.tenantId]);
     });
@@ -2371,28 +2508,77 @@ export const getDoctorScheduleServerFn = createServerFn({ method: "GET" })
       "SELECT * FROM DoctorSchedule WHERE doctorId = ? ORDER BY dayOfWeek ASC",
       [doctorId],
     );
-    return schedules.map((s) => {
-      const stored = parseSessionsColumn(s.sessions);
-      return {
-        id: s.id,
-        doctorId: s.doctorId,
-        dayOfWeek: s.dayOfWeek,
-        startTime: s.startTime,
-        endTime: s.endTime,
-        slotDuration: s.slotDuration,
-        breaks: parseBreaksColumn(s.breaks),
-        // Rows saved before sessions existed are split into sessions here so
-        // every editor works with one shape.
-        sessions: stored ?? deriveSessionsFromRange(s.startTime, s.endTime),
-        sessionsSaved: stored !== null,
-      };
-    });
+    return schedules.map(mapScheduleRow);
+  });
+
+/** One stored schedule row in the shape every editor works with. */
+function mapScheduleRow(s: any) {
+  const stored = parseSessionsColumn(s.sessions);
+  return {
+    id: s.id,
+    doctorId: s.doctorId,
+    dayOfWeek: s.dayOfWeek,
+    startTime: s.startTime,
+    endTime: s.endTime,
+    slotDuration: s.slotDuration,
+    breaks: parseBreaksColumn(s.breaks),
+    // Rows saved before sessions existed are split into sessions here so
+    // every editor works with one shape.
+    sessions: stored ?? deriveSessionsFromRange(s.startTime, s.endTime),
+    sessionsSaved: stored !== null,
+  };
+}
+
+/**
+ * Weekly hours of one doctor at EVERY branch: the main branch plus each
+ * sub-location. The editor uses it to show which sessions are already taken at
+ * another branch (and therefore cannot be switched on here).
+ */
+export const getDoctorBranchSchedulesServerFn = createServerFn({ method: "GET" })
+  .validator((doctorId: string) => {
+    if (!doctorId) throw new Error("Doctor ID is required");
+    return doctorId;
+  })
+  .handler(async ({ data: doctorId }) => {
+    const user = await verifySession();
+    if (!user || !user.tenantId) throw new Error("Unauthorized");
+    await assertDoctorInTenant(doctorId, user.tenantId);
+
+    const [mainRows, branchRows, locations] = await Promise.all([
+      query<any>("SELECT * FROM DoctorSchedule WHERE doctorId = ? ORDER BY dayOfWeek ASC", [
+        doctorId,
+      ]),
+      query<any>("SELECT * FROM DoctorLocationSchedule WHERE doctorId = ? ORDER BY dayOfWeek ASC", [
+        doctorId,
+      ]),
+      query<any>(
+        "SELECT id, name, city FROM Location WHERE tenantId = ? AND isActive = 1 ORDER BY name ASC",
+        [user.tenantId],
+      ).catch(() => [] as any[]),
+    ]);
+    const byLocation: Record<string, ReturnType<typeof mapScheduleRow>[]> = {};
+    for (const loc of locations) byLocation[String(loc.id)] = [];
+    for (const r of branchRows) {
+      const id = String(r.locationId);
+      if (byLocation[id]) byLocation[id].push(mapScheduleRow(r));
+    }
+    return {
+      locations: locations.map((l: any) => ({
+        id: String(l.id),
+        name: String(l.name),
+        city: l.city ? String(l.city) : "",
+      })),
+      main: mainRows.map(mapScheduleRow),
+      byLocation,
+    };
   });
 
 export const saveDoctorScheduleServerFn = createServerFn({ method: "POST" })
   .validator(
     (data: {
       doctorId: string;
+      /** Sub-location whose hours these are. Omitted / null = the main branch. */
+      locationId?: string | null;
       schedules: Array<{
         dayOfWeek: number;
         startTime?: string;
@@ -2473,6 +2659,57 @@ export const saveDoctorScheduleServerFn = createServerFn({ method: "POST" })
       };
     });
 
+    // Which branch these hours belong to. A sub-location must be this tenant's.
+    const targetLocationId = data.locationId ? String(data.locationId) : null;
+    if (targetLocationId) {
+      const loc = await queryOne<any>(
+        "SELECT id FROM Location WHERE id = ? AND tenantId = ? LIMIT 1",
+        [targetLocationId, user.tenantId],
+      );
+      if (!loc) throw new Error("Invalid location");
+    }
+
+    // One doctor cannot be in two places: a session already on at another
+    // branch that day cannot be switched on here.
+    const conflict = findBranchConflict(
+      await loadDoctorBranchUsage(data.doctorId, user.tenantId),
+      targetLocationId,
+      rows.map((r) => ({
+        dayOfWeek: r.day,
+        sessions: r.sessionsJson ? JSON.parse(r.sessionsJson) : null,
+        startTime: r.startTime,
+        endTime: r.endTime,
+      })),
+    );
+    if (conflict) throw new Error(conflict);
+
+    if (targetLocationId) {
+      await withTransaction(async (conn) => {
+        await conn.query(
+          "DELETE FROM DoctorLocationSchedule WHERE doctorId = ? AND locationId = ?",
+          [data.doctorId, targetLocationId],
+        );
+        for (const r of rows) {
+          await conn.query(
+            `INSERT INTO DoctorLocationSchedule (id, doctorId, locationId, dayOfWeek, startTime, endTime, slotDuration, breaks, sessions)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              crypto.randomUUID(),
+              data.doctorId,
+              targetLocationId,
+              r.day,
+              r.startTime,
+              r.endTime,
+              r.slot,
+              r.breaksJson,
+              r.sessionsJson,
+            ],
+          );
+        }
+      });
+      return { success: true };
+    }
+
     // Atomic: a failure mid-way used to leave the doctor with no schedule at all.
     await withTransaction(async (conn) => {
       await conn.query("DELETE FROM DoctorSchedule WHERE doctorId = ?", [data.doctorId]);
@@ -2510,19 +2747,6 @@ export const getDoctorLeavesServerFn = createServerFn({ method: "GET" })
       "SELECT * FROM DoctorLeave WHERE doctorId = ? ORDER BY leaveDate ASC",
       [doctorId],
     );
-
-    // Normalize date to exact YYYY-MM-DD without UTC conversion shifting local midnight
-    const normalizeDateToYMD = (val: any): string => {
-      if (!val) return "";
-      if (typeof val === "string") return val.slice(0, 10);
-      if (val instanceof Date) {
-        const y = val.getFullYear();
-        const m = String(val.getMonth() + 1).padStart(2, "0");
-        const d = String(val.getDate()).padStart(2, "0");
-        return `${y}-${m}-${d}`;
-      }
-      return String(val).slice(0, 10);
-    };
 
     return leaves.map((l) => ({
       id: l.id,
@@ -3038,10 +3262,9 @@ export const getDoctorScheduledLeavesServerFn = createServerFn({ method: "POST" 
     return leaves.map((l) => ({
       id: l.id,
       doctorId: l.doctorId,
-      leaveDate:
-        l.leaveDate instanceof Date
-          ? l.leaveDate.toISOString().split("T")[0]
-          : new Date(l.leaveDate).toISOString().split("T")[0],
+      // normalizeDateToYMD keeps the calendar day the DB stored; toISOString()
+      // shifted it a day back on servers running ahead of UTC (IST).
+      leaveDate: normalizeDateToYMD(l.leaveDate),
       reason: l.reason,
       isHoliday: !!l.isHoliday,
       affectedCount: Number(l.affectedCount || 0),
@@ -3413,10 +3636,12 @@ export const saveWhatsAppConfigServerFn = createServerFn({ method: "POST" })
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 export const getClinicInfoAndSlotsServerFn = createServerFn({ method: "GET" })
-  .validator((data: { tenantId: string; date?: string; doctorId?: string }) => {
-    if (!data.tenantId) throw new Error("Tenant ID is required");
-    return data;
-  })
+  .validator(
+    (data: { tenantId: string; date?: string; doctorId?: string; locationId?: string }) => {
+      if (!data.tenantId) throw new Error("Tenant ID is required");
+      return data;
+    },
+  )
   .handler(async ({ data }) => {
     // 1. Resolve clinic details
     let clinicName = "";
@@ -3464,9 +3689,18 @@ export const getClinicInfoAndSlotsServerFn = createServerFn({ method: "GET" })
         [data.tenantId, dayOfWeek],
       );
 
-      const clinicClosed = clinicHours
-        ? !!clinicHours.isClosed
-        : dayOfWeek === 0 || dayOfWeek === 6; // fallback Sat/Sun closed
+      // Per-branch hours (a booking at a sub-location) or the main schedule.
+      const source = await resolveScheduleSource(data.doctorId, data.locationId);
+      // Fallback Sat/Sun closed, unless the doctor explicitly scheduled that day.
+      let weekendDefaultClosed = dayOfWeek === 0 || dayOfWeek === 6;
+      if (!clinicHours && weekendDefaultClosed) {
+        const explicitDay = await queryOne<any>(
+          `SELECT id FROM ${source.table} WHERE doctorId = ?${source.extraSql} AND dayOfWeek = ? LIMIT 1`,
+          [data.doctorId, ...source.extraParams, dayOfWeek],
+        );
+        if (explicitDay) weekendDefaultClosed = false;
+      }
+      const clinicClosed = clinicHours ? !!clinicHours.isClosed : weekendDefaultClosed;
 
       if (!clinicClosed) {
         // B. Check if the doctor is on holiday/leave on this date
@@ -3477,9 +3711,10 @@ export const getClinicInfoAndSlotsServerFn = createServerFn({ method: "GET" })
 
         if (!leave) {
           // C. Get doctor schedule for this day of the week
+          const src = source ?? (await resolveScheduleSource(data.doctorId!, data.locationId));
           const docSchedule = await queryOne<any>(
-            "SELECT * FROM DoctorSchedule WHERE doctorId = ? AND dayOfWeek = ? LIMIT 1",
-            [data.doctorId, dayOfWeek],
+            `SELECT * FROM ${src.table} WHERE doctorId = ?${src.extraSql} AND dayOfWeek = ? LIMIT 1`,
+            [data.doctorId, ...src.extraParams, dayOfWeek],
           );
 
           // Only consulted when there is no row for this weekday: a doctor who
@@ -3487,18 +3722,29 @@ export const getClinicInfoAndSlotsServerFn = createServerFn({ method: "GET" })
           // through to the clinic's opening hours.
           const anySchedule = docSchedule
             ? docSchedule
-            : await queryOne<any>("SELECT id FROM DoctorSchedule WHERE doctorId = ? LIMIT 1", [
-                data.doctorId,
-              ]);
+            : await queryOne<any>(
+                `SELECT id FROM ${src.table} WHERE doctorId = ?${src.extraSql} LIMIT 1`,
+                [data.doctorId, ...src.extraParams],
+              );
 
           // Sessions (Morning / Afternoon / Evening) when saved, otherwise the
           // legacy single window; ClinicHours / 09:00–17:00 only for doctors
           // with no weekly schedule at all. Breaks are skipped either way.
-          const candidates = resolveDoctorDaySlots({
-            daySchedule: docSchedule ?? null,
-            hasAnySchedule: !!anySchedule,
-            clinicHours: clinicHours ?? null,
-          });
+          const deptHours = await queryOne<any>(
+            `SELECT dept.openTime, dept.closeTime FROM Doctor d
+               JOIN Department dept ON d.departmentId = dept.id WHERE d.id = ? LIMIT 1`,
+            [data.doctorId],
+          );
+          const candidates = clipSlotsToHours(
+            resolveDoctorDaySlots({
+              daySchedule: docSchedule ?? null,
+              // A branch with no hours of its own is simply off, never the clinic default.
+              hasAnySchedule: !!anySchedule || src.branch,
+              clinicHours: clinicHours ?? null,
+            }),
+            deptHours?.openTime,
+            deptHours?.closeTime,
+          );
 
           if (candidates.length > 0) {
             // Get existing bookings for this doctor on this day
@@ -4796,6 +5042,8 @@ export const getAppointmentsPagedServerFn = createServerFn({ method: "GET" })
     const conditions: string[] = ["a.tenantId = ?"];
     const params: any[] = [user.tenantId];
 
+    // Main-branch list only (a location user sees just their own branch).
+    conditions.push(branchScope("a", user, params).replace(/^ AND /, ""));
     const isDoctor = user.role === "doctor" && user.doctorId;
     if (isDoctor) {
       conditions.push("a.doctorId = ?");
@@ -4836,7 +5084,8 @@ export const getAppointmentsPagedServerFn = createServerFn({ method: "GET" })
     const [countRow] = await query<any>(`SELECT COUNT(*) as total ${from} ${where}`, params);
 
     let summaryQuery = `SELECT COUNT(*) as total, SUM(CASE WHEN status='Pending' THEN 1 ELSE 0 END) as pending, SUM(CASE WHEN status='Confirmed' THEN 1 ELSE 0 END) as confirmed, SUM(CASE WHEN status='Completed' THEN 1 ELSE 0 END) as completed, SUM(CASE WHEN status='Cancelled' THEN 1 ELSE 0 END) as cancelled FROM Appointment WHERE tenantId = ?`;
-    const summaryParams = [user.tenantId];
+    const summaryParams: any[] = [user.tenantId];
+    summaryQuery += branchScope("", user, summaryParams);
     if (isDoctor) {
       summaryQuery += " AND doctorId = ?";
       summaryParams.push(user.doctorId);
@@ -5432,6 +5681,7 @@ export const deleteLocationServerFn = createServerFn({ method: "POST" })
     if (!user || !user.tenantId) throw new Error("Unauthorized");
     if (user.role !== "admin") throw new Error("Only the workspace admin can delete locations");
     await execute("DELETE FROM LocationSession WHERE locationId = ?", [id]);
+    await execute("DELETE FROM DoctorLocationSchedule WHERE locationId = ?", [id]);
     await execute("DELETE FROM Location WHERE id = ? AND tenantId = ?", [id, user.tenantId]);
     return { success: true };
   });

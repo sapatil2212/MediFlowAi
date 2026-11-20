@@ -77,6 +77,9 @@ import {
   deleteTable,
   getBookingById,
   getBookingsForDate,
+  getBookingsForRange,
+  summarizeBookings,
+  type BookingSortKey,
   getClosuresForDate,
   getHours,
   getHoursForWeekday,
@@ -771,7 +774,13 @@ export const getRestaurantRulesServerFn = createServerFn({ method: "GET" }).hand
   const hours: DayHours[] = Array.from({ length: 7 }, (_, dayOfWeek) => {
     const row = stored.find((h) => h.dayOfWeek === dayOfWeek);
     return row
-      ? { dayOfWeek, openTime: row.openTime, closeTime: row.closeTime, isClosed: row.isClosed }
+      ? {
+          dayOfWeek,
+          openTime: row.openTime,
+          closeTime: row.closeTime,
+          isClosed: row.isClosed,
+          ...(row.sessions != null ? { sessions: row.sessions } : {}),
+        }
       : { dayOfWeek, openTime: "00:00", closeTime: "00:00", isClosed: true };
   });
 
@@ -839,10 +848,23 @@ export const getRestaurantBookingsServerFn = createServerFn({ method: "GET" })
       guestPhone?: string | null;
       locationId?: string | null;
       page?: number;
+      search?: string | null;
+      partyMin?: number | null;
+      partyMax?: number | null;
+      sortBy?: string | null;
+      sortDir?: string | null;
     }) => {
       const page = Number(data?.page);
+      const sortKeys = ["date", "booked", "guest", "party", "token", "status", "table"];
       return {
         filters: {
+          search: typeof data?.search === "string" ? data.search.slice(0, 120) : null,
+          partyMin: Number.isInteger(Number(data?.partyMin)) ? Number(data?.partyMin) : null,
+          partyMax: Number.isInteger(Number(data?.partyMax)) ? Number(data?.partyMax) : null,
+          sortBy: sortKeys.includes(String(data?.sortBy))
+            ? (String(data?.sortBy) as BookingSortKey)
+            : null,
+          sortDir: data?.sortDir === "asc" ? "asc" : data?.sortDir === "desc" ? "desc" : null,
           dateFrom: data?.dateFrom ?? null,
           dateTo: data?.dateTo ?? null,
           statuses: data?.statuses ?? null,
@@ -862,12 +884,51 @@ export const getRestaurantBookingsServerFn = createServerFn({ method: "GET" })
     // Default ordering and 25 rows per page live in the row-access layer
     // (Req 9.12), so every caller pages identically.
     const page = await listBookings(tenantId, data.filters, data.page);
+    // Stat cards over the same filters (one per reservation).
+    const settings = await getResolvedSettings(tenantId);
+    const now = tenantNow(settings.timezone, new Date());
+    let summary = null;
+    try {
+      summary = await summarizeBookings(tenantId, data.filters, now.dateStr, wallTimeOf(now));
+    } catch (e: any) {
+      console.error("[Restaurant] booking summary failed:", e?.message);
+    }
 
     return {
       permission,
       ...page, // rows, total, page and pageSize (= BOOKINGS_PAGE_SIZE)
       totalPages: page.total === 0 ? 0 : Math.ceil(page.total / page.pageSize),
+      summary,
     };
+  });
+
+/**
+ * Every booking between two dates (inclusive, at most 62 days) for the month /
+ * week / day Calendar.
+ */
+export const getRestaurantCalendarBookingsServerFn = createServerFn({ method: "GET" })
+  .validator((data: { dateFrom: string; dateTo: string; locationId?: string | null }) => {
+    const iso = /^\d{4}-\d{2}-\d{2}$/;
+    if (!data || !iso.test(String(data.dateFrom)) || !iso.test(String(data.dateTo))) {
+      throw new Error("A valid date range is required");
+    }
+    const span =
+      (Date.parse(`${data.dateTo}T00:00:00Z`) - Date.parse(`${data.dateFrom}T00:00:00Z`)) /
+      86_400_000;
+    if (!(span >= 0 && span <= 62)) throw new Error("The calendar range must be 0-62 days");
+    return {
+      dateFrom: data.dateFrom,
+      dateTo: data.dateTo,
+      locationId: data.locationId === undefined ? undefined : scopeLocation(data.locationId),
+    };
+  })
+  .handler(async ({ data }) => {
+    const { tenantId, permission } = await requireRestaurant("restaurant_bookings", "view");
+    const settings = await getResolvedSettings(tenantId);
+    const rows = await getBookingsForRange(tenantId, data.dateFrom, data.dateTo, {
+      locationId: data.locationId,
+    });
+    return { permission, rows, slotInterval: settings.slotInterval };
   });
 
 export const setRestaurantBookingStatusServerFn = createServerFn({ method: "POST" })
@@ -1261,7 +1322,10 @@ async function occupancyForDate(
       const occupied = bookings.some(
         (b) =>
           b.tableId === table.id &&
-          windowsOverlap(startMinutes, settings.turnTime, b.startMinutes, b.turnTimeMinutes),
+          // The table is in use during this slot ([start, start + slot)), so an
+          // 8:00 PM booking with a 30-minute hold shows 8:00-8:30 PM, not the
+          // earlier slots a new booking could not start in.
+          windowsOverlap(startMinutes, settings.slotInterval, b.startMinutes, b.turnTimeMinutes),
       );
       if (occupied) occupiedCount += 1;
     }

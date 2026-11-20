@@ -8,6 +8,55 @@
  */
 import { query, queryOne, execute } from "./db";
 import { isRestaurantProfession } from "./restaurant-availability";
+import { clipSlotsToHours, parseSlotLabel, resolveDoctorDaySlots } from "./day-sessions";
+import { resolveScheduleSource } from "./doctor-location-schedule";
+import { assignDailyTokens, queueKey, type TokenAppointment } from "./token-order";
+
+const RELEASED = new Set(["Cancelled", "No Show"]);
+
+/**
+ * Start minutes of the slots a doctor offers on one weekday at one branch,
+ * resolved exactly like the booking page (branch hours, clinic hours fallback,
+ * department hours, breaks). Leave and existing bookings are ignored: a slot
+ * keeps its number whether or not it is free.
+ */
+async function doctorSlotStarts(
+  tenantId: string,
+  doctorId: string,
+  locationId: string | null,
+  dayOfWeek: number,
+): Promise<number[]> {
+  const src = await resolveScheduleSource(doctorId, locationId);
+  const daySchedule = await queryOne<any>(
+    `SELECT * FROM ${src.table} WHERE doctorId = ?${src.extraSql} AND dayOfWeek = ? LIMIT 1`,
+    [doctorId, ...src.extraParams, dayOfWeek],
+  );
+  const anySchedule = daySchedule
+    ? daySchedule
+    : await queryOne<any>(`SELECT id FROM ${src.table} WHERE doctorId = ?${src.extraSql} LIMIT 1`, [
+        doctorId,
+        ...src.extraParams,
+      ]);
+  const clinicHours = await queryOne<any>(
+    "SELECT * FROM ClinicHours WHERE tenantId = ? AND dayOfWeek = ? LIMIT 1",
+    [tenantId, dayOfWeek],
+  );
+  const deptHours = await queryOne<any>(
+    `SELECT dept.openTime, dept.closeTime FROM Doctor d
+       JOIN Department dept ON d.departmentId = dept.id WHERE d.id = ? LIMIT 1`,
+    [doctorId],
+  ).catch(() => null);
+  const slots = clipSlotsToHours(
+    resolveDoctorDaySlots({
+      daySchedule: daySchedule ?? null,
+      hasAnySchedule: !!anySchedule || src.branch,
+      clinicHours: clinicHours ?? null,
+    }),
+    deptHours?.openTime,
+    deptHours?.closeTime,
+  );
+  return slots.map((s) => s.startMin);
+}
 
 export interface RenumberOptions {
   /**
@@ -19,15 +68,16 @@ export interface RenumberOptions {
 }
 
 /**
- * Recomputes the daily token numbers for a tenant so tokens follow the
- * appointment *time* order — the earliest slot of the day gets #1, the
- * next #2, etc., regardless of booking order.
+ * Recomputes the daily token numbers for a tenant. A token is the position of
+ * the booked slot in the doctor's day (see token-order.ts): with slots 6, 7 and
+ * 8 PM the 6 PM patient is #1 even when 8 PM was booked first, and booking an
+ * earlier slot later does not move anyone. Each doctor (per branch) has their
+ * own numbering.
  *
- * Because tokens are ordered by time, booking an EARLIER slot shifts every
- * later appointment's token up by one. Any patient who was already told their
- * old number is now holding a stale value, so this flags those rows via
- * `tokenNotifyPending`; the reminder scheduler sends one corrected message per
- * affected patient on its next cycle (which debounces a burst of bookings).
+ * A token can still move when the schedule itself changes or an appointment is
+ * rescheduled. Any patient who was already told their old number then holds a
+ * stale value, so this flags those rows via `tokenNotifyPending`; the reminder
+ * scheduler sends one corrected message per affected patient on its next cycle.
  *
  * Restaurant tenants are intentionally skipped: their tokens are a
  * first-come-first-served queue managed by a dedicated counter.
@@ -47,33 +97,59 @@ export async function renumberDailyTokens(
 
   // Snapshot the current tokens so we can tell which patients need a correction.
   const before = await query<any>(
-    `SELECT id, tokenNo, status FROM Appointment
+    `SELECT id, tokenNo, status, doctorId, locationId, timeSlot, dateTime, createdAt
+       FROM Appointment
       WHERE tenantId = ? AND DATE(dateTime) = DATE(?)`,
     [tenantId, dateVal],
   );
+  if (before.length === 0) return;
 
-  await execute(
-    `UPDATE Appointment a
-       JOIN (
-         SELECT id,
-                ROW_NUMBER() OVER (ORDER BY dateTime ASC, createdAt ASC, id ASC) AS rn
-           FROM Appointment
-          WHERE tenantId = ? AND DATE(dateTime) = DATE(?)
-       ) ranked ON ranked.id = a.id
-        SET a.tokenNo = ranked.rn`,
-    [tenantId, dateVal],
-  );
+  const toDate = (v: any) => (v instanceof Date ? v : new Date(v));
+  // Weekday of the stored rows (local wall clock, matching DATE(dateTime)).
+  const dayOfWeek = toDate(before[0].dateTime).getDay();
 
-  const after = await query<any>(
-    `SELECT id, tokenNo FROM Appointment
-      WHERE tenantId = ? AND DATE(dateTime) = DATE(?)`,
-    [tenantId, dateVal],
-  );
+  const appts: TokenAppointment[] = before.map((row: any) => {
+    const dt = toDate(row.dateTime);
+    const fromLabel = parseSlotLabel(row.timeSlot);
+    return {
+      id: String(row.id),
+      doctorId: row.doctorId ? String(row.doctorId) : null,
+      locationId: row.locationId ? String(row.locationId) : null,
+      startMin: fromLabel ?? dt.getHours() * 60 + dt.getMinutes(),
+      createdAtMs: row.createdAt ? toDate(row.createdAt).getTime() || 0 : 0,
+      released: RELEASED.has(String(row.status || "")),
+    };
+  });
+
+  // Each doctor's slot list for the day, per branch.
+  const slotStarts = new Map<string, number[]>();
+  for (const a of appts) {
+    const key = queueKey(a);
+    if (!a.doctorId || slotStarts.has(key)) continue;
+    try {
+      slotStarts.set(key, await doctorSlotStarts(tenantId, a.doctorId, a.locationId, dayOfWeek));
+    } catch (e: any) {
+      // Without a slot list the queue falls back to time order (still sane).
+      console.error("[Tokens] Could not resolve slots, using time order:", e?.message);
+      slotStarts.set(key, []);
+    }
+  }
+
+  const newTokens = assignDailyTokens(appts, slotStarts);
+  for (const row of before) {
+    const id = String(row.id);
+    const next = newTokens.get(id);
+    if (next !== undefined && next !== (row.tokenNo == null ? null : Number(row.tokenNo))) {
+      await execute("UPDATE Appointment SET tokenNo = ? WHERE id = ? AND tenantId = ?", [
+        next,
+        id,
+        tenantId,
+      ]);
+    }
+  }
 
   // Flag only rows whose token actually moved, that had a token to begin with
   // (so a brand-new row is never "corrected"), and that are still live.
-  const newTokens = new Map<string, number>();
-  for (const row of after) newTokens.set(String(row.id), Number(row.tokenNo));
 
   const changedIds: string[] = [];
   for (const row of before) {

@@ -28,6 +28,7 @@
 // the driver's session timezone can never shift a stored slot.
 // ─────────────────────────────────────────────────────────────────────────────
 import crypto from "crypto";
+import { parseSessionsColumn } from "./day-sessions";
 import type { PoolConnection } from "mariadb";
 
 import { execute, query, queryOne, withTransaction } from "./db";
@@ -169,6 +170,49 @@ export interface BookingFilters {
   guestPhone?: string | null;
   /** `undefined` = every Location. `null` = the Primary_Location. */
   locationId?: string | null;
+  /**
+   * One search box over guest name, phone, email, token, table name and
+   * special requests. Every whitespace-separated term must match.
+   */
+  search?: string | null;
+  /** Inclusive party-size bounds. */
+  partyMin?: number | null;
+  partyMax?: number | null;
+  /** Sort key; absent = the default order (date desc, slot asc, token asc). */
+  sortBy?: BookingSortKey | null;
+  sortDir?: "asc" | "desc" | null;
+}
+
+/** Sortable columns of the Bookings List, mapped to fixed SQL in `BOOKING_SORTS`. */
+export type BookingSortKey = "date" | "booked" | "guest" | "party" | "token" | "status" | "table";
+
+/**
+ * Group-level ORDER BY expressions (one Booking_Group = one list entry). Only
+ * these constant strings are ever spliced into SQL; caller input picks a key.
+ */
+const BOOKING_SORTS: Record<BookingSortKey, string> = {
+  date: "DATE(MIN(a.dateTime)) {dir}, TIME(MIN(a.dateTime)) {dir}",
+  booked: "MIN(a.createdAt) {dir}",
+  guest: "LOWER(MIN(a.name)) {dir}",
+  party: "MAX(a.partySize) {dir}",
+  token: "MIN(a.tokenNo) {dir}",
+  status:
+    "FIELD(MIN(a.status), 'Pending', 'Confirmed', 'Seated', 'Completed', 'No Show', 'Cancelled') {dir}",
+  table: "LOWER(MIN(a.tableNameAtBooking)) {dir}",
+};
+
+/** Booking counts behind the Bookings List stat cards, over the same filters. */
+export interface BookingSummary {
+  total: number;
+  guests: number;
+  today: number;
+  upcoming: number;
+  pending: number;
+  confirmed: number;
+  seated: number;
+  completed: number;
+  cancelled: number;
+  noShow: number;
 }
 
 /** One page of the Bookings List (Req 9.12). */
@@ -547,7 +591,14 @@ function mapSettings(row: any): StoredSettings {
     minLeadTime: num(row.minLeadTime, DEFAULT_SETTINGS.minLeadTime),
     timezone: str(row.timezone, DEFAULT_SETTINGS.timezone),
   });
-  return { id: str(row.id), tenantId: str(row.tenantId), ...resolved };
+  // Turn time is no longer configured: a booking holds its table for one slot
+  // (30-minute slots -> an 8:00 PM booking blocks 8:00-8:30 PM).
+  return {
+    id: str(row.id),
+    tenantId: str(row.tenantId),
+    ...resolved,
+    turnTime: resolved.slotInterval,
+  };
 }
 
 /** The stored Service_Settings of a tenant, or null when no row exists. */
@@ -566,7 +617,7 @@ export async function getSettings(tenantId: string): Promise<StoredSettings | nu
  */
 export async function getResolvedSettings(tenantId: string): Promise<ServiceSettings> {
   const stored = await getSettings(tenantId);
-  if (!stored) return { ...DEFAULT_SETTINGS };
+  if (!stored) return { ...DEFAULT_SETTINGS, turnTime: DEFAULT_SETTINGS.slotInterval };
   const { id: _id, tenantId: _tenantId, ...settings } = stored;
   return settings;
 }
@@ -605,13 +656,14 @@ function mapHours(row: any): StoredHours {
     openTime: str(row.openTime, "00:00"),
     closeTime: str(row.closeTime, "00:00"),
     isClosed: num(row.isClosed) === 1,
+    ...(row.sessions != null ? { sessions: parseSessionsColumn(row.sessions) } : {}),
   };
 }
 
 /** The stored Operating_Hours rows of a tenant — 0 to 7 of them, day ascending. */
 export async function getHours(tenantId: string): Promise<StoredHours[]> {
   const rows = await query<any>(
-    `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed
+    `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed, sessions
      FROM RestaurantHours WHERE tenantId = ? ORDER BY dayOfWeek ASC`,
     [tenantId],
   );
@@ -627,7 +679,7 @@ export async function getHoursForWeekday(
   dayOfWeek: number,
 ): Promise<StoredHours | null> {
   const row = await queryOne<any>(
-    `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed
+    `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed, sessions
      FROM RestaurantHours WHERE tenantId = ? AND dayOfWeek = ? LIMIT 1`,
     [tenantId, dayOfWeek],
   );
@@ -648,7 +700,8 @@ export async function replaceHours(tenantId: string, days: DayHours[]): Promise<
          ON DUPLICATE KEY UPDATE
            openTime = VALUES(openTime),
            closeTime = VALUES(closeTime),
-           isClosed = VALUES(isClosed)`,
+           isClosed = VALUES(isClosed),
+           sessions = NULL`,
         [newId(), tenantId, day.dayOfWeek, day.openTime, day.closeTime, day.isClosed ? 1 : 0],
       );
     }
@@ -1261,8 +1314,138 @@ function bookingFilterSql(
       params.push(filters.locationId);
     }
   }
+  // Free-text search: every term must match one of the guest / booking fields.
+  const terms = String(filters.search ?? "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 6);
+  for (const term of terms) {
+    const like = likeContains(term);
+    const digits = normalisePhone(term);
+    const fields = [
+      "a.name LIKE ?",
+      "COALESCE(a.email, '') LIKE ?",
+      "COALESCE(a.reason, '') LIKE ?",
+      "COALESCE(a.tableNameAtBooking, '') LIKE ?",
+    ];
+    const termParams: any[] = [like, like, like, like];
+    if (digits) {
+      fields.push(`${normalisedPhoneSql("a.phone")} LIKE ?`);
+      termParams.push(likeContains(digits));
+      fields.push("CAST(COALESCE(a.tokenNo, 0) AS CHAR) = ?");
+      termParams.push(digits);
+    }
+    clauses.push(`(${fields.join(" OR ")})`);
+    params.push(...termParams);
+  }
+  const partyMin = Number(filters.partyMin);
+  if (Number.isInteger(partyMin) && partyMin > 0) {
+    clauses.push("a.partySize >= ?");
+    params.push(partyMin);
+  }
+  const partyMax = Number(filters.partyMax);
+  if (Number.isInteger(partyMax) && partyMax > 0) {
+    clauses.push("a.partySize <= ?");
+    params.push(partyMax);
+  }
 
   return { sql: clauses.join(" AND "), params };
+}
+
+/** ORDER BY for the group query: a whitelisted key, or the default order. */
+function bookingOrderBy(filters: BookingFilters): string {
+  const key = filters.sortBy && filters.sortBy in BOOKING_SORTS ? filters.sortBy : null;
+  if (!key) {
+    return "DATE(MIN(a.dateTime)) DESC, TIME(MIN(a.dateTime)) ASC, MIN(a.tokenNo) ASC, MIN(a.id) ASC";
+  }
+  const dir = filters.sortDir === "asc" ? "ASC" : "DESC";
+  return `${BOOKING_SORTS[key].split("{dir}").join(dir)}, MIN(a.dateTime) DESC, MIN(a.id) ASC`;
+}
+
+/**
+ * Counts behind the Bookings List stat cards over the same filters, one per
+ * Booking_Group (a multi-table reservation counts once).
+ */
+export async function summarizeBookings(
+  tenantId: string,
+  filters: BookingFilters = {},
+  todayDateStr: string,
+  nowWallTime: string,
+): Promise<BookingSummary> {
+  const { sql: where, params } = bookingFilterSql(tenantId, filters);
+  const groupKey = "COALESCE(a.bookingGroupId, a.id)";
+  const row = await queryOne<any>(
+    `SELECT
+       COUNT(*) AS total,
+       COALESCE(SUM(g.party), 0) AS guests,
+       SUM(CASE WHEN g.bookingDate = ? THEN 1 ELSE 0 END) AS today,
+       SUM(CASE WHEN g.startAt >= ? AND g.status NOT IN ('Cancelled', 'No Show', 'Completed') THEN 1 ELSE 0 END) AS upcoming,
+       SUM(CASE WHEN g.status = 'Pending' THEN 1 ELSE 0 END) AS pending,
+       SUM(CASE WHEN g.status = 'Confirmed' THEN 1 ELSE 0 END) AS confirmed,
+       SUM(CASE WHEN g.status = 'Seated' THEN 1 ELSE 0 END) AS seated,
+       SUM(CASE WHEN g.status = 'Completed' THEN 1 ELSE 0 END) AS completed,
+       SUM(CASE WHEN g.status = 'Cancelled' THEN 1 ELSE 0 END) AS cancelled,
+       SUM(CASE WHEN g.status = 'No Show' THEN 1 ELSE 0 END) AS noShow
+     FROM (
+       SELECT ${groupKey} AS groupId,
+              MAX(a.partySize) AS party,
+              DATE_FORMAT(MIN(a.dateTime), '%Y-%m-%d') AS bookingDate,
+              MIN(a.dateTime) AS startAt,
+              MIN(a.status) AS status
+       ${BOOKING_FROM}
+       WHERE ${where}
+       GROUP BY groupId
+     ) AS g`,
+    [todayDateStr, nowWallTime, ...params],
+  );
+  return {
+    total: num(row?.total),
+    guests: num(row?.guests),
+    today: num(row?.today),
+    upcoming: num(row?.upcoming),
+    pending: num(row?.pending),
+    confirmed: num(row?.confirmed),
+    seated: num(row?.seated),
+    completed: num(row?.completed),
+    cancelled: num(row?.cancelled),
+    noShow: num(row?.noShow),
+  };
+}
+
+/**
+ * Every Table_Booking from `dateFrom` to `dateTo` inclusive, grouped per
+ * reservation and in time order — the read behind the month / week / day
+ * Calendar. Every status is returned; the calendar colours them.
+ */
+export async function getBookingsForRange(
+  tenantId: string,
+  dateFrom: string,
+  dateTo: string,
+  opts: { locationId?: string | null } = {},
+): Promise<BookingRow[]> {
+  const clauses = [
+    "a.tenantId = ?",
+    "DATE(a.dateTime) >= ?",
+    "DATE(a.dateTime) <= ?",
+    restaurantBookingSql("a."),
+  ];
+  const params: any[] = [tenantId, dateFrom, dateTo];
+  if (opts.locationId !== undefined) {
+    if (opts.locationId === null) clauses.push("a.locationId IS NULL");
+    else {
+      clauses.push("a.locationId = ?");
+      params.push(opts.locationId);
+    }
+  }
+  const rows = await query<any>(
+    `SELECT ${BOOKING_COLUMNS} ${BOOKING_FROM}
+     WHERE ${clauses.join(" AND ")}
+     ORDER BY a.dateTime ASC, a.tokenNo ASC, a.tableNameAtBooking ASC, a.id ASC
+     LIMIT 2000`,
+    params,
+  );
+  return groupBookingRows(rows.map(mapBooking));
 }
 
 /**
@@ -1305,8 +1488,7 @@ export async function listBookings(
     `SELECT ${groupKey} AS groupId ${BOOKING_FROM}
      WHERE ${where}
      GROUP BY groupId
-     ORDER BY DATE(MIN(a.dateTime)) DESC, TIME(MIN(a.dateTime)) ASC,
-              MIN(a.tokenNo) ASC, MIN(a.id) ASC
+     ORDER BY ${bookingOrderBy(filters)}
      LIMIT ? OFFSET ?`,
     [...params, pageSize, offset],
   );
@@ -1330,7 +1512,18 @@ export async function listBookings(
     [tenantId, ...groupIds],
   );
 
-  return { rows: groupBookingRows(rows.map(mapBooking)), total, page: safePage, pageSize };
+  // Rows arrive in the default order; put each group where the page query
+  // (which honours the chosen sort) placed it.
+  const position = new Map(groupIds.map((id: string, i: number) => [id, i]));
+  const mapped = rows.map(mapBooking);
+  const ordered = filters.sortBy
+    ? [...mapped].sort(
+        (x, y) =>
+          (position.get(x.bookingGroupId || x.id) ?? 0) -
+          (position.get(y.bookingGroupId || y.id) ?? 0),
+      )
+    : mapped;
+  return { rows: groupBookingRows(ordered), total, page: safePage, pageSize };
 }
 
 /** One booking of this tenant, or null — a foreign id is not found (Req 11.2). */
@@ -1441,7 +1634,8 @@ export async function createRestaurantGuest(
   );
   let nextNum = 1;
   if (lastP?.patientNo) {
-    const m = String(lastP.patientNo).match(/[PG]-(\d+)/i) || String(lastP.patientNo).match(/(\d+)/);
+    const m =
+      String(lastP.patientNo).match(/[PG]-(\d+)/i) || String(lastP.patientNo).match(/(\d+)/);
     if (m) nextNum = parseInt(m[1]) + 1;
   }
   const guestNo = `G-${String(nextNum).padStart(3, "0")}`;
@@ -1495,10 +1689,18 @@ export async function updateRestaurantGuest(
   const name = input.name !== undefined ? String(input.name).trim() : str(existing.name);
   if (!name) throw new Error("Guest name cannot be empty");
 
-  const phone = input.phone !== undefined ? (input.phone ? String(input.phone).trim() : null) : existing.phone;
-  const email = input.email !== undefined ? (input.email ? String(input.email).trim() : null) : existing.email;
-  const notes = input.notes !== undefined ? (input.notes ? String(input.notes).trim() : null) : existing.notes;
-  const address = input.address !== undefined ? (input.address ? String(input.address).trim() : null) : existing.address;
+  const phone =
+    input.phone !== undefined ? (input.phone ? String(input.phone).trim() : null) : existing.phone;
+  const email =
+    input.email !== undefined ? (input.email ? String(input.email).trim() : null) : existing.email;
+  const notes =
+    input.notes !== undefined ? (input.notes ? String(input.notes).trim() : null) : existing.notes;
+  const address =
+    input.address !== undefined
+      ? input.address
+        ? String(input.address).trim()
+        : null
+      : existing.address;
 
   await execute(
     `UPDATE Patient SET name = ?, phone = ?, email = ?, notes = ?, address = ? WHERE id = ? AND tenantId = ?`,
@@ -1518,7 +1720,10 @@ export async function deleteRestaurantGuest(tenantId: string, guestId: string): 
   if (!existing) throw new Error("Guest not found");
 
   await execute("DELETE FROM SoapNote WHERE patientId = ?", [id]);
-  await execute("UPDATE Appointment SET patientId = NULL WHERE patientId = ? AND tenantId = ?", [id, tenantId]);
+  await execute("UPDATE Appointment SET patientId = NULL WHERE patientId = ? AND tenantId = ?", [
+    id,
+    tenantId,
+  ]);
   await execute("DELETE FROM Patient WHERE id = ? AND tenantId = ?", [id, tenantId]);
 }
 
@@ -1711,7 +1916,13 @@ export async function getRestaurantOverviewAnalytics(
   }
 
   // 5. Hourly rush distribution
-  let hourlyRush: Array<{ hour: string; hourNum: number; period: string; bookings: number; guests: number }> = [];
+  let hourlyRush: Array<{
+    hour: string;
+    hourNum: number;
+    period: string;
+    bookings: number;
+    guests: number;
+  }> = [];
   try {
     const hourRows = await query<any>(
       `SELECT HOUR(a.dateTime) AS bHour,
@@ -1729,10 +1940,10 @@ export async function getRestaurantOverviewAnalytics(
         h >= 11 && h <= 15
           ? "Lunch Rush"
           : h >= 18 && h <= 22
-          ? "Dinner Rush"
-          : h >= 7 && h <= 10
-          ? "Breakfast / Brunch"
-          : "Late Evening";
+            ? "Dinner Rush"
+            : h >= 7 && h <= 10
+              ? "Breakfast / Brunch"
+              : "Late Evening";
       const ampm = h >= 12 ? "PM" : "AM";
       const displayHour = h % 12 === 0 ? 12 : h % 12;
       const hourStr = `${displayHour}:00 ${ampm}`;
@@ -1749,7 +1960,8 @@ export async function getRestaurantOverviewAnalytics(
   }
 
   // 6. Area breakdown
-  let areaBreakdown: Array<{ area: string; bookings: number; guests: number; tableCount: number }> = [];
+  let areaBreakdown: Array<{ area: string; bookings: number; guests: number; tableCount: number }> =
+    [];
   try {
     const areaRows = await query<any>(
       `SELECT 
@@ -1830,7 +2042,7 @@ async function selectResolvedSettings(run: SqlRunner, tenantId: string): Promise
     `SELECT ${SETTINGS_COLUMNS} FROM RestaurantSettings WHERE tenantId = ? LIMIT 1`,
     [tenantId],
   );
-  if (!row) return { ...DEFAULT_SETTINGS };
+  if (!row) return { ...DEFAULT_SETTINGS, turnTime: DEFAULT_SETTINGS.slotInterval };
   const { id: _id, tenantId: _tenantId, ...settings } = mapSettings(row);
   return settings;
 }
@@ -1843,7 +2055,7 @@ async function selectHoursForWeekday(
 ): Promise<StoredHours | null> {
   const row = await selectOne(
     run,
-    `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed
+    `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed, sessions
      FROM RestaurantHours WHERE tenantId = ? AND dayOfWeek = ? LIMIT 1`,
     [tenantId, dayOfWeek],
   );
@@ -2583,7 +2795,10 @@ export async function updateBookingAtomic(
     }
     if (pUpdates.length > 0) {
       pParams.push(bookingRow.patientId, tenantId);
-      await execute(`UPDATE Patient SET ${pUpdates.join(", ")} WHERE id = ? AND tenantId = ?`, pParams);
+      await execute(
+        `UPDATE Patient SET ${pUpdates.join(", ")} WHERE id = ? AND tenantId = ?`,
+        pParams,
+      );
     }
   }
 
@@ -2604,11 +2819,10 @@ export async function deleteBookingAtomic(
 
   const groupId = bookingRow.bookingGroupId || bookingRow.id;
 
-  await execute(
-    `DELETE FROM Appointment WHERE tenantId = ? AND COALESCE(bookingGroupId, id) = ?`,
-    [tenantId, groupId],
-  );
+  await execute(`DELETE FROM Appointment WHERE tenantId = ? AND COALESCE(bookingGroupId, id) = ?`, [
+    tenantId,
+    groupId,
+  ]);
 
   return { ok: true };
 }
-

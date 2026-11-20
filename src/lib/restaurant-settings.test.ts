@@ -399,6 +399,7 @@ function bootstrapDepsFor(
     counts?: { doctor: number; reception: number };
     profile?: StoredRestaurantProfile | null;
     accountSecurity?: AccountSecuritySnapshot | null;
+    onboarding?: Partial<RestaurantProfile> | null;
   } = {},
 ) {
   const listBranches = vi.fn(async () => overrides.branches ?? [storedBranch()]);
@@ -414,6 +415,7 @@ function bootstrapDepsFor(
       ),
       listBranches,
       getSubUserRoleCounts,
+      getOnboardingProfile: vi.fn(async () => overrides.onboarding ?? null),
     },
     listBranches,
     getSubUserRoleCounts,
@@ -535,6 +537,7 @@ function profileServiceFor(
   overrides: {
     profile?: StoredRestaurantProfile | null;
     accountSecurity?: AccountSecuritySnapshot | null;
+    onboarding?: Partial<RestaurantProfile> | null;
   } = {},
 ) {
   const saveProfile = vi.fn(
@@ -555,6 +558,7 @@ function profileServiceFor(
     getTenantProfile,
     getAccountSecurity,
     saveProfile,
+    getOnboardingProfile: vi.fn(async () => overrides.onboarding ?? null),
   });
   return { service, saveProfile, getTenantProfile, getAccountSecurity };
 }
@@ -611,6 +615,50 @@ describe("restaurant profile read/save service", () => {
     expect(view.accountEmail).toBe("");
     expect(view.profilePhoto).toBeNull();
     expect(view.canSave).toBe(true);
+  });
+
+  it("pre-fills an unsaved profile with the details entered at signup", async () => {
+    const context = contextFor();
+    const { service } = profileServiceFor(context, {
+      profile: null,
+      onboarding: {
+        restaurantName: "Spice Route",
+        ownerOrManagerName: "Asha Rao",
+        accountPhone: "9876543210",
+        teamSize: "6-10",
+        publicEmail: "owner@spice.example",
+        contactNumber: "9876543210",
+      },
+    });
+
+    const view = await service.read({});
+
+    expect(view.profile.restaurantName).toBe("Spice Route");
+    expect(view.profile.ownerOrManagerName).toBe("Asha Rao");
+    expect(view.profile.accountPhone).toBe("9876543210");
+    expect(view.profile.teamSize).toBe("6-10");
+    expect(view.profile.publicEmail).toBe("owner@spice.example");
+    expect(view.profile.contactNumber).toBe("9876543210");
+    expect(view.profile.address).toBe("");
+  });
+
+  it("shows a saved profile exactly as saved, ignoring signup details", async () => {
+    const context = contextFor();
+    const { service } = profileServiceFor(context, {
+      profile: { ...profileRow(), ownerOrManagerName: "", publicEmail: "" },
+      onboarding: {
+        restaurantName: "Old Signup Name",
+        ownerOrManagerName: "Asha Rao",
+        publicEmail: "owner@spice.example",
+      },
+    });
+
+    const view = await service.read({});
+
+    // Fields cleared on purpose stay cleared once a profile has been saved.
+    expect(view.profile.restaurantName).toBe("Testaurant");
+    expect(view.profile.ownerOrManagerName).toBe("");
+    expect(view.profile.publicEmail).toBe("");
   });
 
   it("trims every submitted field and atomically saves for an operate account", async () => {

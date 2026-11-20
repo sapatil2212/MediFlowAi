@@ -563,6 +563,8 @@ export interface RestaurantSettingsBootstrapDependencies {
   ): Promise<AccountSecuritySnapshot | null>;
   listBranches(tenantId: string): Promise<StoredBranch[]>;
   getSubUserRoleCounts(tenantId: string): Promise<UserRoleCounts>;
+  /** Details entered at signup, used while no profile has been saved. */
+  getOnboardingProfile?(tenantId: string): Promise<Partial<RestaurantProfile> | null>;
 }
 
 const defaultBootstrapDependencies = createServerOnlyFn(
@@ -573,6 +575,8 @@ const defaultBootstrapDependencies = createServerOnlyFn(
       restaurantSettingsRepository.getAccountSecurity(tenantId, accountType, accountId),
     listBranches: (tenantId) => restaurantSettingsRepository.listBranches(tenantId),
     getSubUserRoleCounts: (tenantId) => restaurantSettingsRepository.getSubUserRoleCounts(tenantId),
+    getOnboardingProfile: (tenantId) =>
+      restaurantSettingsRepository.getOwnerOnboardingProfile(tenantId),
   }),
 );
 
@@ -629,6 +633,47 @@ function profileSummaryOf(row: StoredRestaurantProfile | null): RestaurantProfil
   };
 }
 
+/**
+ * The profile shown in Settings. Restaurant signup stores the business name,
+ * owner, phone, team size and email only on the owner account, so until a
+ * profile has been saved those signup details pre-fill the form. Once a profile
+ * row exists it is shown exactly as saved (a field cleared on purpose stays
+ * cleared).
+ */
+export function mergeOnboardingProfile(
+  saved: RestaurantProfile | null,
+  onboarding: Partial<RestaurantProfile> | null,
+): RestaurantProfile {
+  if (saved) return saved;
+  const base = normaliseRestaurantProfile({}) as RestaurantProfile;
+  if (!onboarding) return base;
+  const merged: RestaurantProfile = { ...base };
+  for (const key of Object.keys(base) as (keyof RestaurantProfile)[]) {
+    const value = String(onboarding[key] ?? "").trim();
+    if (value) merged[key] = value;
+  }
+  return merged;
+}
+
+/** Signup details are only needed while no profile has been saved. */
+function needsOnboardingFallback(saved: RestaurantProfile | null): boolean {
+  return !saved;
+}
+
+/** Signup details for the fallback; a failure never breaks the Settings read. */
+async function loadOnboarding(
+  load: ((tenantId: string) => Promise<Partial<RestaurantProfile> | null>) | undefined,
+  tenantId: string,
+  saved: RestaurantProfile | null,
+): Promise<Partial<RestaurantProfile> | null> {
+  if (!load || !needsOnboardingFallback(saved)) return null;
+  try {
+    return await load(tenantId);
+  } catch {
+    return null;
+  }
+}
+
 function resolveLocationPlanLimit(
   plan: string | null | undefined,
   current: number,
@@ -676,7 +721,14 @@ export function createRestaurantSettingsBootstrap(
         email: security?.email ?? "",
         locationId: context.scope.locationId,
       };
-      const profileSummary = profileSummaryOf(profileRow);
+      const savedSummary = profileSummaryOf(profileRow);
+      const onboarding = await loadOnboarding(
+        dependencies.getOnboardingProfile,
+        context.tenantId,
+        savedSummary,
+      );
+      const profileSummary =
+        savedSummary || onboarding ? mergeOnboardingProfile(savedSummary, onboarding) : null;
       const profilePhoto = security?.profilePhoto ?? null;
 
       const access = context.access as ResolvedAccess | null;
@@ -841,6 +893,8 @@ export interface RestaurantProfileServiceDependencies {
   ): Promise<AccountSecuritySnapshot | null>;
   /** Atomically stores the trimmed profile and syncs the owner compatibility fields. */
   saveProfile(tenantId: string, profile: RestaurantProfile): Promise<StoredRestaurantProfile>;
+  /** Details entered at signup, used while no profile has been saved. */
+  getOnboardingProfile?(tenantId: string): Promise<Partial<RestaurantProfile> | null>;
 }
 
 const defaultProfileDependencies = createServerOnlyFn(
@@ -851,6 +905,8 @@ const defaultProfileDependencies = createServerOnlyFn(
       restaurantSettingsRepository.getAccountSecurity(tenantId, accountType, accountId),
     saveProfile: (tenantId, profile) =>
       restaurantSettingsRepository.saveRestaurantProfile(tenantId, profile),
+    getOnboardingProfile: (tenantId) =>
+      restaurantSettingsRepository.getOwnerOnboardingProfile(tenantId),
   }),
 );
 
@@ -863,6 +919,7 @@ function buildRestaurantProfileView(
   context: AuthenticatedRestaurantSettingsContext,
   profileRow: StoredRestaurantProfile | null,
   security: AccountSecuritySnapshot | null,
+  onboarding: Partial<RestaurantProfile> | null = null,
 ): RestaurantProfileView {
   const access = context.access as ResolvedAccess | null;
   const configPermission = access?.restaurant_config?.permission ?? null;
@@ -871,7 +928,8 @@ function buildRestaurantProfileView(
     tenantId: context.tenantId,
     // The tenant profile provides every restaurant field; an absent row yields
     // fully-trimmed empty defaults from the same pure normalizer used on save.
-    profile: profileSummaryOf(profileRow) ?? normaliseRestaurantProfile({}),
+    // Signup details fill whatever has not been saved yet.
+    profile: mergeOnboardingProfile(profileSummaryOf(profileRow), onboarding),
     accountEmail: security?.email ?? "",
     profilePhoto: security?.profilePhoto ?? null,
     capability: deriveProfileCapabilityViewModel(configPermission),
@@ -901,7 +959,12 @@ export function createRestaurantProfileService(
         dependencies.getTenantProfile(context.tenantId),
         dependencies.getAccountSecurity(context.tenantId, accountType, context.accountId),
       ]);
-      return buildRestaurantProfileView(context, profileRow, security);
+      const onboarding = await loadOnboarding(
+        dependencies.getOnboardingProfile,
+        context.tenantId,
+        profileSummaryOf(profileRow),
+      );
+      return buildRestaurantProfileView(context, profileRow, security, onboarding);
     },
     /** Requires `restaurant_config: operate`, then trims and atomically persists. */
     async save(input: RestaurantProfileSaveInput): Promise<RestaurantProfileView> {
@@ -1847,6 +1910,7 @@ function toSevenWeekdays(stored: readonly StoredRestaurantHours[]): DayHours[] {
           openTime: row.openTime,
           closeTime: row.closeTime,
           isClosed: row.isClosed,
+          ...(row.sessions ? { sessions: row.sessions } : {}),
         }
       : { dayOfWeek, ...CLOSED_DAY_DEFAULTS };
   });

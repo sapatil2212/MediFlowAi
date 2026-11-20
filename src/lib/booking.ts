@@ -1,16 +1,24 @@
 import { createServerFn } from "@tanstack/react-start";
 import crypto from "crypto";
 import { query, queryOne, withTransaction } from "./db";
-import { freeSlotLabels, resolveDoctorDaySlots, resolveScheduleDaySlots } from "./day-sessions";
+import { resolveScheduleSource } from "./doctor-location-schedule";
+import {
+  clipSlotsToHours,
+  freeSlotLabels,
+  resolveDoctorDaySlots,
+  resolveScheduleDaySlots,
+} from "./day-sessions";
 
 // ──────────────────────────────────────────────
 // Public: Get Clinic Info + Dynamic Available Slots
 // ──────────────────────────────────────────────
 export const getClinicInfoAndSlotsServerFn = createServerFn({ method: "GET" })
-  .validator((data: { tenantId: string; date?: string; doctorId?: string }) => {
-    if (!data.tenantId) throw new Error("Tenant ID is required");
-    return data;
-  })
+  .validator(
+    (data: { tenantId: string; date?: string; doctorId?: string; locationId?: string }) => {
+      if (!data.tenantId) throw new Error("Tenant ID is required");
+      return data;
+    },
+  )
   .handler(async ({ data }) => {
     // 1. Resolve clinic details and business profession
     let clinicName = "";
@@ -82,9 +90,21 @@ export const getClinicInfoAndSlotsServerFn = createServerFn({ method: "GET" })
         "SELECT * FROM ClinicHours WHERE tenantId = ? AND dayOfWeek = ? LIMIT 1",
         [data.tenantId, dayOfWeek],
       );
-      const clinicClosed = clinicHours
-        ? !!clinicHours.isClosed
-        : dayOfWeek === 0 || dayOfWeek === 6;
+      // Per-branch hours (a booking at a sub-location) or the main schedule.
+      const source = data.doctorId
+        ? await resolveScheduleSource(data.doctorId, data.locationId)
+        : null;
+      // With no ClinicHours row the weekend default is "closed", unless the
+      // doctor has explicitly scheduled that weekday (e.g. a Sunday clinic).
+      let weekendDefaultClosed = dayOfWeek === 0 || dayOfWeek === 6;
+      if (!clinicHours && weekendDefaultClosed && data.doctorId && !isEducation && !isGym) {
+        const explicitDay = await queryOne<any>(
+          `SELECT id FROM ${source!.table} WHERE doctorId = ?${source!.extraSql} AND dayOfWeek = ? LIMIT 1`,
+          [data.doctorId, ...source!.extraParams, dayOfWeek],
+        );
+        if (explicitDay) weekendDefaultClosed = false;
+      }
+      const clinicClosed = clinicHours ? !!clinicHours.isClosed : weekendDefaultClosed;
 
       if (!clinicClosed) {
         if (isEducation || isGym) {
@@ -115,9 +135,10 @@ export const getClinicInfoAndSlotsServerFn = createServerFn({ method: "GET" })
 
           if (!leave) {
             // C. Get doctor schedule for this day
+            const src = source ?? (await resolveScheduleSource(data.doctorId!, data.locationId));
             const docSchedule = await queryOne<any>(
-              "SELECT * FROM DoctorSchedule WHERE doctorId = ? AND dayOfWeek = ? LIMIT 1",
-              [data.doctorId, dayOfWeek],
+              `SELECT * FROM ${src.table} WHERE doctorId = ?${src.extraSql} AND dayOfWeek = ? LIMIT 1`,
+              [data.doctorId, ...src.extraParams, dayOfWeek],
             );
 
             // Only consulted when there is no row for this weekday: a doctor
@@ -125,18 +146,29 @@ export const getClinicInfoAndSlotsServerFn = createServerFn({ method: "GET" })
             // falling through to the clinic's opening hours.
             const anySchedule = docSchedule
               ? docSchedule
-              : await queryOne<any>("SELECT id FROM DoctorSchedule WHERE doctorId = ? LIMIT 1", [
-                  data.doctorId,
-                ]);
+              : await queryOne<any>(
+                  `SELECT id FROM ${src.table} WHERE doctorId = ?${src.extraSql} LIMIT 1`,
+                  [data.doctorId, ...src.extraParams],
+                );
 
             // Sessions (Morning / Afternoon / Evening) when saved, otherwise
             // the legacy single window; ClinicHours / 09:00–17:00 only for
             // doctors with no weekly schedule at all. Breaks are skipped.
-            const candidates = resolveDoctorDaySlots({
-              daySchedule: docSchedule ?? null,
-              hasAnySchedule: !!anySchedule,
-              clinicHours: clinicHours ?? null,
-            });
+            const deptHours = await queryOne<any>(
+              `SELECT dept.openTime, dept.closeTime FROM Doctor d
+                 JOIN Department dept ON d.departmentId = dept.id WHERE d.id = ? LIMIT 1`,
+              [data.doctorId],
+            );
+            const candidates = clipSlotsToHours(
+              resolveDoctorDaySlots({
+                daySchedule: docSchedule ?? null,
+                // A branch with no hours of its own is simply off, never the clinic default.
+                hasAnySchedule: !!anySchedule || src.branch,
+                clinicHours: clinicHours ?? null,
+              }),
+              deptHours?.openTime,
+              deptHours?.closeTime,
+            );
 
             if (candidates.length > 0) {
               // Get existing bookings for this doctor on this day

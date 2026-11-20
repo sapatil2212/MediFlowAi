@@ -318,6 +318,35 @@ export function toSavePayload(days: readonly EditorDay[]): ScheduleSaveRow[] {
     });
 }
 
+/** Sessions held at another branch: weekday → session → that branch's name. */
+export type SessionLocks = Record<number, Partial<Record<SessionKey, string>>>;
+
+/**
+ * Switch off every session that is taken at another branch (the doctor cannot
+ * be in two places at once). A day left with no session on is switched off as
+ * well. Returns the same array when nothing changes.
+ */
+export function stripLockedSessions(days: EditorDay[], locks: SessionLocks): EditorDay[] {
+  let changed = false;
+  const next = days.map((d) => {
+    const dayLocks = locks[d.dayOfWeek];
+    if (!dayLocks || !d.enabled) return d;
+    let touched = false;
+    const sessions = cloneSessions(d.sessions);
+    for (const key of Object.keys(dayLocks) as SessionKey[]) {
+      if (sessions[key].enabled) {
+        sessions[key] = { ...sessions[key], enabled: false };
+        touched = true;
+      }
+    }
+    if (!touched) return d;
+    changed = true;
+    const anyOn = (Object.keys(sessions) as SessionKey[]).some((k) => sessions[k].enabled);
+    return { ...d, sessions, enabled: anyOn };
+  });
+  return changed ? next : days;
+}
+
 /** A break row with neither time set is ignored rather than reported. */
 function isBlankBreak(b: BreakSlot): boolean {
   return !b.start && !b.end;

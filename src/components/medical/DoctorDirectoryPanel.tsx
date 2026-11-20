@@ -1,4 +1,6 @@
 import React, { useState, useMemo } from "react";
+import { createPortal } from "react-dom";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   Stethoscope,
   Plus,
@@ -109,6 +111,7 @@ export function DoctorDirectoryPanel({
   waStatus = "DISCONNECTED",
   waConnectedNumber = "",
 }: DoctorDirectoryPanelProps) {
+  const [doctorToDelete, setDoctorToDelete] = useState<any | null>(null);
   // Search & Filter states
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedDeptFilter, setSelectedDeptFilter] = useState("all");
@@ -263,170 +266,181 @@ export function DoctorDirectoryPanel({
       </div>
 
       {/* Conditional: Doctor Register / Edit Form */}
-      {isEditingDoc ? (
-        <form
-          onSubmit={onSaveDoctor}
-          className="space-y-4 border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-850/60 rounded-3xl p-6 shadow-xs animate-in fade-in duration-200"
-        >
-          <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-700/60 pb-3">
-            <div className="flex items-center gap-2">
-              <span className="h-7 w-7 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 flex items-center justify-center text-xs font-bold">
-                <Stethoscope className="h-3.5 w-3.5" />
-              </span>
-              <h4 className="text-sm font-extrabold text-zinc-900 dark:text-zinc-100 uppercase tracking-tight">
-                {editingDoc ? "Edit Practitioner Profile" : "Register New Practitioner"}
-              </h4>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setIsEditingDoc(false);
-                setEditingDoc(null);
-                setDocName("");
-                setDocEmail("");
-                setDocPhone("");
-                setDocQualifications("");
-                setDocDeptId("");
-                setDocError("");
-                setDocSuccess("");
-              }}
-              className="text-xs font-bold text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+      {isEditingDoc &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[130] flex items-start sm:items-center justify-center overflow-y-auto bg-black/50 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+          >
+            <form
+              onSubmit={onSaveDoctor}
+              className="my-auto w-full max-w-2xl space-y-4 border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 rounded-3xl p-6 shadow-2xl animate-in fade-in zoom-in-95 duration-200"
             >
-              Cancel &amp; Back to Directory
-            </button>
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <label className="block space-y-1">
-              <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
-                Doctor Full Name *
-              </span>
-              <input
-                type="text"
-                value={docName}
-                onChange={(e) => setDocName(e.target.value)}
-                placeholder="Dr. Vikram Rao"
-                required
-                className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
-                Department Assignment *
-              </span>
-              <select
-                value={docDeptId}
-                onChange={(e) => setDocDeptId(e.target.value)}
-                required
-                className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors cursor-pointer"
-              >
-                <option value="">Select Department</option>
-                {departments.map((dept) => (
-                  <option key={dept.id} value={dept.id}>
-                    {dept.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-
-          <div className="grid gap-4 sm:grid-cols-2">
-            <label className="block space-y-1">
-              <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
-                Work Email Address *
-              </span>
-              <input
-                type="email"
-                value={docEmail}
-                onChange={(e) => setDocEmail(e.target.value)}
-                placeholder="dr.vikram@healthsync.com"
-                required
-                className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
-                Mobile / WhatsApp Phone Number *
-              </span>
-              <input
-                type="text"
-                value={docPhone}
-                onChange={(e) => setDocPhone(e.target.value)}
-                placeholder="+91 98765 43210"
-                required
-                className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors"
-              />
-            </label>
-          </div>
-
-          <label className="block space-y-1">
-            <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
-              Qualifications &amp; Specialty Credentials *
-            </span>
-            <input
-              type="text"
-              value={docQualifications}
-              onChange={(e) => setDocQualifications(e.target.value)}
-              placeholder="e.g. MBBS, MD (Cardiology), FACC - Interventional Cardiologist"
-              required
-              className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors"
-            />
-          </label>
-
-          {docSuccess && (
-            <div className="rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 p-3 text-center">
-              <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center justify-center gap-1.5">
-                <CheckCircle2 className="h-4 w-4" /> {docSuccess}
-              </p>
-            </div>
-          )}
-
-          {docError && (
-            <div className="rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 p-4 space-y-2">
-              <div className="flex items-center gap-2 text-red-700 dark:text-red-400 text-xs font-bold">
-                <AlertCircle className="h-4 w-4" />
-                <span>Notice</span>
-              </div>
-              <p className="text-xs text-red-600 dark:text-red-300 font-medium leading-relaxed">
-                {docError}
-              </p>
-              {docError.toLowerCase().includes("upgrade") && onUpgradePlan && (
+              <div className="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-700/60 pb-3">
+                <div className="flex items-center gap-2">
+                  <span className="h-7 w-7 rounded-xl bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 flex items-center justify-center text-xs font-bold">
+                    <Stethoscope className="h-3.5 w-3.5" />
+                  </span>
+                  <h4 className="text-sm font-extrabold text-zinc-900 dark:text-zinc-100 uppercase tracking-tight">
+                    {editingDoc ? "Edit Practitioner Profile" : "Register New Practitioner"}
+                  </h4>
+                </div>
                 <button
                   type="button"
-                  onClick={onUpgradePlan}
-                  className="rounded-full bg-red-600 hover:bg-red-700 text-white px-4 py-1.5 text-xs font-bold transition-all shadow-xs cursor-pointer"
+                  onClick={() => {
+                    setIsEditingDoc(false);
+                    setEditingDoc(null);
+                    setDocName("");
+                    setDocEmail("");
+                    setDocPhone("");
+                    setDocQualifications("");
+                    setDocDeptId("");
+                    setDocError("");
+                    setDocSuccess("");
+                  }}
+                  className="text-xs font-bold text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
                 >
-                  Upgrade Subscription Plan
+                  Close
                 </button>
-              )}
-            </div>
-          )}
+              </div>
 
-          <div className="flex justify-end gap-2.5 border-t border-zinc-200 dark:border-zinc-800 pt-4">
-            <button
-              type="button"
-              onClick={() => {
-                setIsEditingDoc(false);
-                setEditingDoc(null);
-              }}
-              className="rounded-full border border-zinc-300 dark:border-zinc-700 px-5 py-2 text-xs font-bold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={savingDoc}
-              className="rounded-full bg-zinc-950 hover:bg-zinc-850 dark:bg-white dark:hover:bg-zinc-100 text-white dark:text-zinc-900 px-6 py-2 text-xs font-extrabold shadow-md flex items-center gap-2 cursor-pointer disabled:opacity-50"
-            >
-              {savingDoc && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>{editingDoc ? "Update Practitioner Profile" : "Register Doctor"}</span>
-            </button>
-          </div>
-        </form>
-      ) : (
-        /* Doctors Directory List & Controls */
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
+                    Doctor Full Name *
+                  </span>
+                  <input
+                    type="text"
+                    value={docName}
+                    onChange={(e) => setDocName(e.target.value)}
+                    placeholder="Dr. Vikram Rao"
+                    required
+                    className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
+                    Department Assignment *
+                  </span>
+                  <select
+                    value={docDeptId}
+                    onChange={(e) => setDocDeptId(e.target.value)}
+                    required
+                    className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors cursor-pointer"
+                  >
+                    <option value="">Select Department</option>
+                    {departments.map((dept) => (
+                      <option key={dept.id} value={dept.id}>
+                        {dept.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
+                    Work Email Address *
+                  </span>
+                  <input
+                    type="email"
+                    value={docEmail}
+                    onChange={(e) => setDocEmail(e.target.value)}
+                    placeholder="dr.vikram@healthsync.com"
+                    required
+                    className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
+                    Mobile / WhatsApp Phone Number *
+                  </span>
+                  <input
+                    type="text"
+                    value={docPhone}
+                    onChange={(e) => setDocPhone(e.target.value)}
+                    placeholder="+91 98765 43210"
+                    required
+                    className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors"
+                  />
+                </label>
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[11px] font-bold text-zinc-500 uppercase tracking-wider pl-1">
+                  Qualifications &amp; Specialty Credentials *
+                </span>
+                <input
+                  type="text"
+                  value={docQualifications}
+                  onChange={(e) => setDocQualifications(e.target.value)}
+                  placeholder="e.g. MBBS, MD (Cardiology), FACC - Interventional Cardiologist"
+                  required
+                  className="w-full rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-4 py-2.5 text-xs text-zinc-900 dark:text-zinc-100 font-semibold focus:border-brand focus:outline-none transition-colors"
+                />
+              </label>
+
+              {docSuccess && (
+                <div className="rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 p-3 text-center">
+                  <p className="text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center justify-center gap-1.5">
+                    <CheckCircle2 className="h-4 w-4" /> {docSuccess}
+                  </p>
+                </div>
+              )}
+
+              {docError && (
+                <div className="rounded-2xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 p-4 space-y-2">
+                  <div className="flex items-center gap-2 text-red-700 dark:text-red-400 text-xs font-bold">
+                    <AlertCircle className="h-4 w-4" />
+                    <span>Notice</span>
+                  </div>
+                  <p className="text-xs text-red-600 dark:text-red-300 font-medium leading-relaxed">
+                    {docError}
+                  </p>
+                  {docError.toLowerCase().includes("upgrade") && onUpgradePlan && (
+                    <button
+                      type="button"
+                      onClick={onUpgradePlan}
+                      className="rounded-full bg-red-600 hover:bg-red-700 text-white px-4 py-1.5 text-xs font-bold transition-all shadow-xs cursor-pointer"
+                    >
+                      Upgrade Subscription Plan
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2.5 border-t border-zinc-200 dark:border-zinc-800 pt-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditingDoc(false);
+                    setEditingDoc(null);
+                  }}
+                  className="rounded-full border border-zinc-300 dark:border-zinc-700 px-5 py-2 text-xs font-bold text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDoc}
+                  className="rounded-full bg-zinc-950 hover:bg-zinc-850 dark:bg-white dark:hover:bg-zinc-100 text-white dark:text-zinc-900 px-6 py-2 text-xs font-extrabold shadow-md flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  {savingDoc && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>{editingDoc ? "Update Practitioner Profile" : "Register Doctor"}</span>
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body,
+        )}
+
+      {/* Doctors Directory List & Controls */}
+      {
         <div className="space-y-4">
           {/* Search & Department Filters */}
           <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
@@ -515,23 +529,24 @@ export function DoctorDirectoryPanel({
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              // Deletes the profile with its schedule and leaves;
-                              // one mis-click used to do that with no prompt.
-                              if (
-                                window.confirm(
-                                  `Delete ${doc.name}? Their weekly schedule and leaves will be removed too. This cannot be undone.`,
-                                )
-                              ) {
-                                onDeleteDoctor(doc.id);
-                              }
-                            }}
+                            // Deletes the profile with its schedule and leaves, so ask first.
+                            onClick={() => setDoctorToDelete(doc)}
                             className="p-1.5 rounded-full hover:bg-red-50 dark:hover:bg-red-950/40 text-zinc-400 hover:text-red-500 transition-colors cursor-pointer"
                             title="Delete Doctor"
                             aria-label={`Delete ${doc.name}`}
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
+                          <ConfirmDialog
+                            open={doctorToDelete?.id === doc.id}
+                            title={`Delete ${doc.name}?`}
+                            message="Their weekly schedule and leaves will be removed too. This cannot be undone."
+                            onCancel={() => setDoctorToDelete(null)}
+                            onConfirm={async () => {
+                              await onDeleteDoctor(doc.id);
+                              setDoctorToDelete(null);
+                            }}
+                          />
                         </div>
                       )}
                     </div>
@@ -650,7 +665,7 @@ export function DoctorDirectoryPanel({
             </div>
           )}
         </div>
-      )}
+      }
 
       {/* Emergency Leave Modal */}
       {emergencyModalDoctor && (

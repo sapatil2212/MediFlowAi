@@ -421,6 +421,24 @@ export function resolveDoctorDaySlots(input: {
   return resolveScheduleDaySlots({ startTime: "09:00", endTime: "17:00", slotDuration: 30 });
 }
 
+/**
+ * Limit slots to a department's opening hours. A slot is kept when it starts at
+ * or after the department opens and before it closes. A missing/invalid bound
+ * leaves that side unrestricted, so departments without hours are unaffected.
+ */
+export function clipSlotsToHours(
+  slots: readonly DaySlot[],
+  openTime: unknown,
+  closeTime: unknown,
+): DaySlot[] {
+  const open = typeof openTime === "string" && openTime ? parseClock(openTime) : null;
+  const close = typeof closeTime === "string" && closeTime ? parseClock(closeTime, true) : null;
+  if (open === null && close === null) return [...slots];
+  return slots.filter(
+    (s) => (open === null || s.startMin >= open) && (close === null || s.startMin < close),
+  );
+}
+
 /** Slot labels in day order, minus those already taken (compared as "09:00 AM" strings). */
 export function freeSlotLabels(
   slots: readonly DaySlot[],

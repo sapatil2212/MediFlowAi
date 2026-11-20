@@ -319,6 +319,14 @@ if (typeof window === "undefined") {
           console.error("[DB] ❌ Failed to create Department table:", err.message);
         }
 
+        // Department opening hours (optional): slots outside them are not offered.
+        try {
+          await conn.query(`ALTER TABLE Department ADD COLUMN openTime VARCHAR(5) NULL`);
+        } catch (_) {}
+        try {
+          await conn.query(`ALTER TABLE Department ADD COLUMN closeTime VARCHAR(5) NULL`);
+        } catch (_) {}
+
         // Create Doctor Table
         try {
           await conn.query(`
@@ -490,6 +498,29 @@ if (typeof window === "undefined") {
           await conn.query(`ALTER TABLE DoctorSchedule ADD COLUMN sessions JSON DEFAULT NULL`);
         } catch (_) {
           /* column already exists */
+        }
+
+        // Per-branch weekly hours. The main branch keeps using DoctorSchedule;
+        // each sub-location gets its own rows here. Additive: nothing existing
+        // reads or writes this table unless a branch schedule is saved.
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS DoctorLocationSchedule (
+              id VARCHAR(255) PRIMARY KEY,
+              doctorId VARCHAR(255) NOT NULL,
+              locationId VARCHAR(255) NOT NULL,
+              dayOfWeek INT NOT NULL,
+              startTime VARCHAR(10) NOT NULL,
+              endTime VARCHAR(10) NOT NULL,
+              slotDuration INT DEFAULT 30,
+              breaks JSON DEFAULT NULL,
+              sessions JSON DEFAULT NULL,
+              createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              UNIQUE KEY doc_loc_day (doctorId, locationId, dayOfWeek)
+            )
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create DoctorLocationSchedule table:", err.message);
         }
 
         // Create DoctorLeave Table
@@ -1005,6 +1036,14 @@ if (typeof window === "undefined") {
           `);
         } catch (err: any) {
           console.error("[DB] ❌ Failed to create RestaurantHours table:", err.message);
+        }
+        // Morning / Afternoon / Evening service windows (day-sessions.ts), e.g.
+        // 07:00-12:00 and 17:00-23:00. Nullable: rows without it keep the single
+        // openTime -> closeTime window, so existing hours are unchanged.
+        try {
+          await conn.query(`ALTER TABLE RestaurantHours ADD COLUMN sessions JSON DEFAULT NULL`);
+        } catch (_) {
+          /* column already exists */
         }
 
         // Create RestaurantTokenCounter Table. The (tenantId, bookingDate)
@@ -2417,6 +2456,7 @@ if (typeof window === "undefined") {
           "ClinicProfile",
           "WhatsAppConfig",
           "DoctorSchedule",
+          "DoctorLocationSchedule",
           "DoctorLeave",
           "Patient",
           "SoapNote",

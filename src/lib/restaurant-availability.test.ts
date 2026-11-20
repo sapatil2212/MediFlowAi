@@ -1556,7 +1556,7 @@ describe("Property 21: Service_Settings and Operating_Hours are accepted exactly
           let expectedInterval = DEFAULT_SETTINGS.slotInterval;
           if (!referenceAbsent(raw.slotInterval)) {
             const v = referenceWhole(raw.slotInterval);
-            if (v === null || !(SLOT_INTERVALS as readonly number[]).includes(v))
+            if (v === null || v < LIMITS.slotInterval.min || v > LIMITS.slotInterval.max)
               expectedFields.add("slotInterval");
             else expectedInterval = v;
           }
@@ -1579,11 +1579,14 @@ describe("Property 21: Service_Settings and Operating_Hours are accepted exactly
             LIMITS.maxPartySize,
             DEFAULT_SETTINGS.maxPartySize,
           );
-          const expectedWindow = readField(
-            "advanceBookingWindow",
-            LIMITS.advanceBookingWindow,
-            DEFAULT_SETTINGS.advanceBookingWindow,
-          );
+          const expectedWindow =
+            referenceWhole(raw.advanceBookingWindow) === 0
+              ? 0
+              : readField(
+                  "advanceBookingWindow",
+                  LIMITS.advanceBookingWindow,
+                  DEFAULT_SETTINGS.advanceBookingWindow,
+                );
           const expectedLead = readField(
             "minLeadTime",
             LIMITS.minLeadTime,

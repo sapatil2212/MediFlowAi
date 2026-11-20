@@ -146,8 +146,9 @@ import {
 } from "../../lib/auth";
 import WhatsAppHub from "../../components/WhatsAppHub";
 import { HelpSupportCard } from "../../components/HelpSupportCard";
-import WelcomeTrialModal from "../../components/WelcomeTrialModal";
+import WelcomeTrialModal, { canShowWelcomeTrial } from "../../components/WelcomeTrialModal";
 import MultiLocationSettings from "../../components/settings/MultiLocationSettings";
+import { DepartmentActions } from "../../components/settings/DepartmentActions";
 import { resolveFeatureAccess, type FeatureId } from "../../lib/feature-access";
 import { isWorkspacePaymentLocked } from "../../lib/workspace-access";
 import AccountDangerZone from "../../components/settings/AccountDangerZone";
@@ -1014,6 +1015,7 @@ function DashboardPage() {
   const [showWelcomeModal, setShowWelcomeModal] = useState(false);
   useEffect(() => {
     if (!user?.id || typeof window === "undefined") return;
+    if (!canShowWelcomeTrial(user)) return;
     const key = `bmt_welcome_seen_${user.id}`;
     if (!localStorage.getItem(key)) {
       localStorage.setItem(key, "1");
@@ -2387,11 +2389,12 @@ function DashboardPage() {
         const refreshed = await getDepartmentsServerFn();
         setDepartments(refreshed);
       }
-    } catch (e) {
+    } catch (e: any) {
+      // e.g. "This department has 2 doctors assigned…" - shown in the confirm dialog.
       console.error(e);
+      throw e;
     }
   };
-
   // Doctors CRUD handlers
   const handleOpenAddDoctor = () => {
     setEditingDoc(null);
@@ -7928,14 +7931,22 @@ function DashboardPage() {
                                   <tr key={dept.id} className="hover:bg-zinc-50/50">
                                     <td className="px-6 py-3 font-semibold text-zinc-800">
                                       {dept.name}
+                                      {dept.openTime && dept.closeTime && (
+                                        <span className="ml-2 text-[10px] font-semibold text-zinc-400">
+                                          {dept.openTime} – {dept.closeTime}
+                                        </span>
+                                      )}
                                     </td>
                                     <td className="px-6 py-3 text-right">
-                                      <button
-                                        onClick={() => handleDeleteDept(dept.id)}
-                                        className="text-red-500 font-bold hover:underline cursor-pointer"
-                                      >
-                                        Delete
-                                      </button>
+                                      <DepartmentActions
+                                        dept={dept}
+                                        noun="department"
+                                        canManage
+                                        onDelete={handleDeleteDept}
+                                        onSaved={async () =>
+                                          setDepartments(await getDepartmentsServerFn())
+                                        }
+                                      />
                                     </td>
                                   </tr>
                                 ))}

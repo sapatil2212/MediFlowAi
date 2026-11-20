@@ -239,6 +239,11 @@ function PatientBookingPage() {
         tenantId,
         doctorId: selectedDoctorId,
         date: selectedDate,
+        // A doctor can keep separate hours at each branch.
+        locationId:
+          selectedLocationId && selectedLocationId !== MAIN_LOCATION_ID
+            ? selectedLocationId
+            : undefined,
       },
     })
       .then((res) => {
@@ -252,7 +257,7 @@ function PatientBookingPage() {
       .finally(() => {
         setLoadingSlots(false);
       });
-  }, [selectedDoctorId, selectedDate, tenantId, isGym, isRestaurant]);
+  }, [selectedDoctorId, selectedDate, selectedLocationId, tenantId, isGym, isRestaurant]);
 
   // Auto-populate dateTime for gyms when a date is selected, since gyms don't have slots
   useEffect(() => {
@@ -318,7 +323,8 @@ function PatientBookingPage() {
 
     if (!isGym && !isEducation) {
       if (!selectedDeptId) newErrors.department = "Department is required";
-      if (!selectedDoctorId) newErrors.doctor = "Doctor is required";
+      if (!selectedDoctorId)
+        newErrors.doctor = deptHasNoDoctor ? noDoctorMessage : "Doctor is required";
     }
     if (isEducation) {
       if (!selectedDeptId) newErrors.department = "Subject is required";
@@ -414,6 +420,13 @@ function PatientBookingPage() {
   const filteredDoctors = selectedDeptId
     ? doctors.filter((doc) => doc.departmentId === selectedDeptId)
     : doctors;
+  // A department with nobody assigned cannot be booked: say so in red.
+  const deptHasNoDoctor = !!selectedDeptId && filteredDoctors.length === 0;
+  const noDoctorMessage = isBeauty
+    ? "No stylist / therapist is available for this service category. Please choose another."
+    : isProfessional
+      ? "No advisor is available for this practice area. Please choose another."
+      : "No doctor is available for this department. Please choose another department.";
 
   if (fetchingClinic) {
     return (
@@ -1267,6 +1280,10 @@ function PatientBookingPage() {
                                         )}
                                       </button>
                                     ))
+                                  ) : selectedDeptId ? (
+                                    <div className="px-3.5 py-3 text-xs text-red-500 font-bold text-center">
+                                      {noDoctorMessage}
+                                    </div>
                                   ) : (
                                     <div className="px-3.5 py-3 text-xs text-zinc-455 italic text-center">
                                       Please select a department first
@@ -1277,10 +1294,19 @@ function PatientBookingPage() {
                             )}
                           </AnimatePresence>
                         </div>
-                        {errors.doctor && (
+                        {errors.doctor ? (
                           <p className="text-[10px] text-red-500 font-bold mt-0.5 pl-1">
                             {errors.doctor}
                           </p>
+                        ) : (
+                          deptHasNoDoctor && (
+                            <p
+                              role="alert"
+                              className="text-[10px] text-red-500 font-bold mt-0.5 pl-1"
+                            >
+                              {noDoctorMessage}
+                            </p>
+                          )
                         )}
                       </div>
                     </div>

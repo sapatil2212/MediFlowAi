@@ -45,6 +45,9 @@ import {
   Clock,
   Loader2,
   Lock,
+  Moon,
+  Sun,
+  Sunrise,
   Trash2,
   Wand2,
   X,
@@ -64,6 +67,8 @@ import {
 import {
   applyHoursPreset,
   applyHoursToOpenDays,
+  daySessionsOf,
+  withDaySessions,
   HOURS_PRESETS,
   LIMITS,
   RESTAURANT_WEEKDAY_NAMES,
@@ -76,6 +81,16 @@ import {
   type HoursPreset,
 } from "../../lib/restaurant-settings-model";
 import type { RestaurantPermission } from "../../lib/restaurant-availability";
+import {
+  SESSION_BANDS,
+  SESSION_KEYS,
+  bandRangeLabel,
+  formatClockLabel,
+  parseClock,
+  type SessionKey,
+  type SessionWindow,
+} from "../../lib/day-sessions";
+import { sessionTimeOptions, updateSessionWindow } from "../../lib/schedule-editor-model";
 import { cn } from "../../lib/utils";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -155,6 +170,139 @@ function errorText(err: unknown, fallback: string): string {
 const timeInputClass =
   "rounded-full border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-zinc-800 focus:border-brand focus:outline-none transition-all disabled:bg-zinc-50 disabled:text-zinc-400";
 
+const SESSION_ICONS: Record<SessionKey, typeof Sun> = {
+  morning: Sunrise,
+  afternoon: Sun,
+  evening: Moon,
+};
+
+/** "Midnight" / "Noon" / "7:30 AM" for the narrow pickers. */
+function timeLabel(value: string): string {
+  const m = parseClock(value, true);
+  if (m === null) return value;
+  if (m === 0 || m === 1440) return "Midnight";
+  if (m === 720) return "Noon";
+  return formatClockLabel(m);
+}
+
+/**
+ * One service window (Morning / Afternoon / Evening) of one day: an on/off
+ * switch and a start/end inside the session's band, e.g. breakfast 7 AM-12 PM.
+ */
+function ServiceSessionTile({
+  dayName,
+  sessionKey,
+  window: win,
+  disabled,
+  onChange,
+}: {
+  dayName: string;
+  sessionKey: SessionKey;
+  window: SessionWindow;
+  disabled: boolean;
+  onChange: (patch: Partial<SessionWindow>) => void;
+}) {
+  const band = SESSION_BANDS[sessionKey];
+  const Icon = SESSION_ICONS[sessionKey];
+  const startMin = parseClock(win.start);
+  const startOptions = sessionTimeOptions(sessionKey, "start", 15, win.start);
+  const endOptions = sessionTimeOptions(sessionKey, "end", 15, win.end).filter((o) => {
+    const m = parseClock(o, sessionKey === "evening");
+    return o === win.end || startMin === null || (m !== null && m > startMin);
+  });
+  const selectClass =
+    "min-w-0 flex-1 rounded-lg border border-zinc-200 bg-white px-1.5 py-1 text-[11px] font-semibold text-zinc-700 focus:border-brand focus:outline-none cursor-pointer disabled:cursor-not-allowed disabled:bg-zinc-50 disabled:text-zinc-400";
+
+  return (
+    <div
+      className={cn(
+        "rounded-xl border p-2.5 transition-colors",
+        win.enabled ? "border-brand/25 bg-white" : "border-dashed border-zinc-200 bg-zinc-50/70",
+      )}
+      data-testid={`session-${dayName}-${sessionKey}`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span
+            className={cn(
+              "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full",
+              win.enabled ? "bg-brand/10 text-brand" : "bg-zinc-100 text-zinc-400",
+            )}
+          >
+            <Icon className="h-3 w-3" />
+          </span>
+          <div className="min-w-0">
+            <p
+              className={cn(
+                "text-[11px] font-bold leading-tight",
+                win.enabled ? "text-zinc-800" : "text-zinc-400",
+              )}
+            >
+              {band.label}
+            </p>
+            <p className="truncate text-[9px] font-medium leading-tight text-zinc-400">
+              {bandRangeLabel(sessionKey)}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={win.enabled}
+          aria-label={`${dayName} ${band.label} service`}
+          disabled={disabled}
+          onClick={() => onChange({ enabled: !win.enabled })}
+          className={cn(
+            "relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-60",
+            win.enabled ? "bg-brand" : "bg-zinc-300",
+          )}
+        >
+          <span
+            className={cn(
+              "inline-block h-3 w-3 rounded-full bg-white shadow transition-transform",
+              win.enabled ? "translate-x-3.5" : "translate-x-0.5",
+            )}
+          />
+        </button>
+      </div>
+
+      {win.enabled ? (
+        <div className="mt-2 flex items-center gap-1">
+          <select
+            value={win.start}
+            disabled={disabled}
+            aria-label={`${dayName} ${band.label} start`}
+            onChange={(e) => onChange({ start: e.target.value })}
+            className={selectClass}
+          >
+            {startOptions.map((o) => (
+              <option key={o} value={o}>
+                {timeLabel(o)}
+              </option>
+            ))}
+          </select>
+          <span className="text-[10px] font-bold text-zinc-400">→</span>
+          <select
+            value={win.end}
+            disabled={disabled}
+            aria-label={`${dayName} ${band.label} end`}
+            onChange={(e) => onChange({ end: e.target.value })}
+            className={selectClass}
+          >
+            {endOptions.map((o) => (
+              <option key={o} value={o}>
+                {timeLabel(o)}
+              </option>
+            ))}
+          </select>
+        </div>
+      ) : (
+        <p className="mt-2 text-[9px] font-semibold text-zinc-400">Off, not bookable</p>
+      )}
+    </div>
+  );
+}
+
 export function OperatingHours({
   permission,
   requestedLocationId = null,
@@ -207,6 +355,21 @@ export function OperatingHours({
     setSuccess(null);
   };
 
+  // One service window changed; open/close follow as earliest start / latest end.
+  const updateSession = (dayOfWeek: number, key: SessionKey, patch: Partial<SessionWindow>) => {
+    setDays((rows) =>
+      rows.map((r) => {
+        if (r.dayOfWeek !== dayOfWeek) return r;
+        const sessions = daySessionsOf(r);
+        return withDaySessions(r, {
+          ...sessions,
+          [key]: updateSessionWindow(sessions[key], key, patch, 15),
+        });
+      }),
+    );
+    setSuccess(null);
+  };
+
   // Req 3.4 — a preset replaces the whole draft (including closed flags). The
   // pure helper never touches the stored snapshot, so nothing is persisted.
   const applyPreset = (preset: HoursPreset) => {
@@ -239,8 +402,15 @@ export function OperatingHours({
     setFormError(null);
     setSuccess(null);
 
+    // Every open day is saved with explicit service windows (a single window
+    // becomes the matching Morning / Afternoon / Evening split); a closed day
+    // keeps whatever it had so reopening it restores the windows.
+    const submission = days.map((d) =>
+      d.isClosed ? { ...d, sessions: d.sessions ?? null } : withDaySessions(d, daySessionsOf(d)),
+    );
+
     // Req 3.6, 3.7 — all seven days, all-or-nothing, decided by the pure validator.
-    const result = validateRestaurantOperatingHours(days);
+    const result = validateRestaurantOperatingHours(submission);
     if (!result.ok) {
       setFieldErrors(errorMap(result.errors));
       // Nothing is stored, so the stored values are what renders (Req 3.7).
@@ -401,34 +571,40 @@ export function OperatingHours({
                     </span>
                   </label>
 
-                  <label className="inline-flex items-center gap-1.5">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-                      Open
+                  {!day.isClosed && (
+                    <span
+                      className="text-[10px] font-semibold text-zinc-400"
+                      data-testid={`hours-summary-${day.dayOfWeek}`}
+                    >
+                      {SESSION_KEYS.filter((k) => daySessionsOf(day)[k].enabled)
+                        .map((k) => {
+                          const w = daySessionsOf(day)[k];
+                          return `${timeLabel(w.start)} – ${timeLabel(w.end)}`;
+                        })
+                        .join("  ·  ") || "No service window on"}
                     </span>
-                    <input
-                      type="time"
-                      value={day.openTime}
-                      disabled={!canWrite || day.isClosed}
-                      aria-label={`${RESTAURANT_WEEKDAY_NAMES[day.dayOfWeek]} open time`}
-                      onChange={(e) => update(day.dayOfWeek, { openTime: e.target.value })}
-                      className={cn(timeInputClass, message && "border-red-300")}
-                    />
-                  </label>
-
-                  <label className="inline-flex items-center gap-1.5">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-                      Close
-                    </span>
-                    <input
-                      type="time"
-                      value={day.closeTime}
-                      disabled={!canWrite || day.isClosed}
-                      aria-label={`${RESTAURANT_WEEKDAY_NAMES[day.dayOfWeek]} close time`}
-                      onChange={(e) => update(day.dayOfWeek, { closeTime: e.target.value })}
-                      className={cn(timeInputClass, message && "border-red-300")}
-                    />
-                  </label>
+                  )}
                 </div>
+
+                {!day.isClosed && (
+                  <div
+                    className={cn(
+                      "mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3",
+                      message && "rounded-xl ring-1 ring-red-200",
+                    )}
+                  >
+                    {SESSION_KEYS.map((key) => (
+                      <ServiceSessionTile
+                        key={key}
+                        dayName={RESTAURANT_WEEKDAY_NAMES[day.dayOfWeek]}
+                        sessionKey={key}
+                        window={daySessionsOf(day)[key]}
+                        disabled={!canWrite}
+                        onChange={(patch) => updateSession(day.dayOfWeek, key, patch)}
+                      />
+                    ))}
+                  </div>
+                )}
 
                 {message && (
                   <p className="mt-1 flex items-center gap-1 text-[10px] font-bold text-red-500">

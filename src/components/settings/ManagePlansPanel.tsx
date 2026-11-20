@@ -23,7 +23,7 @@
 // The Cashfree SDK is the global `window.Cashfree` loaded from the script tag in
 // `routes/__root.tsx` — this component adds no dependency of its own.
 // ─────────────────────────────────────────────────────────────────────────────
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   Building2,
@@ -88,6 +88,19 @@ export interface ManagePlansPanelProps {
   /** Invoked after a payment or mandate is verified, so the host can refresh
    *  its own copy of the session (plan gating recomputes from it). */
   onAccountRefresh?: () => void | Promise<void>;
+  /**
+   * A checkout the host asked for (e.g. from the first-login welcome pop-up).
+   * Started once per `id`, through the same handlers as the plan cards.
+   */
+  requestedCheckout?: ManagePlansCheckoutRequest | null;
+}
+
+export interface ManagePlansCheckoutRequest {
+  /** Changes for every new request, so the same plan can be requested twice. */
+  id: number;
+  plan: "Basic" | "Premium";
+  /** `pay` = one month now, `autopay` = recurring mandate. */
+  mode: "pay" | "autopay";
 }
 
 interface SubscriptionRecord {
@@ -272,6 +285,7 @@ export default function ManagePlansPanel({
   permission,
   returnTabParam = "plans",
   onAccountRefresh,
+  requestedCheckout = null,
 }: ManagePlansPanelProps) {
   const canOperate = permission === "operate";
 
@@ -569,6 +583,16 @@ export default function ManagePlansPanel({
     },
     [account, showToast, processingPlan, canOperate, buildReturnPath],
   );
+
+  // A checkout requested by the host starts once, as soon as the account is known.
+  const handledCheckoutId = useRef<number | null>(null);
+  useEffect(() => {
+    if (!requestedCheckout || !account) return;
+    if (handledCheckoutId.current === requestedCheckout.id) return;
+    handledCheckoutId.current = requestedCheckout.id;
+    if (requestedCheckout.mode === "autopay") void handleSubscribeAutoPay(requestedCheckout.plan);
+    else void handleUpgradeClick(requestedCheckout.plan);
+  }, [requestedCheckout, account, handleSubscribeAutoPay, handleUpgradeClick]);
 
   // ── Derived plan / trial state (the card-on-file & `hasPaid` handling) ──────
   const summary = useMemo(() => {

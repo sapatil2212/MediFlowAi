@@ -133,6 +133,7 @@ import {
   createSubLocationBookingServerFn,
   updateSubLocationBookingServerFn,
   deleteSubLocationBookingServerFn,
+  deleteSubLocationBookingsBulkServerFn,
   getSubUsersServerFn,
   createSubUserServerFn,
   checkSubUserEmailServerFn,
@@ -148,8 +149,13 @@ import {
 } from "../../lib/auth";
 import WhatsAppHub from "../../components/WhatsAppHub";
 import { HelpSupportCard } from "../../components/HelpSupportCard";
-import WelcomeTrialModal, { getTrialExpiryMs } from "../../components/WelcomeTrialModal";
+import WelcomeTrialModal, {
+  canShowWelcomeTrial,
+  getTrialExpiryMs,
+} from "../../components/WelcomeTrialModal";
 import MultiLocationSettings from "../../components/settings/MultiLocationSettings";
+import { DepartmentActions } from "../../components/settings/DepartmentActions";
+import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import AccountDangerZone from "../../components/settings/AccountDangerZone";
 import { DoctorVideoConsultPanel } from "../../components/video/DoctorVideoConsultPanel";
 import { DoctorDirectoryPanel } from "../../components/medical/DoctorDirectoryPanel";
@@ -1618,6 +1624,7 @@ function MedicalDashboardPage() {
   const [showWelcomeModal, setShowWelcomeModal] = useState(false);
   useEffect(() => {
     if (!user?.id || typeof window === "undefined") return;
+    if (!canShowWelcomeTrial(user)) return;
     const key = `bmt_welcome_seen_${user.id}`;
     if (!localStorage.getItem(key)) {
       localStorage.setItem(key, "1");
@@ -1962,6 +1969,9 @@ function MedicalDashboardPage() {
   const [subLocFormOpen, setSubLocFormOpen] = useState(false);
   const [subLocEditing, setSubLocEditing] = useState<any | null>(null);
   const [subLocToDelete, setSubLocToDelete] = useState<any | null>(null);
+  // Multi-select on the Sub Dep. Bookings table.
+  const [subLocSelectedIds, setSubLocSelectedIds] = useState<string[]>([]);
+  const [subLocBulkConfirmOpen, setSubLocBulkConfirmOpen] = useState(false);
   const [subLocSaving, setSubLocSaving] = useState(false);
   const [subLocDeleting, setSubLocDeleting] = useState(false);
   const [subLocFormError, setSubLocFormError] = useState("");
@@ -2835,6 +2845,15 @@ function MedicalDashboardPage() {
     }
   };
 
+  const handleSubLocBulkDelete = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const res = await deleteSubLocationBookingsBulkServerFn({ data: { ids } });
+    showToast("success", `${res.deleted} booking${res.deleted === 1 ? "" : "s"} deleted`);
+    setSubLocSelectedIds([]);
+    setSubLocBulkConfirmOpen(false);
+    await fetchSubLocationBookings();
+  };
+
   const handleSubLocDelete = async () => {
     if (!subLocToDelete) return;
     setSubLocDeleting(true);
@@ -3574,12 +3593,11 @@ function MedicalDashboardPage() {
         showToast("success", "Department deleted");
       }
     } catch (e: any) {
-      // e.g. "This department has 2 doctors assigned…"
+      // e.g. "This department has 2 doctors assigned…" - shown in the confirm dialog.
       console.error(e);
-      showToast("error", e?.message || "Failed to delete department");
+      throw e;
     }
   };
-
   // Doctors CRUD handlers
   const handleOpenAddDoctor = () => {
     setEditingDoc(null);
@@ -3648,6 +3666,7 @@ function MedicalDashboardPage() {
     }
   };
 
+  const [doctorToDelete, setDoctorToDelete] = useState<any | null>(null);
   const handleDeleteDoctor = async (id: string) => {
     try {
       const res = await deleteDoctorServerFn({ data: id });
@@ -4591,7 +4610,54 @@ function MedicalDashboardPage() {
         });
       }
 
-      showToast("success", "Prescription & Consultation saved successfully to patient chart!");
+      // 4. A follow-up date becomes a real follow-up appointment. Until now it
+      // was only written into the SOAP note text, so the Follow-ups tab (which
+      // lists appointments whose reason starts with "Follow-up") stayed empty.
+      let followUpCreated = false;
+      let followUpError = "";
+      if (consultationFollowUpDate && selectedAptForConsultation) {
+        try {
+          const [fy, fm, fd] = consultationFollowUpDate.split("-").map(Number);
+          const followUpWhen = new Date(fy, (fm || 1) - 1, fd || 1, 9, 0, 0);
+          const followUpReason = `Follow-up: ${
+            consultationFollowUpNotes.trim() ||
+            consultationChiefComplaint ||
+            selectedAptForConsultation.reason ||
+            "Review visit"
+          }`.slice(0, 250);
+          await createAppointmentServerFn({
+            data: {
+              // The server replaces this with the session's tenant.
+              tenantId: user?.tenantId || "session",
+              name: selectedAptForConsultation.name,
+              email: selectedAptForConsultation.email || "",
+              phone: selectedAptForConsultation.phone || "N/A",
+              dateTime: followUpWhen.toISOString(),
+              reason: followUpReason,
+              doctorId: selectedAptForConsultation.doctorId || undefined,
+              whatsapp: selectedAptForConsultation.whatsapp || undefined,
+              appointmentType: selectedAptForConsultation.appointmentType || undefined,
+              patientId: targetId,
+            },
+          });
+          followUpCreated = true;
+        } catch (fuErr: any) {
+          followUpError = fuErr?.message || "Could not create the follow-up appointment.";
+        }
+      }
+
+      showToast(
+        "success",
+        followUpCreated
+          ? "Consultation saved. Follow-up appointment created."
+          : "Prescription & Consultation saved successfully to patient chart!",
+      );
+      if (followUpError) {
+        showToast(
+          "error",
+          `Consultation saved, but the follow-up was not created: ${followUpError}`,
+        );
+      }
 
       // Reset form
       setConsultationChiefComplaint("");
@@ -4642,272 +4708,453 @@ function MedicalDashboardPage() {
       const isStored = !!override;
       const meds = override ? override.medications || [] : prescriptionMedications;
       const adviceText = override ? override.notes || "" : consultationAdvice;
-      const doc = new jsPDF();
+      const apt = isStored ? null : selectedAptForConsultation;
+
+      const doc = new jsPDF({ unit: "mm", format: "a4" });
+      const pageW = doc.internal.pageSize.getWidth();
+      const pageH = doc.internal.pageSize.getHeight();
+      const L = 14;
+      const R = pageW - 14;
+      const W = R - L;
+      const FOOTER_SPACE = 22;
+
+      // ── Who / where ─────────────────────────────────────────────
       const clinicName = user?.clinicName || "BookMyTime Medical Center";
-      const doctorName = user?.name || "Dr. Staff Clinician";
-      const doctorQualifications = (user as any)?.qualifications || "M.D., General Medicine";
+      const visitDoctor = apt?.doctorId ? doctors.find((d) => d.id === apt.doctorId) : null;
+      const doctorName = apt?.doctorName || visitDoctor?.name || user?.name || "";
+      const doctorQualifications =
+        visitDoctor?.qualifications || (user as any)?.qualifications || "";
+      const departmentName =
+        visitDoctor?.departmentName ||
+        departments.find((d) => d.id === visitDoctor?.departmentId)?.name ||
+        "";
+      const isBranchUser = (user as any)?.role === "location";
+      const branchName = isBranchUser ? (user as any)?.locationName || "" : "Main Branch";
+      const branchAddress = isBranchUser ? (user as any)?.locationAddress || "" : "";
+      const clinicPhone = (user as any)?.phone || "";
+      const clinicEmail = (user as any)?.email || "";
 
-      // Colors
-      const primaryColor: [number, number, number] = [12, 114, 114]; // Brand dark teal
-      const textDark: [number, number, number] = [33, 37, 41];
-      const textGray: [number, number, number] = [100, 110, 120];
-
-      // Header
-      doc.setFont("Helvetica", "bold");
-      doc.setFontSize(22);
-      doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.text(clinicName, 14, 20);
-
-      doc.setFont("Helvetica", "normal");
-      doc.setFontSize(10);
-      doc.setTextColor(textGray[0], textGray[1], textGray[2]);
-      doc.text("HEALTHCARE MANAGEMENT SYSTEM PRESCRIPTION PAD", 14, 26);
-
-      doc.setFont("Helvetica", "bold");
-      doc.setFontSize(14);
-      doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-      doc.text(doctorName, 196, 20, { align: "right" });
-
-      doc.setFont("Helvetica", "normal");
-      doc.setFontSize(10);
-      doc.setTextColor(textGray[0], textGray[1], textGray[2]);
-      doc.text(doctorQualifications, 196, 25, { align: "right" });
-
-      // Divider
-      doc.setDrawColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-      doc.setLineWidth(1.5);
-      doc.line(14, 29, 196, 29);
-
-      // Patient Details. For a stored prescription the record carries its own
-      // patient and issue date — the live consultation state may be empty or
-      // belong to a different encounter entirely.
-      const targetPatient =
+      // ── Patient & visit ─────────────────────────────────────────
+      const targetPatient: any =
         override?.patient ||
         patientsList.find((p) => p.id === (selectedPatient?.id || scribePatientId)) ||
         selectedPatient;
-      const patientName = targetPatient?.name || selectedAptForConsultation?.name || "N/A";
-      const patientID =
-        targetPatient?.patientNo || selectedAptForConsultation?.patientId || "PT-TEMP";
-      const patientPhone = targetPatient?.phone || selectedAptForConsultation?.phone || "N/A";
+      const patientName = targetPatient?.name || apt?.name || "N/A";
+      const patientID = targetPatient?.patientNo || apt?.patientId || "-";
+      const patientPhone = targetPatient?.phone || apt?.phone || "-";
+      const ageGender = [
+        targetPatient?.age ? `${targetPatient.age} yrs` : "",
+        targetPatient?.gender || "",
+      ]
+        .filter(Boolean)
+        .join(" / ");
       const issuedOn = isStored
         ? override?.createdAt
           ? new Date(override.createdAt)
           : new Date()
-        : selectedAptForConsultation?.dateTime
-          ? new Date(selectedAptForConsultation.dateTime)
+        : apt?.dateTime
+          ? new Date(apt.dateTime)
           : new Date();
-      const aptDate = issuedOn.toLocaleDateString("en-US", {
-        day: "numeric",
-        month: "short",
-        year: "numeric",
-      });
-      const aptTime = isStored
+      const fmtDate = (d: Date) =>
+        d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+      const visitTime = isStored
         ? issuedOn.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" })
-        : selectedAptForConsultation?.timeSlot || "N/A";
-      const aptToken = isStored
-        ? "N/A"
-        : selectedAptForConsultation?.tokenNo
-          ? `#${selectedAptForConsultation.tokenNo}`
-          : "N/A";
-      const aptType = isStored
-        ? "Chart Record"
-        : selectedAptForConsultation?.appointmentType || "OPD";
+        : apt?.timeSlot || "-";
+      const token = apt?.tokenNo ? `#${apt.tokenNo}` : "-";
+      const visitType = isStored
+        ? "Chart record"
+        : apt?.consultationMode === "video"
+          ? "Video consultation"
+          : apt?.appointmentType || "OPD";
+      const rxNo = `RX-${issuedOn.getFullYear()}${String(issuedOn.getMonth() + 1).padStart(2, "0")}${String(issuedOn.getDate()).padStart(2, "0")}-${String(apt?.tokenNo ?? override?.rxId?.slice(0, 4) ?? "0").toUpperCase()}`;
 
-      doc.setFillColor(248, 250, 252); // Light slate background
-      doc.rect(14, 34, 182, 28, "F");
-      doc.setDrawColor(226, 232, 240);
-      doc.setLineWidth(0.5);
-      doc.rect(14, 34, 182, 28, "D");
+      // ── Palette & helpers ───────────────────────────────────────
+      const accent: [number, number, number] = [12, 114, 114];
+      const accentSoft: [number, number, number] = [232, 244, 244];
+      const ink: [number, number, number] = [30, 35, 40];
+      const muted: [number, number, number] = [105, 113, 121];
+      const hairline: [number, number, number] = [214, 220, 226];
+      const zebra: [number, number, number] = [248, 250, 251];
+      const setColor = (c: [number, number, number]) => doc.setTextColor(c[0], c[1], c[2]);
 
-      doc.setFont("Helvetica", "bold");
-      doc.setFontSize(10);
-      doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-      doc.text(`Patient: ${patientName}`, 18, 40);
-      doc.text(`ID: ${patientID}`, 18, 46);
-      doc.text(`Phone: ${patientPhone}`, 18, 52);
-
-      doc.text(`Date: ${aptDate}`, 110, 40);
-      doc.text(`Time: ${aptTime}`, 110, 46);
-      doc.text(`Token: ${aptToken}`, 110, 52);
-      doc.text(`Type: ${aptType}`, 110, 58);
-
-      let currentY = 70;
-
-      // Vitals Section — live consultation only (not stored on a prescription).
-      if (!isStored) {
-        doc.setFont("Helvetica", "bold");
-        doc.setFontSize(11);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text("PATIENT VITALS", 14, currentY);
-
-        doc.setDrawColor(226, 232, 240);
-        doc.line(14, currentY + 2, 196, currentY + 2);
-
-        doc.setFont("Helvetica", "normal");
-        doc.setFontSize(9);
-        doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-        doc.text(`Blood Pressure: ${vitalBP || "N/A"} mmHg`, 14, currentY + 8);
-        doc.text(`Pulse: ${vitalPulse || "N/A"} bpm`, 70, currentY + 8);
-        doc.text(`Temp: ${vitalTemp || "N/A"}°F`, 120, currentY + 8);
-
-        doc.text(`Weight: ${vitalWeight || "N/A"} kg`, 14, currentY + 14);
-        doc.text(`Height: ${vitalHeight || "N/A"} cm`, 70, currentY + 14);
-        doc.text(`SpO2: ${vitalSpO2 || "N/A"}%`, 120, currentY + 14);
-        doc.text(`Resp Rate: ${vitalRespRate || "N/A"}/min`, 160, currentY + 14);
-
-        currentY += 22;
-      }
-
-      // Chief Complaint & Diagnosis
-      if (!isStored && consultationChiefComplaint) {
-        doc.setFont("Helvetica", "bold");
-        doc.setFontSize(11);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text("CHIEF COMPLAINT", 14, currentY);
-        doc.line(14, currentY + 2, 196, currentY + 2);
-
-        doc.setFont("Helvetica", "normal");
-        doc.setFontSize(9.5);
-        doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-        const ccLines = doc.splitTextToSize(consultationChiefComplaint, 182);
-        doc.text(ccLines, 14, currentY + 7);
-        currentY += ccLines.length * 5 + 10;
-      }
-
-      if (!isStored && consultationDiagnosis) {
-        doc.setFont("Helvetica", "bold");
-        doc.setFontSize(11);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text("PRIMARY DIAGNOSIS", 14, currentY);
-        doc.line(14, currentY + 2, 196, currentY + 2);
-
-        doc.setFont("Helvetica", "normal");
-        doc.setFontSize(9.5);
-        doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-        const diagLines = doc.splitTextToSize(consultationDiagnosis, 182);
-        doc.text(diagLines, 14, currentY + 7);
-        currentY += diagLines.length * 5 + 10;
-      }
-
-      // Rx Medications Table
-      if (meds.length > 0) {
-        doc.setFont("Helvetica", "bold");
-        doc.setFontSize(12);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text("Rx (MEDICATIONS)", 14, currentY);
-        doc.line(14, currentY + 2, 196, currentY + 2);
-
-        const tableHeaders = [
-          ["Drug Name", "Dosage", "Frequency", "Route", "Duration", "Instructions"],
-        ];
-        const tableRows = meds.map((m: any) => [
-          m.name || "",
-          m.dosage || "",
-          m.frequency || "",
-          m.route || "",
-          m.duration || "",
-          m.instructions || "",
-        ]);
-
-        autoTable(doc, {
-          startY: currentY + 5,
-          head: tableHeaders,
-          body: tableRows,
-          theme: "striped",
-          headStyles: { fillColor: primaryColor as any },
-          margin: { left: 14, right: 14 },
-          styles: { fontSize: 8.5 },
-        });
-
-        currentY =
-          ((doc as any).lastAutoTable?.finalY ?? currentY + tableRows.length * 7 + 10) + 12;
-      }
-
-      // Lab Tests
-      if (!isStored && consultationLabTests.length > 0) {
-        doc.setFont("Helvetica", "bold");
-        doc.setFontSize(11);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text("RECOMMENDED LAB TESTS", 14, currentY);
-        doc.line(14, currentY + 2, 196, currentY + 2);
-
-        doc.setFont("Helvetica", "normal");
-        doc.setFontSize(9.5);
-        doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-        consultationLabTests.forEach((t, idx) => {
-          doc.text(
-            `${idx + 1}. ${t.name} ${t.instructions ? `(${t.instructions})` : ""}`,
-            14,
-            currentY + 8 + idx * 5,
-          );
-        });
-        currentY += consultationLabTests.length * 5 + 12;
-      }
-
-      // Advice & Instructions
-      if (adviceText) {
-        doc.setFont("Helvetica", "bold");
-        doc.setFontSize(11);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text("ADVICE & INSTRUCTIONS", 14, currentY);
-        doc.line(14, currentY + 2, 196, currentY + 2);
-
-        doc.setFont("Helvetica", "normal");
-        doc.setFontSize(9.5);
-        doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-        const adviceLines = doc.splitTextToSize(adviceText, 182);
-        doc.text(adviceLines, 14, currentY + 7);
-        currentY += adviceLines.length * 5 + 12;
-      }
-
-      // Follow-up
-      if (!isStored && consultationFollowUpDate) {
-        doc.setFont("Helvetica", "bold");
-        doc.setFontSize(11);
-        doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
-        doc.text("FOLLOW-UP DETAILS", 14, currentY);
-        doc.line(14, currentY + 2, 196, currentY + 2);
-
-        doc.setFont("Helvetica", "normal");
-        doc.setFontSize(9.5);
-        doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-        doc.text(
-          `Follow-up Date: ${new Date(consultationFollowUpDate).toLocaleDateString("en-US", { day: "numeric", month: "long", year: "numeric" })}`,
-          14,
-          currentY + 7,
-        );
-        if (consultationFollowUpNotes) {
-          doc.text(`Notes: ${consultationFollowUpNotes}`, 14, currentY + 12);
-          currentY += 5;
+      let y = 0;
+      const ensureSpace = (needed: number) => {
+        if (y + needed > pageH - FOOTER_SPACE) {
+          doc.addPage();
+          y = 18;
         }
-        currentY += 14;
+      };
+      const lastY = (fallback: number) => (doc as any).lastAutoTable?.finalY ?? fallback;
+
+      // Section heading: accent bar + title.
+      const section = (title: string) => {
+        ensureSpace(16);
+        doc.setFillColor(accent[0], accent[1], accent[2]);
+        doc.rect(L, y - 3.6, 1.2, 4.6, "F");
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(9.5);
+        setColor(accent);
+        doc.text(title.toUpperCase(), L + 3, y);
+        y += 3;
+      };
+
+      const baseTable = {
+        theme: "grid" as const,
+        margin: { left: L, right: pageW - R, bottom: FOOTER_SPACE, top: 18 },
+        styles: {
+          fontSize: 8.5,
+          cellPadding: 2.2,
+          textColor: ink as any,
+          lineColor: hairline as any,
+          lineWidth: 0.2,
+          valign: "middle" as const,
+        },
+        headStyles: {
+          fillColor: accent as any,
+          textColor: [255, 255, 255] as any,
+          fontStyle: "bold" as const,
+          fontSize: 8,
+        },
+        alternateRowStyles: { fillColor: zebra as any },
+      };
+
+      // Key/value grid (2 pairs per row) with shaded labels.
+      const infoGrid = (pairs: [string, string][]) => {
+        const body: string[][] = [];
+        for (let i = 0; i < pairs.length; i += 2) {
+          const a = pairs[i];
+          const b = pairs[i + 1] ?? ["", ""];
+          body.push([a[0], a[1] || "-", b[0], b[0] ? b[1] || "-" : ""]);
+        }
+        autoTable(doc, {
+          ...baseTable,
+          startY: y,
+          body,
+          alternateRowStyles: undefined,
+          columnStyles: {
+            0: {
+              fontStyle: "bold",
+              fillColor: accentSoft as any,
+              textColor: muted as any,
+              cellWidth: 30,
+            },
+            1: { cellWidth: W / 2 - 30 },
+            2: {
+              fontStyle: "bold",
+              fillColor: accentSoft as any,
+              textColor: muted as any,
+              cellWidth: 30,
+            },
+            3: { cellWidth: W / 2 - 30 },
+          },
+        });
+        y = lastY(y) + 7;
+      };
+
+      const textBlock = (text: string) => {
+        autoTable(doc, {
+          ...baseTable,
+          startY: y,
+          body: [[text]],
+          alternateRowStyles: undefined,
+          styles: { ...baseTable.styles, fontSize: 9.5, cellPadding: 3 },
+        });
+        y = lastY(y) + 7;
+      };
+
+      // ── Letterhead ──────────────────────────────────────────────
+      doc.setFillColor(accent[0], accent[1], accent[2]);
+      doc.rect(0, 0, pageW, 3, "F");
+
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(17);
+      setColor(accent);
+      doc.text(clinicName, L, 15);
+
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.5);
+      setColor(muted);
+      let hy = 20.5;
+      const headLines = [
+        branchName,
+        branchAddress,
+        [clinicPhone && `Tel: ${clinicPhone}`, clinicEmail && clinicEmail]
+          .filter(Boolean)
+          .join("   |   "),
+      ].filter(Boolean);
+      for (const line of headLines) {
+        const wrapped: string[] = doc.splitTextToSize(line, W * 0.58);
+        doc.text(wrapped, L, hy);
+        hy += wrapped.length * 4;
       }
 
-      // Signature Area
-      const pageHeight = doc.internal.pageSize.height;
-      if (currentY > pageHeight - 40) {
-        doc.addPage();
-        currentY = 30;
+      if (doctorName) {
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(12);
+        setColor(ink);
+        doc.text(doctorName, R, 15, { align: "right" });
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(8.5);
+        setColor(muted);
+        let dy = 20.5;
+        for (const line of [doctorQualifications, departmentName].filter(Boolean)) {
+          const wrapped: string[] = doc.splitTextToSize(line, W * 0.4);
+          doc.text(wrapped, R, dy, { align: "right" });
+          dy += wrapped.length * 4;
+        }
+        hy = Math.max(hy, dy);
       }
 
-      doc.setFont("Helvetica", "bold");
-      doc.setFontSize(10);
-      doc.setTextColor(textDark[0], textDark[1], textDark[2]);
-      doc.line(140, pageHeight - 30, 190, pageHeight - 30);
-      doc.text("Authorized Signature", 140, pageHeight - 25);
-      doc.setFont("Helvetica", "italic");
-      doc.setFontSize(8);
-      doc.text(doctorName, 140, pageHeight - 21);
+      y = Math.max(hy, 28) + 1;
+      doc.setDrawColor(accent[0], accent[1], accent[2]);
+      doc.setLineWidth(0.6);
+      doc.line(L, y, R, y);
 
-      // Footer info
-      doc.setFont("Helvetica", "normal");
+      // Title bar
+      y += 7;
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(12);
+      setColor(ink);
+      doc.text("PRESCRIPTION", L, y);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8.5);
+      setColor(muted);
+      doc.text(`${rxNo}   |   ${fmtDate(issuedOn)}`, R, y, { align: "right" });
+      y += 6;
+
+      // ── Patient & visit details ─────────────────────────────────
+      section("Patient & visit details");
+      infoGrid([
+        ["Patient name", patientName],
+        ["Patient ID", String(patientID)],
+        ["Age / Gender", ageGender],
+        ["Phone", String(patientPhone)],
+        ["Visit date", fmtDate(issuedOn)],
+        ["Time slot", visitTime],
+        ["Token", token],
+        ["Visit type", visitType],
+        ["Doctor", doctorName],
+        ["Department", departmentName],
+        ["Branch", branchName],
+        ["Reason", apt?.reason || ""],
+      ]);
+
+      if (!isStored) {
+        // ── Vitals ────────────────────────────────────────────────
+        const vitals: [string, string, string][] = [
+          ["Blood pressure", vitalBP, "mmHg"],
+          ["Pulse", vitalPulse, "bpm"],
+          ["Temperature", vitalTemp, "°F"],
+          ["SpO2", vitalSpO2, "%"],
+          ["Respiratory rate", vitalRespRate, "/min"],
+          ["Weight", vitalWeight, "kg"],
+          ["Height", vitalHeight, "cm"],
+        ].filter(([, v]) => v && String(v).trim()) as [string, string, string][];
+        const w = Number(vitalWeight);
+        const h = Number(vitalHeight) / 100;
+        if (w > 0 && h > 0) vitals.push(["BMI", (w / (h * h)).toFixed(1), "kg/m²"]);
+        if (vitals.length > 0) {
+          section("Vitals");
+          const perRow = 4;
+          const head = [] as string[];
+          const vals = [] as string[];
+          const rows: string[][] = [];
+          vitals.forEach(([label, value, unit], i) => {
+            head.push(label);
+            vals.push(`${value} ${unit}`);
+            if ((i + 1) % perRow === 0 || i === vitals.length - 1) {
+              while (head.length < perRow) {
+                head.push("");
+                vals.push("");
+              }
+              rows.push([...head], [...vals]);
+              head.length = 0;
+              vals.length = 0;
+            }
+          });
+          autoTable(doc, {
+            ...baseTable,
+            startY: y,
+            body: rows,
+            alternateRowStyles: undefined,
+            didParseCell: (cell: any) => {
+              if (cell.section !== "body") return;
+              if (cell.row.index % 2 === 0) {
+                cell.cell.styles.fontStyle = "bold";
+                cell.cell.styles.fontSize = 7.5;
+                cell.cell.styles.textColor = muted;
+                cell.cell.styles.fillColor = accentSoft;
+              } else {
+                cell.cell.styles.fontSize = 10;
+                cell.cell.styles.fontStyle = "bold";
+              }
+            },
+          } as any);
+          y = lastY(y) + 7;
+        }
+
+        // ── Clinical notes ───────────────────────────────────────
+        if (consultationChiefComplaint.trim()) {
+          section("Chief complaint");
+          textBlock(consultationChiefComplaint.trim());
+        }
+        if (consultationDiagnosis.trim()) {
+          section("Diagnosis");
+          textBlock(consultationDiagnosis.trim());
+        }
+      }
+
+      // ── Rx ────────────────────────────────────────────────────
+      section("Rx - Medications");
+      if (meds.length > 0) {
+        autoTable(doc, {
+          ...baseTable,
+          startY: y,
+          head: [["#", "Medicine", "Dosage", "Frequency", "Route", "Duration", "Instructions"]],
+          body: meds.map((m: any, i: number) => [
+            String(i + 1),
+            m.name || "",
+            m.dosage || "",
+            m.frequency || "",
+            m.route || "",
+            m.duration || "",
+            m.instructions || "",
+          ]),
+          columnStyles: {
+            0: { cellWidth: 8, halign: "center" },
+            1: { fontStyle: "bold", cellWidth: 40 },
+            6: { cellWidth: 46 },
+          },
+        });
+        y = lastY(y) + 7;
+      } else {
+        textBlock("No medicines prescribed.");
+      }
+
+      if (!isStored) {
+        // ── Investigations ───────────────────────────────────────
+        if (consultationLabTests.length > 0) {
+          section("Investigations advised");
+          autoTable(doc, {
+            ...baseTable,
+            startY: y,
+            head: [["#", "Test", "Instructions"]],
+            body: consultationLabTests.map((t, i) => [
+              String(i + 1),
+              t.name || "",
+              t.instructions || "-",
+            ]),
+            columnStyles: {
+              0: { cellWidth: 8, halign: "center" },
+              1: { fontStyle: "bold", cellWidth: 70 },
+            },
+          });
+          y = lastY(y) + 7;
+        }
+
+        // ── Referrals ────────────────────────────────────────────
+        if (consultationReferrals.length > 0) {
+          section("Referrals");
+          autoTable(doc, {
+            ...baseTable,
+            startY: y,
+            head: [["#", "Department", "Doctor", "Notes"]],
+            body: consultationReferrals.map((r, i) => [
+              String(i + 1),
+              departments.find((d) => d.id === r.departmentId)?.name || r.departmentId || "-",
+              (r.doctorId && doctors.find((d) => d.id === r.doctorId)?.name) || "-",
+              r.notes || "-",
+            ]),
+            columnStyles: { 0: { cellWidth: 8, halign: "center" } },
+          });
+          y = lastY(y) + 7;
+        }
+      }
+
+      // ── Advice ────────────────────────────────────────────────
+      if (adviceText.trim()) {
+        section("Advice & instructions");
+        textBlock(adviceText.trim());
+      }
+
+      // ── Follow-up & fee ──────────────────────────────────────
+      if (!isStored) {
+        const rows: [string, string][] = [];
+        if (consultationFollowUpDate) {
+          const [fy, fm, fd] = consultationFollowUpDate.split("-").map(Number);
+          rows.push([
+            "Follow-up on",
+            new Date(fy, (fm || 1) - 1, fd || 1).toLocaleDateString("en-GB", {
+              weekday: "short",
+              day: "2-digit",
+              month: "long",
+              year: "numeric",
+            }),
+          ]);
+          if (consultationFollowUpNotes.trim())
+            rows.push(["Follow-up notes", consultationFollowUpNotes.trim()]);
+        }
+        if (Number(consultationFee) > 0) {
+          rows.push(["Consultation fee", `Rs. ${Number(consultationFee).toLocaleString("en-IN")}`]);
+        }
+        if (rows.length > 0) {
+          section("Follow-up & billing");
+          autoTable(doc, {
+            ...baseTable,
+            startY: y,
+            body: rows,
+            alternateRowStyles: undefined,
+            columnStyles: {
+              0: {
+                fontStyle: "bold",
+                fillColor: accentSoft as any,
+                textColor: muted as any,
+                cellWidth: 40,
+              },
+            },
+          });
+          y = lastY(y) + 7;
+        }
+      }
+
+      // ── Signature ────────────────────────────────────────────
+      ensureSpace(28);
+      const sigY = y + 16;
+      doc.setDrawColor(muted[0], muted[1], muted[2]);
+      doc.setLineWidth(0.3);
+      doc.line(R - 60, sigY, R, sigY);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(9.5);
+      setColor(ink);
+      doc.text(doctorName || "Doctor", R, sigY + 5, { align: "right" });
+      doc.setFont("helvetica", "normal");
       doc.setFontSize(8);
-      doc.setTextColor(textGray[0], textGray[1], textGray[2]);
-      doc.text(
-        "This is an electronically generated prescription. No physical signature required.",
-        14,
-        pageHeight - 15,
-      );
+      setColor(muted);
+      if (doctorQualifications) doc.text(doctorQualifications, R, sigY + 9, { align: "right" });
+      doc.text("Signature & stamp", R, sigY + (doctorQualifications ? 13 : 9), { align: "right" });
+
+      // ── Footer on every page ─────────────────────────────────
+      const pages = doc.getNumberOfPages();
+      for (let p = 1; p <= pages; p++) {
+        doc.setPage(p);
+        doc.setDrawColor(hairline[0], hairline[1], hairline[2]);
+        doc.setLineWidth(0.3);
+        doc.line(L, pageH - 15, R, pageH - 15);
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(7.5);
+        setColor(muted);
+        doc.text(
+          `${clinicName}${branchName ? ` - ${branchName}` : ""}   |   ${rxNo}`,
+          L,
+          pageH - 10,
+        );
+        doc.text(`Page ${p} of ${pages}`, R, pageH - 10, { align: "right" });
+        doc.text(
+          "Electronically generated prescription. Valid only with the doctor's signature. Not for medico-legal use.",
+          L,
+          pageH - 6,
+        );
+      }
 
       doc.save(
         `Prescription_${patientName.replace(/\s+/g, "_")}_${issuedOn.toISOString().split("T")[0]}.pdf`,
@@ -5874,7 +6121,6 @@ function MedicalDashboardPage() {
                     { id: "video", label: "Video Consult", icon: Video },
                     { id: "subLocationBookings", label: "Sub Dep. Bookings", icon: MapPin },
                     { id: "patients", label: "Patient Records", icon: Users },
-                    { id: "whatsapp", label: "WhatsApp", icon: MessageCircle },
                     { id: "settings", label: "Settings", icon: Settings },
                     { id: "plans", label: "Manage Plans", icon: CreditCard },
                   ]
@@ -5957,7 +6203,6 @@ function MedicalDashboardPage() {
               { id: "video", label: "Video Consult", icon: Video },
               { id: "subLocationBookings", label: "Sub Dep. Bookings", icon: MapPin },
               { id: "patients", label: "Patient Records", icon: Users },
-              { id: "whatsapp", label: "WhatsApp", icon: MessageCircle },
               { id: "settings", label: "Settings", icon: Settings },
               { id: "plans", label: "Manage Plans", icon: CreditCard },
             ]
@@ -7000,8 +7245,8 @@ function MedicalDashboardPage() {
                         exit={{ opacity: 0, y: -8 }}
                         className="space-y-6 animate-fade-in"
                       >
-                        {/* Header Toolbar */}
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-gradient-to-r from-zinc-50/80 to-white border border-zinc-150 p-4 rounded-2xl shadow-none">
+                        {/* Header Toolbar: stays pinned while the consultation scrolls */}
+                        <div className="sticky top-0 z-30 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white/95 backdrop-blur border border-zinc-150 p-4 rounded-2xl shadow-sm">
                           <div className="flex items-center gap-3">
                             <button
                               type="button"
@@ -7854,23 +8099,6 @@ function MedicalDashboardPage() {
                                 className="w-full rounded-xl border border-zinc-200 bg-zinc-50/20 p-3 text-xs text-zinc-700 focus:border-brand focus:outline-none transition-all resize-y font-medium"
                               />
                             </div>
-
-                            {/* Bottom Actions Row */}
-                            <div className="flex items-center justify-end gap-3 pt-3 border-t border-zinc-150">
-                              <button
-                                type="button"
-                                onClick={handleSaveConsultationAndPrescription}
-                                disabled={isSavingPrescription}
-                                className="rounded-full bg-black text-white px-6 py-2.5 text-xs font-extrabold hover:bg-zinc-800 shadow-md flex items-center gap-1.5 cursor-pointer disabled:bg-zinc-100 disabled:text-zinc-400 disabled:shadow-none"
-                              >
-                                {isSavingPrescription ? (
-                                  <Loader2 className="h-4 w-4 animate-spin" />
-                                ) : (
-                                  <Save className="h-4 w-4" />
-                                )}
-                                Sign & Save to EHR
-                              </button>
-                            </div>
                           </div>
                         </div>
                       </motion.div>
@@ -7890,6 +8118,7 @@ function MedicalDashboardPage() {
                               type="button"
                               onClick={() => {
                                 setConsultationSubTab("appointments");
+                                setConsultationShowAll(false);
                                 setSelectedAptIds([]);
                               }}
                               className={`px-4 py-2 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
@@ -7905,6 +8134,8 @@ function MedicalDashboardPage() {
                               type="button"
                               onClick={() => {
                                 setConsultationSubTab("followups");
+                                // Follow-ups are future dated; the one-day filter hid them all.
+                                setConsultationShowAll(true);
                                 setSelectedAptIds([]);
                               }}
                               className={`px-4 py-2 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
@@ -9630,6 +9861,11 @@ function MedicalDashboardPage() {
                       }
                       return true;
                     });
+                    // Only rows currently visible can be selected / deleted.
+                    const visibleIds = new Set(filtered.map((b) => b.id));
+                    const selectedVisible = subLocSelectedIds.filter((id) => visibleIds.has(id));
+                    const allVisibleSelected =
+                      filtered.length > 0 && selectedVisible.length === filtered.length;
                     const counts: Record<string, number> = {};
                     subLocationBookings.forEach((b) => {
                       counts[b.locationId] = (counts[b.locationId] || 0) + 1;
@@ -9723,6 +9959,40 @@ function MedicalDashboardPage() {
                           </select>
                         </div>
 
+                        {/* Bulk action bar: only while rows are ticked */}
+                        {selectedVisible.length > 0 && (
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-brand/20 bg-brand/[0.04] px-4 py-3">
+                            <p className="text-xs font-bold text-zinc-700">
+                              {selectedVisible.length} booking
+                              {selectedVisible.length === 1 ? "" : "s"} selected
+                            </p>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setSubLocSelectedIds([])}
+                                className="rounded-full border border-zinc-200 bg-white px-4 py-1.5 text-[11px] font-bold text-zinc-600 hover:bg-zinc-50 cursor-pointer"
+                              >
+                                Clear
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSubLocBulkConfirmOpen(true)}
+                                className="inline-flex items-center gap-1.5 rounded-full bg-red-600 px-4 py-1.5 text-[11px] font-bold text-white hover:bg-red-700 cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" /> Delete selected
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        <ConfirmDialog
+                          open={subLocBulkConfirmOpen && selectedVisible.length > 0}
+                          title={`Delete ${selectedVisible.length} booking${selectedVisible.length === 1 ? "" : "s"}?`}
+                          message="The selected sub-location bookings will be permanently removed. This cannot be undone."
+                          confirmLabel="Delete"
+                          onCancel={() => setSubLocBulkConfirmOpen(false)}
+                          onConfirm={() => handleSubLocBulkDelete(selectedVisible)}
+                        />
+
                         {/* Bookings list */}
                         {loadingSubLocBookings ? (
                           <div className="flex items-center justify-center py-16 gap-2 text-zinc-400">
@@ -9747,6 +10017,19 @@ function MedicalDashboardPage() {
                             <table className="w-full text-xs min-w-[760px]">
                               <thead>
                                 <tr className="border-b border-zinc-100 bg-zinc-50">
+                                  <th className="w-10 px-4 py-3">
+                                    <input
+                                      type="checkbox"
+                                      aria-label="Select all bookings"
+                                      checked={allVisibleSelected}
+                                      onChange={() =>
+                                        setSubLocSelectedIds(
+                                          allVisibleSelected ? [] : filtered.map((b) => b.id),
+                                        )
+                                      }
+                                      className="rounded border-zinc-300 text-brand focus:ring-brand h-3.5 w-3.5 cursor-pointer"
+                                    />
+                                  </th>
                                   <th className="px-4 py-3 text-left text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
                                     Token
                                   </th>
@@ -9783,6 +10066,21 @@ function MedicalDashboardPage() {
                                           : "bg-amber-50 text-amber-600";
                                   return (
                                     <tr key={b.id} className="hover:bg-zinc-50 transition-colors">
+                                      <td className="w-10 px-4 py-3">
+                                        <input
+                                          type="checkbox"
+                                          aria-label={`Select booking for ${b.name}`}
+                                          checked={subLocSelectedIds.includes(b.id)}
+                                          onChange={() =>
+                                            setSubLocSelectedIds((prev) =>
+                                              prev.includes(b.id)
+                                                ? prev.filter((id) => id !== b.id)
+                                                : [...prev, b.id],
+                                            )
+                                          }
+                                          className="rounded border-zinc-300 text-brand focus:ring-brand h-3.5 w-3.5 cursor-pointer"
+                                        />
+                                      </td>
                                       <td className="px-4 py-3">
                                         <span className="font-mono font-bold text-zinc-800">
                                           #{b.tokenNo ?? "—"}
@@ -10458,6 +10756,25 @@ function MedicalDashboardPage() {
                             </div>
                           );
                         })()}
+                        {/* Show every appointment regardless of date */}
+                        <label className="flex items-center gap-2 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={!aptListDate}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setAptListDate("");
+                                setFilterAptDate("all");
+                              } else {
+                                setAptListDate(toLocalIsoDate(new Date()));
+                              }
+                            }}
+                            className="rounded border-zinc-300 text-brand focus:ring-brand h-3.5 w-3.5 cursor-pointer"
+                          />
+                          <span className="text-xs font-bold text-zinc-600">
+                            Show All Appointments
+                          </span>
+                        </label>
                         {/* Range presets only make sense across dates, so they
                             appear once "All dates" is chosen. */}
                         {!aptListDate && (
@@ -11412,7 +11729,6 @@ function MedicalDashboardPage() {
                         { id: "hours", label: "Working Hours", icon: Clock },
                         { id: "departments", label: "Departments", icon: LayoutDashboard },
                         { id: "doctors", label: "Doctors Directory", icon: Stethoscope },
-                        { id: "whatsapp", label: "WhatsApp Alerts", icon: Smartphone },
                         { id: "users", label: "Manage Users", icon: Users },
                         { id: "locations", label: "Multi Location", icon: MapPin },
                       ].filter((sub) => {
@@ -12339,26 +12655,22 @@ function MedicalDashboardPage() {
                                   <tr key={dept.id} className="hover:bg-zinc-50/50">
                                     <td className="px-6 py-3 font-semibold text-zinc-800">
                                       {dept.name}
+                                      {dept.openTime && dept.closeTime && (
+                                        <span className="ml-2 text-[10px] font-semibold text-zinc-400">
+                                          {dept.openTime} – {dept.closeTime}
+                                        </span>
+                                      )}
                                     </td>
                                     <td className="px-6 py-3 text-right">
-                                      {canManageClinicConfig && (
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            if (
-                                              window.confirm(
-                                                `Delete the "${dept.name}" department?`,
-                                              )
-                                            ) {
-                                              handleDeleteDept(dept.id);
-                                            }
-                                          }}
-                                          aria-label={`Delete ${dept.name} department`}
-                                          className="text-red-500 font-bold hover:underline cursor-pointer"
-                                        >
-                                          Delete
-                                        </button>
-                                      )}
+                                      <DepartmentActions
+                                        dept={dept}
+                                        noun="department"
+                                        canManage={canManageClinicConfig}
+                                        onDelete={handleDeleteDept}
+                                        onSaved={async () =>
+                                          setDepartments(await getDepartmentsServerFn())
+                                        }
+                                      />
                                     </td>
                                   </tr>
                                 ))}
@@ -12638,19 +12950,21 @@ function MedicalDashboardPage() {
                                             <span className="text-zinc-200 text-[10px]">|</span>
                                             <button
                                               type="button"
-                                              onClick={() => {
-                                                if (
-                                                  window.confirm(
-                                                    `Delete ${doc.name}? Their weekly schedule and leaves will be removed too.`,
-                                                  )
-                                                ) {
-                                                  handleDeleteDoctor(doc.id);
-                                                }
-                                              }}
+                                              onClick={() => setDoctorToDelete(doc)}
                                               className="text-[10px] font-bold text-red-400 hover:text-red-650"
                                             >
                                               Delete
                                             </button>
+                                            <ConfirmDialog
+                                              open={doctorToDelete?.id === doc.id}
+                                              title={`Delete ${doc.name}?`}
+                                              message="Their weekly schedule and leaves will be removed too. This cannot be undone."
+                                              onCancel={() => setDoctorToDelete(null)}
+                                              onConfirm={async () => {
+                                                await handleDeleteDoctor(doc.id);
+                                                setDoctorToDelete(null);
+                                              }}
+                                            />
                                           </div>
                                         )}
                                       </div>
@@ -12697,428 +13011,6 @@ function MedicalDashboardPage() {
                             )}
                           </div>
                         )}
-                      </div>
-                    )}
-
-                    {/* ──────────────────────────────────────────────
-                    SUB-TAB: WHATSAPP WEB ALERTS
-                    ────────────────────────────────────────────── */}
-                    {settingsSubTab === "whatsapp" && (
-                      <div className="space-y-5 animate-in fade-in duration-300">
-                        {/* Header */}
-                        <div className="flex items-center gap-2">
-                          <Smartphone className="h-4 w-4 text-brand" />
-                          <h4 className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider">
-                            WhatsApp Web Alerts
-                          </h4>
-                        </div>
-
-                        {/* Database Alert Config Card */}
-                        <div className="rounded-2xl border border-zinc-200 bg-white p-5 space-y-4">
-                          <div className="flex items-center gap-2 border-b border-zinc-100 pb-2">
-                            <Smartphone className="h-4 w-4 text-brand animate-none" />
-                            <h5 className="text-xs font-bold text-zinc-800">Alert Settings</h5>
-                          </div>
-
-                          <form onSubmit={handleSaveWhatsAppConfig} className="space-y-4 text-left">
-                            <fieldset
-                              disabled={!canOperateWhatsApp}
-                              className="space-y-4 min-w-0 border-0 p-0 m-0 disabled:opacity-60"
-                            >
-                              <div className="flex items-center justify-between p-3 rounded-xl border border-zinc-150 bg-zinc-50/30">
-                                <div>
-                                  <p className="text-xs font-bold text-zinc-800">
-                                    Enable Automated Alerts
-                                  </p>
-                                  <p className="text-[10px] text-zinc-400 mt-0.5">
-                                    Send booking confirmations and updates directly to patients.
-                                  </p>
-                                </div>
-                                <label className="relative inline-flex items-center cursor-pointer select-none">
-                                  <input
-                                    type="checkbox"
-                                    checked={waConfigEnabled}
-                                    onChange={(e) => setWaConfigEnabled(e.target.checked)}
-                                    className="sr-only peer"
-                                  />
-                                  <div className="w-9 h-5 bg-zinc-250 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-zinc-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-brand"></div>
-                                </label>
-                              </div>
-
-                              <label className="block">
-                                <span className="text-[10px] font-bold text-zinc-400 uppercase pl-1">
-                                  WhatsApp Alert Mobile Number
-                                </span>
-                                <input
-                                  type="text"
-                                  placeholder="e.g. 919876543210"
-                                  value={waConfigPhone}
-                                  onChange={(e) =>
-                                    setWaConfigPhone(e.target.value.replace(/\D/g, ""))
-                                  }
-                                  className="mt-1 block w-full rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs text-zinc-800 font-semibold focus:border-brand focus:outline-none transition-all"
-                                />
-                              </label>
-
-                              {waConfigSuccess && (
-                                <div className="rounded-full bg-emerald-50 border border-emerald-100 p-2.5 text-center animate-in fade-in duration-200">
-                                  <p className="text-[10px] font-bold text-emerald-600 flex items-center justify-center gap-1 leading-none">
-                                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />{" "}
-                                    {waConfigSuccess}
-                                  </p>
-                                </div>
-                              )}
-                              {waConfigError && (
-                                <div className="rounded-full bg-red-50 border border-red-100 p-2.5 text-center animate-in fade-in duration-200">
-                                  <p className="text-[10px] font-bold text-red-600 flex items-center justify-center gap-1 leading-none">
-                                    <AlertCircle className="h-3.5 w-3.5 text-red-500" />{" "}
-                                    {waConfigError}
-                                  </p>
-                                </div>
-                              )}
-
-                              <div className="flex justify-end pt-1">
-                                <button
-                                  type="submit"
-                                  disabled={savingWaConfig}
-                                  className="rounded-full bg-zinc-950 hover:bg-zinc-850 px-5 py-2 text-xs font-semibold text-white transition-all active:scale-[0.98] cursor-pointer flex items-center gap-1.5"
-                                >
-                                  {savingWaConfig && (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  )}
-                                  Save Alert Settings
-                                </button>
-                              </div>
-                            </fieldset>
-                          </form>
-                        </div>
-
-                        {/* Connection Card */}
-                        <div className="rounded-2xl border border-zinc-200 bg-white overflow-hidden">
-                          {/* Status bar */}
-                          <div
-                            className={`h-1 w-full ${
-                              waStatus === "CONNECTED"
-                                ? "bg-emerald-500"
-                                : waStatus === "QR_READY" || waStatus === "CONNECTING"
-                                  ? "bg-amber-400 animate-pulse"
-                                  : waStatus === "ERROR"
-                                    ? "bg-red-500"
-                                    : "bg-zinc-200"
-                            }`}
-                          />
-
-                          <div className="p-5 space-y-4">
-                            {/* Status header row */}
-                            <div className="flex items-center justify-between">
-                              <div className="flex items-center gap-2.5">
-                                {waStatus === "CONNECTED" ? (
-                                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100">
-                                    <Wifi className="h-3.5 w-3.5 text-emerald-600" />
-                                  </span>
-                                ) : (
-                                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-zinc-100">
-                                    <WifiOff className="h-3.5 w-3.5 text-zinc-400" />
-                                  </span>
-                                )}
-                                <div>
-                                  <p className="text-xs font-black text-zinc-850 leading-none">
-                                    {waStatus === "CONNECTED"
-                                      ? "Connected"
-                                      : waStatus === "QR_READY"
-                                        ? "Waiting for Scan"
-                                        : waStatus === "CONNECTING"
-                                          ? "Initializing..."
-                                          : waStatus === "ERROR"
-                                            ? "Connection Error"
-                                            : "Disconnected"}
-                                  </p>
-                                  {waConnectedNumber && (
-                                    <p className="text-[10px] text-zinc-500 font-semibold mt-0.5">
-                                      +{waConnectedNumber}
-                                    </p>
-                                  )}
-                                  {!waConnectedNumber && waStatus !== "CONNECTED" && (
-                                    <p className="text-[10px] text-zinc-400 font-semibold mt-0.5">
-                                      Not linked to any device
-                                    </p>
-                                  )}
-                                </div>
-                              </div>
-
-                              <div className="flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={fetchWhatsAppStatus}
-                                  title="Refresh status"
-                                  className="h-7 w-7 rounded-full bg-zinc-100 hover:bg-zinc-200 flex items-center justify-center transition-colors cursor-pointer"
-                                >
-                                  <RefreshCw className="h-3.5 w-3.5 text-zinc-500" />
-                                </button>
-                                {waStatus !== "CONNECTED" && (
-                                  <button
-                                    type="button"
-                                    disabled={resettingWa || !canOperateWhatsApp}
-                                    onClick={handleResetWhatsAppSession}
-                                    title="Purge session lock and regenerate fresh QR"
-                                    className="rounded-full border border-zinc-200 bg-white hover:bg-zinc-50 text-zinc-700 text-[10px] font-bold px-3 py-1.5 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1 shadow-xs"
-                                  >
-                                    <RefreshCw
-                                      className={`h-3 w-3 ${resettingWa ? "animate-spin text-brand" : "text-zinc-500"}`}
-                                    />
-                                    {resettingWa ? "Resetting..." : "Reset Session"}
-                                  </button>
-                                )}
-                                {waStatus === "CONNECTED" && canOperateWhatsApp && (
-                                  <button
-                                    type="button"
-                                    onClick={handleDisconnectWhatsApp}
-                                    className="rounded-full border border-red-200 bg-red-50 hover:bg-red-100 text-red-600 text-[10px] font-bold px-3 py-1.5 transition-colors cursor-pointer"
-                                  >
-                                    Disconnect
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-
-                            {/* QR Code area — shown when not connected */}
-                            {waStatus !== "CONNECTED" && (
-                              <div className="rounded-xl bg-zinc-50 border border-zinc-150 p-4">
-                                {waQrDataUrl ? (
-                                  <div className="flex flex-col sm:flex-row items-center gap-4">
-                                    <div className="bg-white p-3 rounded-xl border border-zinc-200 shrink-0">
-                                      <img
-                                        src={waQrDataUrl}
-                                        alt="WhatsApp QR Code to scan"
-                                        className="h-36 w-36 object-contain"
-                                      />
-                                    </div>
-                                    <div className="space-y-2 text-left">
-                                      <p className="text-xs font-bold text-zinc-800">
-                                        Scan to connect WhatsApp
-                                      </p>
-                                      <ol className="text-[10px] text-zinc-500 font-semibold space-y-1.5 leading-relaxed list-decimal pl-4">
-                                        <li>Open WhatsApp on your phone</li>
-                                        <li>
-                                          Tap <strong>Settings → Linked Devices</strong>
-                                        </li>
-                                        <li>
-                                          Tap <strong>Link a Device</strong>
-                                        </li>
-                                        <li>Point your phone camera at the QR code</li>
-                                      </ol>
-                                      <p className="text-[9px] text-zinc-400 pt-1">
-                                        QR code stays live and ready. Scan anytime.
-                                      </p>
-                                      <div className="pt-1">
-                                        <button
-                                          type="button"
-                                          disabled={resettingWa || !canOperateWhatsApp}
-                                          onClick={handleResetWhatsAppSession}
-                                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-[10px] font-bold text-zinc-700 hover:bg-zinc-50 transition-colors shadow-xs cursor-pointer disabled:opacity-50"
-                                        >
-                                          <RefreshCw
-                                            className={`h-3 w-3 ${resettingWa ? "animate-spin text-brand" : "text-zinc-500"}`}
-                                          />
-                                          {resettingWa
-                                            ? "Regenerating QR..."
-                                            : "Stuck or Can't Link? Reset Session & New QR"}
-                                        </button>
-                                      </div>
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div className="flex flex-col sm:flex-row items-center justify-between gap-3 p-2">
-                                    <div className="flex items-center gap-3">
-                                      <div className="h-10 w-10 rounded-lg bg-zinc-200 animate-pulse shrink-0" />
-                                      <div className="space-y-1.5">
-                                        <div className="h-2.5 w-32 rounded-full bg-zinc-200 animate-pulse" />
-                                        <div className="h-2 w-48 rounded-full bg-zinc-200 animate-pulse" />
-                                        <p className="text-[10px] text-zinc-400 font-semibold">
-                                          {waStatus === "ERROR"
-                                            ? "WhatsApp session encountered an error. Click Reset to retry."
-                                            : waStatus === "DISCONNECTED"
-                                              ? "Preparing new WhatsApp session..."
-                                              : "Starting WhatsApp browser session..."}
-                                        </p>
-                                      </div>
-                                    </div>
-                                    <button
-                                      type="button"
-                                      disabled={resettingWa || !canOperateWhatsApp}
-                                      onClick={handleResetWhatsAppSession}
-                                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-[10px] font-bold text-zinc-700 hover:bg-zinc-50 transition-colors shadow-xs cursor-pointer disabled:opacity-50 shrink-0"
-                                    >
-                                      <RefreshCw
-                                        className={`h-3 w-3 ${resettingWa ? "animate-spin text-brand" : "text-zinc-500"}`}
-                                      />
-                                      {resettingWa
-                                        ? "Resetting..."
-                                        : "Reset Session & Generate Fresh QR"}
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-
-                            {/* Connected state: real-time info */}
-                            {waStatus === "CONNECTED" && (
-                              <div className="grid grid-cols-2 gap-3">
-                                <div className="rounded-xl bg-emerald-50 border border-emerald-100 p-3 text-center">
-                                  <p className="text-[9px] font-bold text-emerald-500 uppercase tracking-wider mb-1">
-                                    Queue Pending
-                                  </p>
-                                  <p className="text-xl font-black text-emerald-700">
-                                    {waQueueCount}
-                                  </p>
-                                </div>
-                                <div className="rounded-xl bg-zinc-50 border border-zinc-150 p-3 text-center">
-                                  <p className="text-[9px] font-bold text-zinc-400 uppercase tracking-wider mb-1">
-                                    Messages Sent
-                                  </p>
-                                  <p className="text-xl font-black text-zinc-800">
-                                    {waSentLogs.filter((l: any) => l.status === "sent").length}
-                                  </p>
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Test Broadcast — only shown when connected */}
-                        {waStatus === "CONNECTED" && (
-                          <div className="rounded-2xl border border-zinc-200 bg-white p-5 space-y-3">
-                            <div className="flex items-center gap-2">
-                              <Send className="h-3.5 w-3.5 text-brand" />
-                              <h5 className="text-xs font-bold text-zinc-800">
-                                Send Test Notification
-                              </h5>
-                            </div>
-
-                            <form onSubmit={handleSendTestWa} className="space-y-3">
-                              <fieldset
-                                disabled={!canOperateWhatsApp}
-                                className="space-y-3 min-w-0 border-0 p-0 m-0 disabled:opacity-60"
-                              >
-                                <div className="space-y-1">
-                                  <label className="text-[9px] font-bold text-zinc-400 uppercase pl-1">
-                                    Recipient Number (with country code)
-                                  </label>
-                                  <input
-                                    type="text"
-                                    placeholder="e.g. 919876543210"
-                                    value={testWaPhone}
-                                    onChange={(e) =>
-                                      setTestWaPhone(e.target.value.replace(/\D/g, ""))
-                                    }
-                                    className="w-full rounded-full border border-zinc-200 bg-zinc-50 px-4 py-2 text-xs text-zinc-800 placeholder:text-zinc-400 focus:outline-none focus:border-brand transition-all"
-                                    required
-                                  />
-                                </div>
-                                <div className="space-y-1">
-                                  <label className="text-[9px] font-bold text-zinc-400 uppercase pl-1">
-                                    Message
-                                  </label>
-                                  <textarea
-                                    placeholder="Hello! This is a test notification from BookMyTime..."
-                                    value={testWaBody}
-                                    onChange={(e) => setTestWaBody(e.target.value)}
-                                    rows={2}
-                                    className="w-full rounded-2xl border border-zinc-200 bg-zinc-50 px-4 py-2.5 text-xs text-zinc-800 focus:outline-none focus:border-brand transition-all"
-                                    required
-                                  />
-                                </div>
-                                {testWaSuccess && (
-                                  <div className="rounded-full bg-emerald-50 border border-emerald-100 px-4 py-2.5 text-center">
-                                    <p className="text-[10px] font-bold text-emerald-600 flex items-center justify-center gap-1">
-                                      <CheckCircle2 className="h-3 w-3" /> {testWaSuccess}
-                                    </p>
-                                  </div>
-                                )}
-                                {testWaError && (
-                                  <div className="rounded-full bg-red-50 border border-red-100 px-4 py-2.5 text-center">
-                                    <p className="text-[10px] font-bold text-red-600 flex items-center justify-center gap-1">
-                                      <AlertCircle className="h-3 w-3" /> {testWaError}
-                                    </p>
-                                  </div>
-                                )}
-                                <button
-                                  type="submit"
-                                  disabled={sendingTestWa}
-                                  className="w-full rounded-full bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-bold py-2.5 transition-all cursor-pointer flex items-center justify-center gap-2 disabled:bg-zinc-100 disabled:text-zinc-400"
-                                >
-                                  {sendingTestWa ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <Send className="h-3.5 w-3.5" />
-                                  )}
-                                  Queue Message
-                                </button>
-                              </fieldset>
-                            </form>
-                          </div>
-                        )}
-
-                        {/* Sent Log */}
-                        {waSentLogs.length > 0 && (
-                          <div className="space-y-2">
-                            <p className="text-[10px] font-bold text-zinc-400 uppercase tracking-wider pl-1">
-                              Recent Outbox (anti-ban throttled)
-                            </p>
-                            <div className="border border-zinc-150 rounded-2xl overflow-hidden bg-white">
-                              <div className="max-h-52 overflow-y-auto">
-                                <table className="min-w-full divide-y divide-zinc-100 text-left">
-                                  <thead className="bg-zinc-50 text-[9px] font-bold text-zinc-400 uppercase sticky top-0">
-                                    <tr>
-                                      <th className="px-4 py-2">Time</th>
-                                      <th className="px-4 py-2">Recipient</th>
-                                      <th className="px-4 py-2">Message</th>
-                                      <th className="px-4 py-2 text-right">Status</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-zinc-50 text-[10px]">
-                                    {waSentLogs.map((log: any, idx: number) => (
-                                      <tr key={idx} className="hover:bg-zinc-50/70">
-                                        <td className="px-4 py-2.5 text-zinc-400 font-semibold whitespace-nowrap">
-                                          {new Date(log.timestamp).toLocaleTimeString()}
-                                        </td>
-                                        <td className="px-4 py-2.5 font-bold text-zinc-700">
-                                          +{log.recipient}
-                                        </td>
-                                        <td className="px-4 py-2.5 text-zinc-600 max-w-[200px] truncate">
-                                          {log.message}
-                                        </td>
-                                        <td className="px-4 py-2.5 text-right">
-                                          <span
-                                            className={`inline-block rounded-full px-2 py-0.5 text-[8px] font-black border ${
-                                              log.status === "sent"
-                                                ? "bg-emerald-50 border-emerald-100 text-emerald-700"
-                                                : "bg-red-50 border-red-100 text-red-600"
-                                            }`}
-                                          >
-                                            {log.status === "sent" ? "SENT" : "FAILED"}
-                                          </span>
-                                        </td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Info note about auto-notifications */}
-                        <div className="rounded-2xl bg-blue-50/60 border border-blue-100 p-4 text-[10px] text-blue-700 font-semibold leading-relaxed space-y-1">
-                          <p className="font-black text-blue-800">
-                            Auto-Notifications enabled when connected:
-                          </p>
-                          <ul className="list-disc pl-4 space-y-0.5">
-                            <li>📅 New appointment booked (from public form or dashboard)</li>
-                            <li>✅ Appointment status changes (Confirmed, Cancelled, Completed)</li>
-                            <li>⏱️ Anti-ban throttling: 8–15 second gap between messages</li>
-                          </ul>
-                        </div>
                       </div>
                     )}
 

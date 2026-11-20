@@ -56,6 +56,27 @@ function parseDateToMs(val: any): number | null {
   return null;
 }
 
+/**
+ * Whether the first-login trial/plan pop-up may be shown to this session.
+ *
+ * Only the account owner picks and pays for a plan. Sub-locations, reception
+ * and doctor logins share the owner's subscription (their session carries the
+ * parent's subscription fields), so they never see the plan pop-up, and nobody
+ * sees it once the workspace has an active paid subscription.
+ */
+export function canShowWelcomeTrial(user: any): boolean {
+  if (!user) return false;
+  const role = String(user.role || "admin").toLowerCase();
+  if (role !== "admin") return false;
+  // Signup stores trial accounts as "Active" too, so the status alone cannot
+  // tell a trial from a paid plan. Same rule as Manage Plans: a real payment
+  // amount and a real payment method.
+  const method = String(user.paymentMethod || "").toLowerCase();
+  const hasPaid =
+    Number(user.paymentAmount) > 0 && method !== "" && method !== "none" && method !== "trial";
+  return !hasPaid;
+}
+
 export function getTrialExpiryMs(user: any): number {
   const subExpiresMs = parseDateToMs(user?.subscriptionExpiresAt);
   if (subExpiresMs && subExpiresMs > 0) {

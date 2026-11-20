@@ -98,9 +98,14 @@ describe("Weekly hours rendering (Req 3.1, 3.2)", () => {
     for (let day = 0; day < 7; day += 1) {
       expect(screen.getByTestId(`hours-row-${day}`)).toBeTruthy();
     }
-    expect((screen.getByLabelText("Monday open time") as HTMLInputElement).value).toBe("09:00");
-    expect((screen.getByLabelText("Monday close time") as HTMLInputElement).value).toBe("17:00");
+    // A stored single window (09:00-17:00) is shown split into the sessions.
+    expect((screen.getByLabelText("Monday Morning start") as HTMLSelectElement).value).toBe(
+      "09:00",
+    );
+    expect((screen.getByLabelText("Monday Evening end") as HTMLSelectElement).value).toBe("17:00");
     expect((screen.getByLabelText("Sunday closed") as HTMLInputElement).checked).toBe(true);
+    // A closed day shows no service windows.
+    expect(screen.queryByLabelText("Sunday Morning start")).toBeNull();
   });
 });
 
@@ -122,9 +127,50 @@ describe("Hour presets (Req 3.3, 3.4)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Dinner Service/i }));
 
     // Draft rows updated to the preset; stored data is untouched (no save call).
-    expect((screen.getByLabelText("Monday open time") as HTMLInputElement).value).toBe("17:00");
-    expect((screen.getByLabelText("Sunday open time") as HTMLInputElement).value).toBe("17:00");
+    expect((screen.getByLabelText("Monday Evening start") as HTMLSelectElement).value).toBe(
+      "17:00",
+    );
+    expect((screen.getByLabelText("Sunday Evening start") as HTMLSelectElement).value).toBe(
+      "17:00",
+    );
+    expect(screen.queryByLabelText("Monday Morning start")).toBeNull();
     expect(saveHours).not.toHaveBeenCalled();
+  });
+
+  it("supports split service: breakfast and dinner with the kitchen shut in between", async () => {
+    const saveHours: SaveRestaurantOperatingHours = vi.fn(async (opts) => ({
+      status: "saved" as const,
+      days: opts.data.days,
+    }));
+    render(
+      <OperatingHours
+        permission="operate"
+        fetchHours={fetchHoursOf(hoursView(storedDays(), "operate"))}
+        saveHours={saveHours}
+        fetchClosures={emptyClosures("operate")}
+      />,
+    );
+    await screen.findByTestId("operating-hours-list");
+
+    fireEvent.click(screen.getByRole("button", { name: /Breakfast 07:00/i }));
+    expect((screen.getByLabelText("Monday Morning start") as HTMLSelectElement).value).toBe(
+      "07:00",
+    );
+    expect((screen.getByLabelText("Monday Morning end") as HTMLSelectElement).value).toBe("12:00");
+    expect(screen.queryByLabelText("Monday Afternoon start")).toBeNull();
+    expect((screen.getByLabelText("Monday Evening start") as HTMLSelectElement).value).toBe(
+      "17:00",
+    );
+    expect((screen.getByLabelText("Monday Evening end") as HTMLSelectElement).value).toBe("23:00");
+
+    fireEvent.click(screen.getByRole("button", { name: /save operating hours/i }));
+    await waitFor(() => expect(saveHours).toHaveBeenCalledTimes(1));
+    const monday = (saveHours as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0].data.days[1];
+    expect(monday.sessions.morning).toEqual({ enabled: true, start: "07:00", end: "12:00" });
+    expect(monday.sessions.afternoon.enabled).toBe(false);
+    expect(monday.sessions.evening).toEqual({ enabled: true, start: "17:00", end: "23:00" });
+    expect(monday.openTime).toBe("07:00");
+    expect(monday.closeTime).toBe("23:00");
   });
 });
 
@@ -150,11 +196,13 @@ describe("Apply-to-all open days (Req 3.5)", () => {
     fireEvent.click(screen.getByRole("button", { name: /apply to all open days/i }));
 
     // Open weekday updated.
-    expect((screen.getByLabelText("Monday open time") as HTMLInputElement).value).toBe("10:00");
-    expect((screen.getByLabelText("Monday close time") as HTMLInputElement).value).toBe("20:00");
-    // Sunday stays closed and its time is not rewritten.
+    expect((screen.getByLabelText("Monday Morning start") as HTMLSelectElement).value).toBe(
+      "10:00",
+    );
+    expect((screen.getByLabelText("Monday Evening end") as HTMLSelectElement).value).toBe("20:00");
+    // Sunday stays closed and gets no service windows.
     expect((screen.getByLabelText("Sunday closed") as HTMLInputElement).checked).toBe(true);
-    expect((screen.getByLabelText("Sunday open time") as HTMLInputElement).value).toBe("09:00");
+    expect(screen.queryByLabelText("Sunday Morning start")).toBeNull();
   });
 });
 
@@ -199,8 +247,10 @@ describe("Atomic operating-hours save (Req 3.6, 3.7)", () => {
     );
     await screen.findByTestId("operating-hours-list");
 
-    // Monday close before open — an invalid open weekday.
-    fireEvent.change(screen.getByLabelText("Monday close time"), { target: { value: "08:00" } });
+    // Monday open but with every service window switched off — invalid.
+    fireEvent.click(screen.getByRole("switch", { name: "Monday Morning service" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Monday Afternoon service" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Monday Evening service" }));
     fireEvent.click(screen.getByRole("button", { name: /save operating hours/i }));
 
     expect(await screen.findByText(/Monday:/i)).toBeTruthy();
@@ -224,7 +274,13 @@ describe("View-only operating hours (Req 3.8)", () => {
     expect(screen.getByTestId("operating-hours-view-only")).toBeTruthy();
     expect(screen.queryByTestId("hours-shortcuts")).toBeNull();
     expect(screen.queryByRole("button", { name: /save operating hours/i })).toBeNull();
-    expect((screen.getByLabelText("Monday open time") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("Monday Morning start") as HTMLSelectElement).disabled).toBe(
+      true,
+    );
+    expect(
+      (screen.getByRole("switch", { name: "Monday Morning service" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
   });
 });
 

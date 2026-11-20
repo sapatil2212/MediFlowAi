@@ -134,6 +134,13 @@ export async function verifySession() {
         role: "location" as const,
         locationId: locSession.lid,
         locationName: locSession.locName,
+        locationAddress: [
+          locSession.address,
+          locSession.city,
+          [locSession.state, locSession.pincode].filter(Boolean).join(" "),
+        ]
+          .filter((part) => part && String(part).trim())
+          .join(", "),
         profession: locSession.profession || "Healthcare and medical",
       };
     }

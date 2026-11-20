@@ -22,6 +22,12 @@ import {
 import { findCatalogTemplate } from "@/lib/notify-catalog";
 import { formatTemplateDate, normalizeSlotLabel, parseWallClock } from "@/lib/notify-time";
 
+/** Parses "YYYY-MM-DD" as a LOCAL calendar day (new Date(str) is UTC and can shift a day). */
+function ymdToLocalDate(ymd: string): Date {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(ymd));
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(ymd);
+}
+
 /** The approved Meta utility template sent when a doctor's absence is cancelled. */
 const REINSTATED_TEMPLATE = findCatalogTemplate("clinic_booking_reinstated", "en_US");
 
@@ -336,7 +342,7 @@ export function DoctorCancelLeaveModal({
                   <p className="text-[11px] text-zinc-500 truncate mt-0.5">
                     {selectedDatesToCancel
                       .map((d) =>
-                        new Date(d).toLocaleDateString("en-IN", {
+                        ymdToLocalDate(d).toLocaleDateString("en-IN", {
                           day: "numeric",
                           month: "short",
                         }),
@@ -460,12 +466,15 @@ export function DoctorCancelLeaveModal({
                       <div className="divide-y divide-zinc-100 dark:divide-zinc-800 max-h-56 overflow-y-auto">
                         {scheduledLeaves.map((l) => {
                           const isChecked = selectedDatesToCancel.includes(l.leaveDate);
-                          const formattedDate = new Date(l.leaveDate).toLocaleDateString("en-IN", {
-                            weekday: "short",
-                            day: "numeric",
-                            month: "short",
-                            year: "numeric",
-                          });
+                          const formattedDate = ymdToLocalDate(l.leaveDate).toLocaleDateString(
+                            "en-IN",
+                            {
+                              weekday: "short",
+                              day: "numeric",
+                              month: "short",
+                              year: "numeric",
+                            },
+                          );
 
                           return (
                             <div

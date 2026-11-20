@@ -38,6 +38,35 @@ export const Route = createFileRoute("/login")({
   component: LoginPage,
 });
 
+const CONNECTION_ERROR_MESSAGE =
+  "We couldn't reach the server. Please check your internet connection and try again.";
+
+/**
+ * True when a sign-in failure is a connectivity problem (browser offline, the
+ * request never reached the server, or the server could not reach its database)
+ * rather than a rejected login, so it must not be shown as "Access Blocked".
+ */
+function isConnectionError(err: unknown): boolean {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return true;
+  const msg = String((err as any)?.message ?? err ?? "").toLowerCase();
+  return [
+    "failed to fetch",
+    "networkerror",
+    "network request failed",
+    "load failed",
+    "pool failed to retrieve a connection",
+    "pool timeout",
+    "econnrefused",
+    "econnreset",
+    "etimedout",
+    "enotfound",
+    "eai_again",
+    "sqlstate",
+    "connection timeout",
+    "connect timeout",
+  ].some((needle) => msg.includes(needle));
+}
+
 const carouselImages = [
   {
     url: "https://images.unsplash.com/photo-1498837167922-ddd27525d352?auto=format&fit=crop&q=80&w=1000",
@@ -315,7 +344,9 @@ function LoginPage() {
         }, 1200);
       }
     } catch (err: any) {
-      const msg = err.message || "Failed to sign in. Please verify your credentials.";
+      const msg = isConnectionError(err)
+        ? CONNECTION_ERROR_MESSAGE
+        : err.message || "Failed to sign in. Please verify your credentials.";
       setErrorMsg(msg);
     } finally {
       setLoading(false);
@@ -457,7 +488,9 @@ function LoginPage() {
                 <div className="rounded-2xl bg-red-50 border border-red-100 p-3.5 text-xs text-red-800 text-left font-medium space-y-1">
                   <div className="font-bold flex items-center gap-1.5 text-red-950">
                     <AlertCircle className="size-4 shrink-0 text-red-655" />
-                    Access Blocked
+                    {errorMsg === CONNECTION_ERROR_MESSAGE
+                      ? "Connection problem"
+                      : "Access Blocked"}
                   </div>
                   <p className="text-[11px] leading-relaxed text-red-700">
                     {errorMsg.split("bookmytime1355@gmail.com").map((part, index, arr) => (

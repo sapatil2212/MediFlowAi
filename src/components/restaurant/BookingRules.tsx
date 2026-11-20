@@ -1,8 +1,10 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // BookingRules.tsx — the `Booking Rules` Settings sub-tab (Req 4.3-4.11).
 //
-// Slot_Interval, Turn_Time, Max_Party_Size, Advance_Booking_Window and
-// Min_Lead_Time, every control bounded by `LIMITS` and every value decided by the
+// Slot_Interval (any whole number of minutes), Max_Party_Size and an optional
+// Advance_Booking_Window. Turn time is no longer configured: a booking holds its
+// table for one slot, so it is saved equal to the slot interval. Every control is
+// bounded by `LIMITS` and every value decided by the
 // same pure `validateServiceSettings` the server function runs. The save is
 // all-or-nothing with one message per offending field (Req 4.8), and under a
 // resolved `restaurant_config` permission other than `operate` the stored values
@@ -16,7 +18,7 @@ import { AlertCircle, CheckCircle2, Loader2, SlidersHorizontal } from "lucide-re
 import {
   DEFAULT_SETTINGS,
   LIMITS,
-  SLOT_INTERVALS,
+  NO_ADVANCE_LIMIT,
   validateServiceSettings,
   type FieldError,
   type RestaurantPermission,
@@ -43,7 +45,9 @@ const toForm = (s: ServiceSettings): FormState => ({
   slotInterval: String(s.slotInterval),
   turnTime: String(s.turnTime),
   maxPartySize: String(s.maxPartySize),
-  advanceBookingWindow: String(s.advanceBookingWindow),
+  // Empty = no limit.
+  advanceBookingWindow:
+    s.advanceBookingWindow === NO_ADVANCE_LIMIT ? "" : String(s.advanceBookingWindow),
   minLeadTime: String(s.minLeadTime),
   timezone: s.timezone,
 });
@@ -101,11 +105,18 @@ export function BookingRules({ permission }: BookingRulesProps) {
     setSuccess(null);
 
     // Req 4.8 — all-or-nothing, one FieldError per offending field.
+    const slotInterval = numeric(form.slotInterval);
+    if (slotInterval === null) {
+      setFieldErrors({ slotInterval: "Enter the slot interval in minutes" });
+      return;
+    }
     const result = validateServiceSettings({
-      slotInterval: numeric(form.slotInterval),
-      turnTime: numeric(form.turnTime),
+      slotInterval,
+      // A booking holds its table for exactly one slot.
+      turnTime: slotInterval,
       maxPartySize: numeric(form.maxPartySize),
-      advanceBookingWindow: numeric(form.advanceBookingWindow),
+      // Optional: left empty, guests may book any date ahead.
+      advanceBookingWindow: numeric(form.advanceBookingWindow) ?? NO_ADVANCE_LIMIT,
       minLeadTime: numeric(form.minLeadTime),
       timezone: form.timezone,
     });
@@ -151,35 +162,15 @@ export function BookingRules({ permission }: BookingRulesProps) {
       )}
 
       <div className="grid gap-3 sm:grid-cols-2">
-        <label className="block">
-          <span className={labelClass}>Slot interval (minutes)</span>
-          <select
-            value={form.slotInterval}
-            disabled={!canWrite}
-            onChange={(e) => set({ slotInterval: e.target.value })}
-            className={cn(
-              inputClass,
-              "cursor-pointer",
-              fieldErrors.slotInterval && "border-red-300",
-            )}
-          >
-            {SLOT_INTERVALS.map((v) => (
-              <option key={v} value={String(v)}>
-                {v} minutes
-              </option>
-            ))}
-          </select>
-          {fieldErrors.slotInterval && <FieldMessage message={fieldErrors.slotInterval} />}
-        </label>
-
         <NumberField
-          label={`Turn time (${LIMITS.turnTime.min}-${LIMITS.turnTime.max} minutes)`}
-          value={form.turnTime}
-          min={LIMITS.turnTime.min}
-          max={LIMITS.turnTime.max}
+          label={`Slot interval (${LIMITS.slotInterval.min}-${LIMITS.slotInterval.max} minutes)`}
+          value={form.slotInterval}
+          min={LIMITS.slotInterval.min}
+          max={LIMITS.slotInterval.max}
           disabled={!canWrite}
-          error={fieldErrors.turnTime}
-          onChange={(v) => set({ turnTime: v })}
+          error={fieldErrors.slotInterval}
+          hint="Each booking holds its table for one slot."
+          onChange={(v) => set({ slotInterval: v })}
         />
 
         <NumberField
@@ -193,15 +184,16 @@ export function BookingRules({ permission }: BookingRulesProps) {
         />
 
         <NumberField
-          label={`Advance booking window (${LIMITS.advanceBookingWindow.min}-${LIMITS.advanceBookingWindow.max} days)`}
+          label={`Advance booking window (${LIMITS.advanceBookingWindow.min}-${LIMITS.advanceBookingWindow.max} days, optional)`}
           value={form.advanceBookingWindow}
           min={LIMITS.advanceBookingWindow.min}
           max={LIMITS.advanceBookingWindow.max}
           disabled={!canWrite}
           error={fieldErrors.advanceBookingWindow}
+          placeholder="No limit"
+          hint="Leave empty to let guests book any date ahead."
           onChange={(v) => set({ advanceBookingWindow: v })}
         />
-
       </div>
 
       {formError && (
@@ -239,6 +231,8 @@ function NumberField({
   max,
   disabled,
   error,
+  hint,
+  placeholder,
   onChange,
 }: {
   label: string;
@@ -247,6 +241,8 @@ function NumberField({
   max: number;
   disabled: boolean;
   error?: string;
+  hint?: string;
+  placeholder?: string;
   onChange: (v: string) => void;
 }) {
   return (
@@ -259,10 +255,15 @@ function NumberField({
         max={max}
         value={value}
         disabled={disabled}
+        placeholder={placeholder}
         onChange={(e) => onChange(e.target.value)}
         className={cn(inputClass, error && "border-red-300")}
       />
-      {error && <FieldMessage message={error} />}
+      {error ? (
+        <FieldMessage message={error} />
+      ) : (
+        hint && <p className="mt-1 pl-1 text-[10px] font-medium text-zinc-400">{hint}</p>
+      )}
     </label>
   );
 }

@@ -5,6 +5,14 @@
  * database, authentication, React, clocks, or network adapters.
  */
 
+// Morning / Afternoon / Evening windows, shared with the clinic schedule (also pure).
+import {
+  deriveSessionsFromRange,
+  sessionsEnvelope,
+  validateDaySessions,
+  type DaySessions,
+} from "./day-sessions";
+
 // ---------------------------------------------------------------------------
 // Result and permission contracts
 // ---------------------------------------------------------------------------
@@ -456,6 +464,12 @@ export interface DayHours {
   openTime: string;
   closeTime: string;
   isClosed: boolean;
+  /**
+   * Morning / Afternoon / Evening service windows (e.g. 07:00-12:00 and
+   * 17:00-23:00). When set, openTime/closeTime hold the earliest start and the
+   * latest end; when absent the day is one open -> close window.
+   */
+  sessions?: DaySessions | null;
 }
 
 export interface HoursPreset {
@@ -520,10 +534,48 @@ export const HOURS_PRESETS: readonly HoursPreset[] = [
     name: "Dinner Service 17:00–23:00",
     days: Array.from({ length: 7 }, (_, day) => presetDay(day, "17:00", "23:00")),
   },
+  {
+    name: "Breakfast 07:00–12:00 & Dinner 17:00–23:00",
+    days: Array.from({ length: 7 }, (_, day) => ({
+      ...presetDay(day, "07:00", "23:00"),
+      sessions: {
+        morning: { enabled: true, start: "07:00", end: "12:00" },
+        afternoon: { enabled: false, start: "12:00", end: "16:00" },
+        evening: { enabled: true, start: "17:00", end: "23:00" },
+      },
+    })),
+  },
 ] as const;
 
 function cloneDayHours(day: DayHours): DayHours {
-  return { ...day };
+  if (!day.sessions) return { ...day };
+  return {
+    ...day,
+    sessions: {
+      morning: { ...day.sessions.morning },
+      afternoon: { ...day.sessions.afternoon },
+      evening: { ...day.sessions.evening },
+    },
+  };
+}
+
+/**
+ * The sessions shown for a day: the saved ones, or the single open -> close
+ * window split into Morning / Afternoon / Evening.
+ */
+export function daySessionsOf(day: DayHours): DaySessions {
+  return day.sessions ?? deriveSessionsFromRange(day.openTime, day.closeTime);
+}
+
+/**
+ * A day with its sessions set; openTime/closeTime follow as the earliest start
+ * and latest end so every single-window reader still sees sensible hours.
+ */
+export function withDaySessions(day: DayHours, sessions: DaySessions): DayHours {
+  const env = sessionsEnvelope(sessions);
+  return env
+    ? { ...day, sessions, openTime: env.startTime, closeTime: env.endTime }
+    : { ...day, sessions };
 }
 
 function parseStrictClock(value: unknown): number | null {
@@ -661,6 +713,36 @@ export function validateRestaurantOperatingHours(input: unknown): Result<DayHour
       continue;
     }
 
+    // Split service: the session windows decide, and the open/close pair is
+    // rewritten as their earliest start and latest end.
+    if (raw.sessions != null) {
+      const checked = validateDaySessions(raw.sessions);
+      if (!checked.ok) {
+        if (!raw.isClosed) {
+          errors.push(weekdayError(day, checked.error));
+          continue;
+        }
+        // A closed day keeps no unusable sessions; it simply stays closed.
+        days.push({
+          dayOfWeek: day,
+          openTime: "00:00",
+          closeTime: "00:00",
+          isClosed: true,
+          sessions: null,
+        });
+        continue;
+      }
+      const env = sessionsEnvelope(checked.sessions)!;
+      days.push({
+        dayOfWeek: day,
+        openTime: env.startTime,
+        closeTime: env.endTime,
+        isClosed: raw.isClosed,
+        sessions: checked.sessions,
+      });
+      continue;
+    }
+
     const open = parseStrictClock(raw.openTime);
     const close = parseStrictClock(raw.closeTime);
     if (!raw.isClosed && (open === null || close === null || close <= open)) {
@@ -673,6 +755,8 @@ export function validateRestaurantOperatingHours(input: unknown): Result<DayHour
       openTime: open === null ? "00:00" : (raw.openTime as string),
       closeTime: close === null ? "00:00" : (raw.closeTime as string),
       isClosed: raw.isClosed,
+      // An explicit null means "one window again": clear any saved sessions.
+      ...(raw.sessions === null ? { sessions: null } : {}),
     });
   }
 
@@ -689,6 +773,12 @@ export function applyHoursPreset(_days: readonly DayHours[], preset: HoursPreset
   return preset.days.map(cloneDayHours);
 }
 
+/** A day as one open -> close window (sessions explicitly cleared when it had some). */
+function withoutSessions(day: DayHours): DayHours {
+  if (day.sessions === undefined) return day;
+  return { ...day, sessions: null };
+}
+
 /** Changes only open draft rows; an invalid pair returns an unchanged defensive copy. */
 export function applyHoursToOpenDays(
   days: readonly DayHours[],
@@ -699,7 +789,7 @@ export function applyHoursToOpenDays(
   return days.map((day) =>
     !pair.ok || day.isClosed
       ? cloneDayHours(day)
-      : { ...day, openTime: pair.value.openTime, closeTime: pair.value.closeTime },
+      : withoutSessions({ ...day, openTime: pair.value.openTime, closeTime: pair.value.closeTime }),
   );
 }
 

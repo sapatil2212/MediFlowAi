@@ -28,6 +28,7 @@ import {
   Coffee,
   Copy,
   Loader2,
+  MapPin,
   MinusCircle,
   Moon,
   Plus,
@@ -37,7 +38,8 @@ import {
   Sunrise,
   X,
 } from "lucide-react";
-import { getDoctorScheduleServerFn, saveDoctorScheduleServerFn } from "@/lib/auth";
+import { getDoctorBranchSchedulesServerFn, saveDoctorScheduleServerFn } from "@/lib/auth";
+import { MAIN_BRANCH_NAME, lockedSessions, usageFromRows } from "@/lib/doctor-branch-rules";
 import { FloatingMenu } from "@/components/ui/floating-menu";
 import { normalizeBreaks, totalBreakMinutes, type BreakSlot } from "@/lib/doctor-schedule-breaks";
 import {
@@ -66,6 +68,7 @@ import {
   setEnabledDays,
   setSession,
   setSlotDuration,
+  stripLockedSessions,
   suggestBreak,
   summarizeDay,
   templateFromDays,
@@ -75,6 +78,7 @@ import {
   updateSessionWindow,
   validateEditorDays,
   type EditorDay,
+  type SessionLocks,
 } from "@/lib/schedule-editor-model";
 
 export interface WeeklyScheduleEditorProps {
@@ -85,6 +89,12 @@ export interface WeeklyScheduleEditorProps {
   backLabel?: string;
   /** Dashboard toast hook; the editor also shows its own inline messages. */
   onNotify?: (type: "success" | "error", message: string) => void;
+}
+
+interface BranchSchedules {
+  locations: { id: string; name: string; city: string }[];
+  main: any[];
+  byLocation: Record<string, any[]>;
 }
 
 const SESSION_ICONS: Record<SessionKey, React.ElementType> = {
@@ -184,6 +194,7 @@ function SessionTile({
   slotDuration,
   onChange,
   compact = false,
+  lockedBy,
 }: {
   sessionKey: SessionKey;
   window: SessionWindow;
@@ -191,6 +202,8 @@ function SessionTile({
   slotDuration: number;
   onChange: (patch: Partial<SessionWindow>) => void;
   compact?: boolean;
+  /** Branch that already holds this session on this day; the tile is disabled. */
+  lockedBy?: string;
 }) {
   const band = SESSION_BANDS[sessionKey];
   const Icon = SESSION_ICONS[sessionKey];
@@ -204,10 +217,13 @@ function SessionTile({
   return (
     <div
       className={`rounded-xl border p-2.5 transition-colors ${
-        win.enabled
-          ? "border-brand/25 bg-white shadow-xs"
-          : "border-dashed border-zinc-200 bg-zinc-50/70"
+        lockedBy
+          ? "border-dashed border-zinc-200 bg-zinc-100/80 opacity-70"
+          : win.enabled
+            ? "border-brand/25 bg-white shadow-xs"
+            : "border-dashed border-zinc-200 bg-zinc-50/70"
       }`}
+      title={lockedBy ? `Already scheduled at ${lockedBy}` : undefined}
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -233,14 +249,22 @@ function SessionTile({
             )}
           </div>
         </div>
-        <Switch
-          checked={win.enabled}
-          onChange={(enabled) => onChange({ enabled })}
-          label={`${band.label} session`}
-        />
+        <div className={lockedBy ? "pointer-events-none opacity-50" : undefined}>
+          <Switch
+            checked={win.enabled && !lockedBy}
+            onChange={(enabled) => {
+              if (!lockedBy) onChange({ enabled });
+            }}
+            label={`${band.label} session${lockedBy ? ` (taken at ${lockedBy})` : ""}`}
+          />
+        </div>
       </div>
 
-      {win.enabled ? (
+      {lockedBy ? (
+        <p className="mt-2 flex items-start gap-1 text-[9px] font-bold text-zinc-500">
+          <MapPin className="h-2.5 w-2.5 mt-px shrink-0" /> Doctor is at {lockedBy}
+        </p>
+      ) : win.enabled ? (
         <>
           <div className="mt-2 flex items-center gap-1">
             <TimeSelect
@@ -468,11 +492,13 @@ function DayCard({
   days,
   error,
   setDays,
+  locks,
 }: {
   day: EditorDay;
   days: EditorDay[];
   error?: string;
   setDays: React.Dispatch<React.SetStateAction<EditorDay[]>>;
+  locks?: SessionLocks;
 }) {
   const [copyOpen, setCopyOpen] = useState(false);
   const d = day.dayOfWeek;
@@ -557,6 +583,7 @@ function DayCard({
             window={day.sessions[key]}
             slotCount={summary.bySession[key]}
             slotDuration={day.slotDuration}
+            lockedBy={locks?.[d]?.[key]}
             onChange={(patch) => setDays((prev) => setSession(prev, d, key, patch))}
           />
         ))}
@@ -606,7 +633,11 @@ export function WeeklyScheduleEditor({
   backLabel = "Back",
   onNotify,
 }: WeeklyScheduleEditorProps) {
-  const [days, setDays] = useState<EditorDay[]>(() => editorDaysFromRows([]));
+  const [days, setDaysRaw] = useState<EditorDay[]>(() => editorDaysFromRows([]));
+  // Hours of this doctor at every branch, and the branch being edited
+  // (null = the main branch).
+  const [branch, setBranch] = useState<BranchSchedules | null>(null);
+  const [activeLoc, setActiveLoc] = useState<string | null>(null);
   const [baseline, setBaseline] = useState<EditorDay[] | null>(null);
   const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
   const [loadError, setLoadError] = useState("");
@@ -629,14 +660,11 @@ export function WeeklyScheduleEditor({
     setLoadError("");
     setSavedMsg("");
     setSaveError("");
-    getDoctorScheduleServerFn({ data: member.id })
-      .then((rows: any[]) => {
+    getDoctorBranchSchedulesServerFn({ data: member.id })
+      .then((res: BranchSchedules) => {
         if (cancelled) return;
-        const loaded = editorDaysFromRows(rows as any);
-        setDays(loaded);
-        setBaseline(loaded);
-        setTemplate(templateFromDays(loaded));
-        setLoadState("ready");
+        setBranch(res);
+        setActiveLoc((prev) => (prev && res.locations.some((l) => l.id === prev) ? prev : null));
       })
       .catch((e: any) => {
         if (cancelled) return;
@@ -650,6 +678,17 @@ export function WeeklyScheduleEditor({
     };
   }, [member.id, reloadToken]);
 
+  // Show the hours of the selected branch.
+  useEffect(() => {
+    if (!branch) return;
+    const rows = activeLoc ? (branch.byLocation[activeLoc] ?? []) : branch.main;
+    const loaded = editorDaysFromRows(rows as any);
+    setDaysRaw(loaded);
+    setBaseline(loaded);
+    setTemplate(templateFromDays(loaded));
+    setLoadState("ready");
+  }, [branch, activeLoc]);
+
   useEffect(
     () => () => {
       if (closeTimer.current) clearTimeout(closeTimer.current);
@@ -657,11 +696,53 @@ export function WeeklyScheduleEditor({
     [],
   );
 
+  // Sessions this doctor already holds at the OTHER branches. They are shown
+  // switched off and cannot be turned on here.
+  const locks: SessionLocks = useMemo(() => {
+    if (!branch) return {};
+    return lockedSessions(
+      [
+        usageFromRows(null, MAIN_BRANCH_NAME, branch.main),
+        ...branch.locations.map((l) => usageFromRows(l.id, l.name, branch.byLocation[l.id] ?? [])),
+      ],
+      activeLoc,
+    );
+  }, [branch, activeLoc]);
+
+  // Every edit goes through here so a locked session can never be switched on
+  // (presets, "apply to all days" and copy-hours included).
+  const setDays: React.Dispatch<React.SetStateAction<EditorDay[]>> = useCallback(
+    (update) => {
+      setDaysRaw((prev) => {
+        const next = typeof update === "function" ? update(prev) : update;
+        return stripLockedSessions(next, locks);
+      });
+    },
+    [locks],
+  );
+
+  const activeLocName = activeLoc
+    ? (branch?.locations.find((l) => l.id === activeLoc)?.name ?? "")
+    : MAIN_BRANCH_NAME;
+
+  const hasBranches = (branch?.locations.length ?? 0) > 0;
   const errors = useMemo(() => validateEditorDays(days), [days]);
   const enabledDays = days.filter((d) => d.enabled);
   const weeklySlots = enabledDays.reduce((sum, d) => sum + summarizeDay(d).total, 0);
   const dirty = baseline !== null && isScheduleDirty(days, baseline);
   const errorCount = Object.keys(errors).length;
+
+  useEffect(() => {
+    if (dirty) setSavedMsg("");
+  }, [dirty]);
+
+  const switchBranch = (next: string | null) => {
+    if (next === activeLoc) return;
+    if (dirty && !window.confirm("Discard your unsaved schedule changes for this branch?")) return;
+    setSavedMsg("");
+    setSaveError("");
+    setActiveLoc(next);
+  };
 
   const requestClose = useCallback(() => {
     if (dirty && !savedMsg && typeof window !== "undefined") {
@@ -687,14 +768,28 @@ export function WeeklyScheduleEditor({
     }
     setSaving(true);
     try {
+      const payload = toSavePayload(days);
       const res: any = await saveDoctorScheduleServerFn({
-        data: { doctorId: member.id, schedules: toSavePayload(days) },
+        data: { doctorId: member.id, locationId: activeLoc, schedules: payload },
       });
       if (res?.success) {
         setBaseline(days);
-        setSavedMsg("Weekly availability saved successfully!");
+        setSavedMsg(
+          hasBranches
+            ? `Weekly availability saved for ${activeLocName}!`
+            : "Weekly availability saved successfully!",
+        );
         notifyRef.current?.("success", "Weekly availability saved");
-        closeTimer.current = setTimeout(onClose, SAVED_CLOSE_DELAY_MS);
+        // Keep the other branches' locks in step with what was just saved.
+        setBranch((prev) =>
+          prev
+            ? activeLoc
+              ? { ...prev, byLocation: { ...prev.byLocation, [activeLoc]: payload } }
+              : { ...prev, main: payload }
+            : prev,
+        );
+        // With several branches the owner usually continues with the next one.
+        if (!hasBranches) closeTimer.current = setTimeout(onClose, SAVED_CLOSE_DELAY_MS);
       } else {
         throw new Error("Failed to save schedule");
       }
@@ -728,6 +823,12 @@ export function WeeklyScheduleEditor({
           </h4>
           <p className="text-[10px] text-zinc-400 mt-0.5 pl-8">
             Configure working hours for <strong className="text-zinc-600">{member.name}</strong>
+            {hasBranches && (
+              <>
+                {" "}
+                at <strong className="text-zinc-600">{activeLocName}</strong>
+              </>
+            )}
           </p>
         </div>
         <button
@@ -783,6 +884,44 @@ export function WeeklyScheduleEditor({
 
       {loadState === "ready" && (
         <>
+          {/* Branch selector: a doctor has separate hours at each branch */}
+          {hasBranches && (
+            <div className="bg-white rounded-xl border border-zinc-150 p-3.5 space-y-2">
+              <p className="text-[9px] font-bold text-zinc-400 uppercase tracking-wider">
+                Branch — hours are set separately for each location
+              </p>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { id: null as string | null, name: MAIN_BRANCH_NAME, city: "" },
+                  ...branch!.locations,
+                ].map((opt) => {
+                  const selected = activeLoc === opt.id;
+                  return (
+                    <button
+                      key={opt.id ?? "main"}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => switchBranch(opt.id)}
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10px] font-bold transition-all cursor-pointer ${
+                        selected
+                          ? "bg-black text-white border-zinc-800"
+                          : "bg-zinc-50 border-zinc-200 text-zinc-600 hover:border-zinc-800/40"
+                      }`}
+                    >
+                      <MapPin className="h-3 w-3" />
+                      {opt.name}
+                      {opt.city ? ` — ${opt.city}` : ""}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[10px] text-zinc-400">
+                A session that is on at one branch is switched off at the others: the doctor cannot
+                be at two places at the same time.
+              </p>
+            </div>
+          )}
+
           {/* Quick presets + same hours for every active day */}
           <div className="bg-white rounded-xl border border-zinc-150 p-3.5 space-y-3">
             <p className="text-[9px] font-bold text-zinc-400 uppercase tracking-wider">
@@ -936,6 +1075,7 @@ export function WeeklyScheduleEditor({
                 days={days}
                 error={errors[d.dayOfWeek]}
                 setDays={setDays}
+                locks={locks}
               />
             ))}
             {enabledDays.length === 0 && (

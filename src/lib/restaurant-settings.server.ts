@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { PoolConnection } from "mariadb";
 
 import { execute, query, queryOne, withTransaction } from "./db";
+import { parseSessionsColumn } from "./day-sessions";
 import {
   DEFAULT_DINING_AREA_NAME,
   EFFECTIVE_MAIN_AREA_ID,
@@ -375,6 +376,7 @@ function mapHours(row: DatabaseRow): StoredRestaurantHours {
     openTime: text(row.openTime),
     closeTime: text(row.closeTime),
     isClosed: bool(row.isClosed),
+    ...(row.sessions != null ? { sessions: parseSessionsColumn(row.sessions) } : {}),
   };
 }
 
@@ -540,7 +542,16 @@ const PROFILE_COLUMNS = `
   id, tenantId, clinicName, clinicianName, phone, practiceSize, email,
   contactNo, whatsappNo, landlineNo, address, services, shortDescription`;
 
-const HOURS_COLUMNS = "id, tenantId, dayOfWeek, openTime, closeTime, isClosed";
+/**
+ * UNION ALL arms over User / SubUser / Location must agree on collation (the
+ * tables were created with different ones), so each arm converts its columns.
+ */
+const UNION_ID = "CONVERT(id USING utf8mb4) COLLATE utf8mb4_unicode_ci AS id";
+function unionType(type: string): string {
+  return `CONVERT('${type}' USING utf8mb4) COLLATE utf8mb4_unicode_ci AS accountType`;
+}
+
+const HOURS_COLUMNS = "id, tenantId, dayOfWeek, openTime, closeTime, isClosed, sessions";
 
 const VERIFICATION_COLUMNS = `
   verification.id, account.tenantId, verification.accountType,
@@ -567,6 +578,28 @@ export class RestaurantSettingsRepository {
       [tenantId],
     );
     return row ? mapProfile(row) : null;
+  }
+
+  /**
+   * The details the owner entered at signup (business name, owner name, phone,
+   * team size, email). Restaurant signup stores them only on the owner `User`
+   * row, so the Profile tab uses them until a profile is saved.
+   */
+  async getOwnerOnboardingProfile(tenantId: string): Promise<Partial<RestaurantProfile> | null> {
+    const row = await this.runner.queryOne<any>(
+      `SELECT name, email, phone, clinicName, practiceSize FROM User
+        WHERE tenantId = ? ORDER BY createdAt ASC LIMIT 1`,
+      [tenantId],
+    );
+    if (!row) return null;
+    return {
+      restaurantName: text(row.clinicName),
+      ownerOrManagerName: text(row.name),
+      accountPhone: text(row.phone),
+      teamSize: text(row.practiceSize),
+      publicEmail: text(row.email),
+      contactNumber: text(row.phone),
+    };
   }
 
   async saveTenantProfile(
@@ -685,6 +718,14 @@ export class RestaurantSettingsRepository {
             day.isClosed ? 1 : 0,
           ],
         );
+        // Session windows are written only when the editor sent them, so a
+        // caller that knows nothing about sessions never clears them.
+        if (day.sessions !== undefined) {
+          await repository.runner.execute(
+            "UPDATE RestaurantHours SET sessions = ? WHERE tenantId = ? AND dayOfWeek = ?",
+            [day.sessions ? JSON.stringify(day.sessions) : null, tenantId, day.dayOfWeek],
+          );
+        }
       }
     });
   }
@@ -1621,11 +1662,11 @@ export class RestaurantSettingsRepository {
     const normalised = email.trim().toLowerCase();
     const row = await this.runner.queryOne<{ found: unknown }>(
       `SELECT 1 AS found FROM (
-         SELECT id, 'user' AS accountType FROM User WHERE LOWER(email) = ?
+         SELECT ${UNION_ID}, ${unionType("user")} FROM User WHERE LOWER(email) = ?
          UNION ALL
-         SELECT id, 'sub_user' AS accountType FROM SubUser WHERE LOWER(email) = ?
+         SELECT ${UNION_ID}, ${unionType("sub_user")} FROM SubUser WHERE LOWER(email) = ?
          UNION ALL
-         SELECT id, 'location' AS accountType FROM Location WHERE LOWER(email) = ?
+         SELECT ${UNION_ID}, ${unionType("location")} FROM Location WHERE LOWER(email) = ?
        ) AS accounts
        WHERE NOT (accounts.accountType = ? AND accounts.id = ?)
        LIMIT 1`,
@@ -1635,15 +1676,15 @@ export class RestaurantSettingsRepository {
   }
 
   /**
-   * Tenant-scoped, case-insensitive email uniqueness across every account table
-   * (`User`, `SubUser`, `Location`) for the requesting tenant, optionally
-   * excluding one account id (the row being edited). Returns true when no other
-   * account within the tenant already holds the address. Mirrors the
-   * cross-account availability adapter but constrains every union arm to the
-   * tenant so branch/SubUser lifecycle checks never leak across tenants.
+   * Case-insensitive login-email uniqueness for a new or edited branch / team
+   * member, across EVERY account table (`User`, `SubUser`, `Location`) of
+   * every workspace, optionally excluding one account id (the row being
+   * edited). Login resolves an email across all workspaces, so a duplicate in
+   * another workspace would make one of the two accounts unable to sign in.
+   * `tenantId` is kept for the callers' signature; it no longer narrows the check.
    */
   async checkTenantAccountEmailUnique(
-    tenantId: string,
+    _tenantId: string,
     email: string,
     excludeId?: string,
   ): Promise<boolean> {
@@ -1651,15 +1692,15 @@ export class RestaurantSettingsRepository {
     const excluded = (excludeId ?? "").trim();
     const row = await this.runner.queryOne<{ found: unknown }>(
       `SELECT 1 AS found FROM (
-         SELECT id FROM User WHERE tenantId = ? AND LOWER(email) = ?
+         SELECT ${UNION_ID} FROM User WHERE LOWER(TRIM(email)) = ?
          UNION ALL
-         SELECT id FROM SubUser WHERE tenantId = ? AND LOWER(email) = ?
+         SELECT ${UNION_ID} FROM SubUser WHERE LOWER(TRIM(email)) = ?
          UNION ALL
-         SELECT id FROM Location WHERE tenantId = ? AND LOWER(email) = ?
+         SELECT ${UNION_ID} FROM Location WHERE LOWER(TRIM(email)) = ?
        ) AS accounts
        WHERE accounts.id <> ?
        LIMIT 1`,
-      [tenantId, normalised, tenantId, normalised, tenantId, normalised, excluded],
+      [normalised, normalised, normalised, excluded],
     );
     return row == null;
   }
@@ -2058,6 +2099,8 @@ export const restaurantSettingsRepository = createRestaurantSettingsRepository()
 
 export const getTenantProfile = (tenantId: string) =>
   restaurantSettingsRepository.getTenantProfile(tenantId);
+export const getOwnerOnboardingProfile = (tenantId: string) =>
+  restaurantSettingsRepository.getOwnerOnboardingProfile(tenantId);
 export const saveTenantProfile = (tenantId: string, profile: RestaurantProfile) =>
   restaurantSettingsRepository.saveTenantProfile(tenantId, profile);
 export const saveRestaurantProfile = (tenantId: string, profile: RestaurantProfile) =>
