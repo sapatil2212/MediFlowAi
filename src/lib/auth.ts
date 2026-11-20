@@ -7,6 +7,8 @@ import { PROFESSION_RESTAURANT, DEFAULT_SETTINGS } from "./restaurant-availabili
 import { DEFAULT_PROFESSION, generateTenantId } from "./tenant-provisioning";
 import { normalizeBreaks, parseBreaksColumn, parseTimeToMinutes } from "./doctor-schedule-breaks";
 import { findBranchConflict } from "./doctor-branch-rules";
+import { cleanAndExtractJson } from "./ai-json";
+import { geminiGenerate, geminiUserMessage, hasGeminiKey } from "./gemini";
 import { loadDoctorBranchUsage, resolveScheduleSource } from "./doctor-location-schedule";
 import {
   MAX_SLOT_MINUTES,
@@ -171,14 +173,6 @@ function generateOtp(): string {
 function generateId(): string {
   return crypto.randomUUID();
 }
-
-export const AI_FALLBACK_MODELS = [
-  "google/gemini-2.5-flash",
-  "google/gemini-2.0-flash-001",
-  "google/gemini-2.0-flash-lite-preview-02-05:free",
-  "meta-llama/llama-3.3-70b-instruct:free",
-  "openrouter/free",
-];
 
 // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // 1. Check Email Server Function
@@ -3078,7 +3072,6 @@ export const generateDoctorLeaveWaMessageServerFn = createServerFn({ method: "PO
     const user = await verifySession();
     if (!user) throw new Error("Unauthorized");
 
-    const apiKey = process.env.OPENROUTER_API_KEY;
     const formattedDates = data.leaveDates
       .map((d) => {
         try {
@@ -3110,34 +3103,18 @@ Requirements:
 7. Keep length between 70 to 120 words. Concise, respectful, highly professional.
 8. Output ONLY the message text. Do not wrap in markdown quotes or code fences.`;
 
-    if (apiKey) {
-      for (const model of AI_FALLBACK_MODELS) {
-        try {
-          const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              "Content-Type": "application/json",
-              "HTTP-Referer": "http://localhost:8080",
-              "X-Title": "HealthSync AI",
-            },
-            body: JSON.stringify({
-              model,
-              messages: [{ role: "system", content: systemPrompt }],
-              max_tokens: 350,
-              temperature: 0.6,
-            }),
-          });
-          if (response.ok) {
-            const jsonRes = await response.json();
-            const text = jsonRes.choices?.[0]?.message?.content?.trim();
-            if (text) {
-              return { success: true, message: text, source: "ai", model };
-            }
-          }
-        } catch (err: any) {
-          console.warn(`[AI Leave WA] Model ${model} error:`, err?.message);
-        }
+    if (hasGeminiKey()) {
+      try {
+        const { text, model } = await geminiGenerate({
+          system: systemPrompt,
+          prompt: "Write the WhatsApp message now.",
+          maxOutputTokens: 600,
+          temperature: 0.6,
+          tag: "AI Leave WA",
+        });
+        if (text) return { success: true, message: text, source: "ai", model };
+      } catch (err: any) {
+        console.warn("[AI Leave WA] Gemini failed, using the template:", err?.message);
       }
     }
 
@@ -3379,8 +3356,7 @@ export const generateDoctorLeaveReinstatementWaMessageServerFn = createServerFn(
 
     const fallback = `Hello *{{patient_name}}*,\n\nGood news! We are pleased to inform you that *Dr. ${data.doctorName}* at *${data.clinicName || "our clinic"}* has resumed availability and will be consulting as scheduled on *{{appointment_date}}*.\n\nYour scheduled appointment at *{{appointment_time}}* has been *reinstated and confirmed*. You do not need to reschedule, and your slot is reserved for you.\n\nWe look forward to seeing you. If you have any questions, feel free to reply directly to this WhatsApp message.\n\nWarm regards,\n*${data.clinicName || "Clinic Care Team"}*`;
 
-    const apiKey = process.env.OPENROUTER_API_KEY || process.env.GEMINI_API_KEY;
-    if (apiKey) {
+    if (hasGeminiKey()) {
       const prompt = `You are a medical clinic communications assistant writing a WhatsApp message for patients.
 Dr. ${data.doctorName} at ${data.clinicName || "our clinic"} was previously on leave on ${formattedDates}, but that leave has now been CANCELED and the doctor has resumed clinic consultations.
 Write a warm, reassuring WhatsApp notification letting the patient know their original scheduled appointment is REINSTATED and CONFIRMED.
@@ -3396,33 +3372,16 @@ Requirements:
 6. Keep length between 60 to 100 words. Concise, clear, professional.
 7. Output ONLY the message text.`;
 
-      for (const model of AI_FALLBACK_MODELS) {
-        try {
-          const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              "Content-Type": "application/json",
-              "HTTP-Referer": "http://localhost:8080",
-              "X-Title": "HealthSync AI",
-            },
-            body: JSON.stringify({
-              model,
-              messages: [{ role: "user", content: prompt }],
-              temperature: 0.3,
-              max_tokens: 350,
-            }),
-          });
-          if (response.ok) {
-            const jsonRes = await response.json();
-            const text = jsonRes.choices?.[0]?.message?.content?.trim();
-            if (text) {
-              return { success: true, message: text, source: "ai", model };
-            }
-          }
-        } catch (err: any) {
-          console.warn(`[AI Reinstatement WA] Model ${model} error:`, err?.message);
-        }
+      try {
+        const { text, model } = await geminiGenerate({
+          prompt,
+          maxOutputTokens: 600,
+          temperature: 0.3,
+          tag: "AI Reinstatement WA",
+        });
+        if (text) return { success: true, message: text, source: "ai", model };
+      } catch (err: any) {
+        console.warn("[AI Reinstatement WA] Gemini failed, using the template:", err?.message);
       }
     }
 
@@ -4507,11 +4466,6 @@ export const generateSoapNoteServerFn = createServerFn({ method: "POST" })
     if (!user) throw new Error("Unauthorized");
     assertCanPerform(user.role, "clinical_records");
 
-    const apiKey = process.env.OPENROUTER_API_KEY;
-    if (!apiKey) {
-      throw new Error("OpenRouter API key is not configured in .env file.");
-    }
-
     const specialtyPrompt = `You are an expert AI clinical scribe. Synthesize the following doctor-patient encounter transcript into a professional, structured SOAP note for the specialty "${data.specialty}" in the language "${data.language}".
 Provide the response in raw JSON format with the following keys:
 - subjective: A detailed subjective description of the patient's narrative, chief complaint, history of present illness (HPI), etc.
@@ -4525,41 +4479,14 @@ Transcript:
 "${data.transcript}"`;
 
     try {
-      const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": "http://localhost:8080",
-          "X-Title": "HealthSync AI",
-        },
-        body: JSON.stringify({
-          model: "google/gemini-2.5-flash",
-          messages: [
-            {
-              role: "system",
-              content:
-                "You are an accurate, secure clinical note generator. You output only clean JSON.",
-            },
-            { role: "user", content: specialtyPrompt },
-          ],
-          response_format: { type: "json_object" },
-        }),
+      const { text } = await geminiGenerate({
+        system: "You are an accurate, secure clinical note generator. You output only clean JSON.",
+        prompt: specialtyPrompt,
+        json: true,
+        maxOutputTokens: 4096,
+        tag: "AI Scribe",
       });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("OpenRouter API error:", errorText);
-        throw new Error(`OpenRouter API error: ${response.statusText}`);
-      }
-
-      const resJson = await response.json();
-      const content = resJson.choices?.[0]?.message?.content;
-      if (!content) {
-        throw new Error("Empty response from AI scribe model.");
-      }
-
-      const soapNote = JSON.parse(content.trim());
+      const soapNote = cleanAndExtractJson(text);
       return {
         success: true,
         subjective: soapNote.subjective || "",
@@ -4568,8 +4495,8 @@ Transcript:
         plan: soapNote.plan || "",
       };
     } catch (e: any) {
-      console.error("Failed to generate SOAP note via OpenRouter:", e);
-      throw new Error(e.message || "Failed to generate SOAP note.");
+      console.error("Failed to generate SOAP note via Gemini:", e?.message);
+      throw new Error(geminiUserMessage(e, "Could not generate the SOAP note. Please try again."));
     }
   });
 
@@ -4635,11 +4562,6 @@ export const generatePrescriptionServerFn = createServerFn({ method: "POST" })
     if (!user) throw new Error("Unauthorized");
     assertCanPerform(user.role, "clinical_records");
 
-    const apiKey = process.env.OPENROUTER_API_KEY;
-    if (!apiKey) {
-      throw new Error("OpenRouter API key is not configured in .env file.");
-    }
-
     const prompt = `You are a medical AI assistant. Your task is to extract and generate a structured medical prescription from the following doctor's voice prescription instructions.
 
 CRITICAL INSTRUCTION:
@@ -4666,64 +4588,26 @@ Voice Instructions:
 "${data.transcript}"`;
 
     try {
-      const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": "http://localhost:8080",
-          "X-Title": "HealthSync AI",
-        },
-        body: JSON.stringify({
-          model: "google/gemini-2.5-flash",
-          messages: [
-            { role: "system", content: "You output only clean JSON." },
-            { role: "user", content: prompt },
-          ],
-          response_format: { type: "json_object" },
-          max_tokens: 1500,
-        }),
+      const { text } = await geminiGenerate({
+        system: "You output only clean JSON.",
+        prompt,
+        json: true,
+        maxOutputTokens: 3072,
+        tag: "Voice Prescription",
       });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error("OpenRouter API error in Prescription Generation:", errorText);
-        throw new Error(`OpenRouter API error: ${response.statusText}`);
-      }
-
-      const resJson = await response.json();
-      const content = resJson.choices?.[0]?.message?.content;
-      if (!content) {
-        throw new Error("Empty response from prescription model.");
-      }
-
-      const prescription = JSON.parse(content.trim());
+      const prescription = cleanAndExtractJson(text);
       return {
         success: true,
         medications: prescription.medications || [],
         notes: prescription.notes || "",
       };
     } catch (e: any) {
-      console.error("Failed to generate prescription via OpenRouter:", e);
-      throw new Error(e.message || "Failed to generate prescription.");
+      console.error("Failed to generate prescription via Gemini:", e?.message);
+      throw new Error(
+        geminiUserMessage(e, "Could not generate the prescription. Please try again."),
+      );
     }
   });
-
-function cleanAndExtractJson(content: string): any {
-  let cleaned = String(content || "").trim();
-  if (cleaned.startsWith("```")) {
-    cleaned = cleaned
-      .replace(/^```(?:json)?\s*/i, "")
-      .replace(/\s*```$/i, "")
-      .trim();
-  }
-  const firstBrace = cleaned.indexOf("{");
-  const lastBrace = cleaned.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace !== -1 && (firstBrace > 0 || lastBrace < cleaned.length - 1)) {
-    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
-  }
-  return JSON.parse(cleaned);
-}
 
 export const aiAssistConsultationServerFn = createServerFn({ method: "POST" })
   .validator((data: { chiefComplaint: string; vitals?: string }) => {
@@ -4734,11 +4618,6 @@ export const aiAssistConsultationServerFn = createServerFn({ method: "POST" })
     const user = await verifySession();
     if (!user) throw new Error("Unauthorized");
     assertCanPerform(user.role, "clinical_records");
-
-    const apiKey = process.env.OPENROUTER_API_KEY;
-    if (!apiKey) {
-      throw new Error("OpenRouter API key is not configured in .env file.");
-    }
 
     const prompt = `You are a medical AI assistant helping a clinician write a consultation and prescription.
 Given the patient's Chief Complaint:
@@ -4769,68 +4648,43 @@ Include "labTests" only when investigations are clinically indicated; use an emp
 
 Only return a valid JSON object matching this structure. Do not wrap the JSON in markdown code blocks or add any other text outside the JSON object.`;
 
-    let lastError: Error | null = null;
-    for (const model of AI_FALLBACK_MODELS) {
-      try {
-        const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:8080",
-            "X-Title": "HealthSync AI",
-          },
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: "system", content: "You output only clean JSON." },
-              { role: "user", content: prompt },
-            ],
-            response_format: { type: "json_object" },
-            max_tokens: 1000,
-          }),
-        });
-
-        if (!response.ok) {
-          const errorText = await response.text();
-          console.warn(`[AI Assist] Model ${model} returned ${response.status}:`, errorText);
-          continue;
-        }
-
-        const resJson = await response.json();
-        const content = resJson.choices?.[0]?.message?.content;
-        if (!content) continue;
-
-        const parsed = cleanAndExtractJson(content);
-        return {
-          success: true,
-          diagnosis: parsed.diagnosis || "",
-          medications: Array.isArray(parsed.medications) ? parsed.medications : [],
-          advice: parsed.advice || "",
-          labTests: Array.isArray(parsed.labTests)
-            ? parsed.labTests
-                .map((t: any) =>
-                  typeof t === "string"
-                    ? { name: t.trim(), instructions: "" }
-                    : {
-                        name: String(t?.name ?? "").trim(),
-                        instructions: String(t?.instructions ?? "").trim(),
-                      },
-                )
-                .filter((t: any) => t.name)
-                .slice(0, 15)
-            : [],
-        };
-      } catch (err: any) {
-        lastError = err;
-        console.warn(`[AI Assist] Failed with model ${model}:`, err.message);
-      }
+    try {
+      const { text } = await geminiGenerate({
+        system: "You output only clean JSON.",
+        prompt,
+        json: true,
+        maxOutputTokens: 4096,
+        tag: "AI Assist",
+      });
+      const parsed = cleanAndExtractJson(text);
+      return {
+        success: true,
+        diagnosis: parsed.diagnosis || "",
+        medications: Array.isArray(parsed.medications) ? parsed.medications : [],
+        advice: parsed.advice || "",
+        labTests: Array.isArray(parsed.labTests)
+          ? parsed.labTests
+              .map((t: any) =>
+                typeof t === "string"
+                  ? { name: t.trim(), instructions: "" }
+                  : {
+                      name: String(t?.name ?? "").trim(),
+                      instructions: String(t?.instructions ?? "").trim(),
+                    },
+              )
+              .filter((t: any) => t.name)
+              .slice(0, 15)
+          : [],
+      };
+    } catch (err: any) {
+      console.error("[AI Assist] Gemini failed:", err?.message);
+      throw new Error(
+        geminiUserMessage(
+          err,
+          "AI Assist could not prepare recommendations right now. Please try again in a moment.",
+        ),
+      );
     }
-
-    throw new Error(
-      lastError?.message ||
-        "Failed to generate AI recommendations. Please check API credits or try again.",
-    );
   });
 
 export const voiceRxAnalyzeServerFn = createServerFn({ method: "POST" })
@@ -4842,11 +4696,6 @@ export const voiceRxAnalyzeServerFn = createServerFn({ method: "POST" })
     const user = await verifySession();
     if (!user) throw new Error("Unauthorized");
     assertCanPerform(user.role, "clinical_records");
-
-    const apiKey = process.env.OPENROUTER_API_KEY;
-    if (!apiKey) {
-      throw new Error("OpenRouter API key is not configured in .env file.");
-    }
 
     const prompt = `You are a medical AI assistant helping a clinician parse an audio dictation or dialogue transcript into a structured prescription form.
 Here is the recorded transcript of patient-doctor interaction or doctor's prescription dictation:
@@ -4889,68 +4738,44 @@ List any tests or investigations the doctor mentions in "labTests"; add clinical
 
 Only return a valid JSON object matching this structure. Do not wrap the JSON in markdown code blocks or add any other text outside the JSON object.`;
 
-    let lastError: Error | null = null;
-    for (const model of AI_FALLBACK_MODELS) {
-      try {
-        const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:8080",
-            "X-Title": "HealthSync AI",
-          },
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: "system", content: "You output only clean JSON." },
-              { role: "user", content: prompt },
-            ],
-            response_format: { type: "json_object" },
-            max_tokens: 1000,
-          }),
-        });
-
-        if (!response.ok) {
-          const errorText = await response.text();
-          console.warn(`[Voice Rx] Model ${model} returned ${response.status}:`, errorText);
-          continue;
-        }
-
-        const resJson = await response.json();
-        const content = resJson.choices?.[0]?.message?.content;
-        if (!content) continue;
-
-        const parsed = cleanAndExtractJson(content);
-        return {
-          success: true,
-          chiefComplaint: parsed.chiefComplaint || "",
-          diagnosis: parsed.diagnosis || "",
-          medications: Array.isArray(parsed.medications) ? parsed.medications : [],
-          advice: parsed.advice || "",
-          labTests: Array.isArray(parsed.labTests)
-            ? parsed.labTests
-                .map((t: any) =>
-                  typeof t === "string"
-                    ? { name: t.trim(), instructions: "" }
-                    : {
-                        name: String(t?.name ?? "").trim(),
-                        instructions: String(t?.instructions ?? "").trim(),
-                      },
-                )
-                .filter((t: any) => t.name)
-                .slice(0, 15)
-            : [],
-        };
-      } catch (err: any) {
-        lastError = err;
-        console.warn(`[Voice Rx] Failed with model ${model}:`, err.message);
-      }
+    try {
+      const { text } = await geminiGenerate({
+        system: "You output only clean JSON.",
+        prompt,
+        json: true,
+        maxOutputTokens: 4096,
+        tag: "Voice Rx",
+      });
+      const parsed = cleanAndExtractJson(text);
+      return {
+        success: true,
+        chiefComplaint: parsed.chiefComplaint || "",
+        diagnosis: parsed.diagnosis || "",
+        medications: Array.isArray(parsed.medications) ? parsed.medications : [],
+        advice: parsed.advice || "",
+        labTests: Array.isArray(parsed.labTests)
+          ? parsed.labTests
+              .map((t: any) =>
+                typeof t === "string"
+                  ? { name: t.trim(), instructions: "" }
+                  : {
+                      name: String(t?.name ?? "").trim(),
+                      instructions: String(t?.instructions ?? "").trim(),
+                    },
+              )
+              .filter((t: any) => t.name)
+              .slice(0, 15)
+          : [],
+      };
+    } catch (err: any) {
+      console.error("[Voice Rx] Gemini failed:", err?.message);
+      throw new Error(
+        geminiUserMessage(
+          err,
+          "Voice Rx could not analyse the recording right now. Please try again in a moment.",
+        ),
+      );
     }
-
-    throw new Error(
-      lastError?.message || "Failed to analyze transcript. Please check API credits or try again.",
-    );
   });
 
 export const sendPrescriptionEmailServerFn = createServerFn({ method: "POST" })
@@ -6211,11 +6036,6 @@ export const generateWATemplateServerFn = createServerFn({ method: "POST" })
     if (!user) throw new Error("Unauthorized");
     assertCanPerform(user.role, "whatsapp_operate");
 
-    const apiKey = process.env.OPENROUTER_API_KEY;
-    if (!apiKey) {
-      throw new Error("OpenRouter API key is not configured in .env file.");
-    }
-
     const aiPrompt = `You are a professional copywriting assistant specialized in creating WhatsApp Business message templates.
 Based on the user's description, create a highly engaging and context-appropriate WhatsApp template.
 User prompt/request: "${data.prompt}"
@@ -6237,82 +6057,14 @@ Provide the response in raw JSON format with the following keys:
 Only return a valid JSON object matching this structure. Do not wrap the JSON in markdown code blocks or add any other text outside the JSON object.`;
 
     try {
-      const modelsToTry = [
-        "google/gemini-2.5-flash",
-        "openrouter/free",
-        "deepseek/deepseek-r1:free",
-        "meta-llama/llama-3.3-70b-instruct:free",
-        "qwen/qwen-2.5-72b-instruct:free",
-      ];
-
-      let response: any = null;
-      let resJson: any = null;
-      let lastError: Error | null = null;
-
-      for (let i = 0; i < modelsToTry.length; i++) {
-        const model = modelsToTry[i];
-        try {
-          if (i > 0) {
-            console.warn(`[AI Template Copilot] Trying fallback model: ${model}`);
-          }
-          const currentResponse = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              "Content-Type": "application/json",
-              "HTTP-Referer": "http://localhost:8080",
-              "X-Title": "HealthSync AI",
-            },
-            body: JSON.stringify({
-              model: model,
-              messages: [
-                {
-                  role: "system",
-                  content:
-                    "You are a professional copywriting assistant that outputs only clean JSON.",
-                },
-                { role: "user", content: aiPrompt },
-              ],
-              response_format: { type: "json_object" },
-              max_tokens: 1000,
-            }),
-          });
-
-          if (currentResponse.ok) {
-            const bodyJson = await currentResponse.clone().json();
-            if (bodyJson.error) {
-              throw new Error(bodyJson.error.message || JSON.stringify(bodyJson.error));
-            }
-            response = currentResponse;
-            resJson = bodyJson;
-            break;
-          } else {
-            let errMsg = `Status ${currentResponse.status} ${currentResponse.statusText}`;
-            try {
-              const errJson = await currentResponse.clone().json();
-              if (errJson?.error?.message) {
-                errMsg = errJson.error.message;
-              }
-            } catch (_) {}
-            throw new Error(errMsg);
-          }
-        } catch (err: any) {
-          lastError = err;
-          console.warn(`[AI Template Copilot] Model ${model} failed:`, err.message);
-        }
-      }
-
-      if (!response || !resJson) {
-        throw (
-          lastError || new Error("Failed to generate template via AI with all available models.")
-        );
-      }
-      const content = resJson.choices?.[0]?.message?.content;
-      if (!content) {
-        throw new Error("Empty response from AI model.");
-      }
-
-      const generated = JSON.parse(content.trim());
+      const { text } = await geminiGenerate({
+        system: "You are a professional copywriting assistant that outputs only clean JSON.",
+        prompt: aiPrompt,
+        json: true,
+        maxOutputTokens: 2048,
+        tag: "AI Template Copilot",
+      });
+      const generated = cleanAndExtractJson(text);
       return {
         success: true,
         template: {

@@ -95,52 +95,78 @@ setInterval(
 );
 
 // ──────────────────────────────────────────────
-// AI Helper: Call OpenRouter with Free Models
+// AI Helper: Google Gemini (GEMINI_API_KEY)
 // ──────────────────────────────────────────────
-async function callOpenRouter(systemPrompt, messages) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) throw new Error("OPENROUTER_API_KEY not configured");
+const GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-latest"];
+// Thinking tokens count against maxOutputTokens, so thinking-capable models get extra room.
+const GEMINI_THINKING_HEADROOM = 2048;
 
-  const modelsToTry = [
-    "google/gemini-2.5-flash",
-    "openrouter/free",
-    "deepseek/deepseek-r1:free",
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "qwen/qwen-2.5-72b-instruct:free",
-  ];
+/** Chat history ({role: "user"|"assistant", content}) -> Gemini contents. */
+function toGeminiContents(messages) {
+  const out = [];
+  for (const m of messages) {
+    const text = String(m.content || "").trim();
+    if (!text) continue;
+    const role = m.role === "assistant" ? "model" : "user";
+    const last = out[out.length - 1];
+    if (last && last.role === role) last.parts[0].text += "\n" + text;
+    else out.push({ role, parts: [{ text }] });
+  }
+  while (out.length && out[0].role !== "user") out.shift();
+  return out;
+}
+
+async function callGemini(systemPrompt, messages, opts = {}) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("GEMINI_API_KEY not configured");
+  const contents = toGeminiContents(messages);
+  if (!contents.length) throw new Error("No user message to answer");
 
   let lastError = null;
-  for (const model of modelsToTry) {
+  for (const model of GEMINI_MODELS) {
     try {
-      const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          "HTTP-Referer": "http://localhost:8080",
-          "X-Title": "HealthSync AI WA Bot",
+      const thinkingConfig = model.startsWith("gemini-3")
+        ? { thinkingLevel: "low" }
+        : model.startsWith("gemini-2.5")
+          ? { thinkingBudget: 0 }
+          : null;
+      const generationConfig = {
+        maxOutputTokens: (opts.maxTokens || 500) + (thinkingConfig ? GEMINI_THINKING_HEADROOM : 0),
+        temperature: opts.temperature ?? 0.7,
+      };
+      if (opts.json) generationConfig.responseMimeType = "application/json";
+      if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents,
+            generationConfig,
+          }),
         },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: "system", content: systemPrompt }, ...messages],
-          max_tokens: 500,
-          temperature: 0.7,
-        }),
-      });
-      if (response.ok) {
-        const data = await response.json();
-        if (data.error) throw new Error(data.error.message || JSON.stringify(data.error));
-        const content = data.choices?.[0]?.message?.content;
-        if (!content) throw new Error("Empty AI response");
-        console.log(`[WA AI] ✅ Used model: ${model}`);
-        return content.trim();
-      } else {
+      );
+      if (!response.ok) {
         const errBody = await response.text();
-        throw new Error(`HTTP ${response.status}: ${errBody}`);
+        const err = new Error(`HTTP ${response.status}: ${errBody.slice(0, 300)}`);
+        // Bad request / bad key: another model will not help.
+        if ([400, 401, 403].includes(response.status)) throw Object.assign(err, { fatal: true });
+        throw err;
       }
+      const data = await response.json();
+      const text = (data.candidates?.[0]?.content?.parts || [])
+        .map((part) => part.text || "")
+        .join("")
+        .trim();
+      if (!text) throw new Error("Empty AI response");
+      console.log(`[WA AI] ✅ Used model: ${model}`);
+      return text;
     } catch (err) {
       lastError = err;
       console.warn(`[WA AI] Model ${model} failed:`, err.message);
+      if (err.fatal) break;
     }
   }
   throw lastError || new Error("All AI models failed");
@@ -395,8 +421,7 @@ async function logConversation(tenantId, phone, name, direction, message) {
 // Helper: Extract booking entities from chat history
 // ──────────────────────────────────────────────
 async function extractBookingEntities(tenantId, messages, doctorsList, today) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!apiKey) return { date: null, doctorId: null };
+  if (!process.env.GEMINI_API_KEY) return { date: null, doctorId: null };
 
   const systemPrompt = `You are a helper that extracts booking details from a chat history.
 Today's date is: ${today}
@@ -416,33 +441,18 @@ Example output:
 }`;
 
   try {
-    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "http://localhost:8080",
-        "X-Title": "HealthSync AI Extractor",
-      },
-      body: JSON.stringify({
-        model: "openrouter/free",
-        messages: [{ role: "system", content: systemPrompt }, ...messages.slice(-6)],
-        max_tokens: 150,
-        temperature: 0.1,
-      }),
+    const content = await callGemini(systemPrompt, messages.slice(-6), {
+      json: true,
+      maxTokens: 150,
+      temperature: 0.1,
     });
-
-    if (response.ok) {
-      const data = await response.json();
-      const content = data.choices?.[0]?.message?.content?.trim();
-      if (content) {
-        const cleanContent = content.replace(/```json|```/g, "").trim();
-        const parsed = JSON.parse(cleanContent);
-        return {
-          date: parsed.date || null,
-          doctorId: parsed.doctorId || null,
-        };
-      }
+    if (content) {
+      const cleanContent = content.replace(/```json|```/g, "").trim();
+      const parsed = JSON.parse(cleanContent);
+      return {
+        date: parsed.date || null,
+        doctorId: parsed.doctorId || null,
+      };
     }
   } catch (err) {
     console.error("[WA AI] Entity extraction failed:", err.message);
@@ -568,7 +578,7 @@ RULES:
 
   let aiReply;
   try {
-    aiReply = await callOpenRouter(systemPrompt, ctx.messages.slice(-12));
+    aiReply = await callGemini(systemPrompt, ctx.messages.slice(-12));
   } catch (err) {
     console.error(`[WA AI] [${tenantId}] AI call failed:`, err.message);
     aiReply =
