@@ -601,11 +601,24 @@ function mapSettings(row: any): StoredSettings {
   };
 }
 
-/** The stored Service_Settings of a tenant, or null when no row exists. */
-export async function getSettings(tenantId: string): Promise<StoredSettings | null> {
+/**
+ * The `locationKey` of the RestaurantSettings / RestaurantHours rows of a
+ * Location: '' is the main restaurant (Primary_Location), otherwise the branch
+ * id. Each branch has its own rows and never falls back to the main one.
+ */
+export function settingsLocationKey(locationId?: string | null): string {
+  return locationId === null || locationId === undefined ? "" : String(locationId).trim();
+}
+
+/** The stored Service_Settings of a Location, or null when no row exists. */
+export async function getSettings(
+  tenantId: string,
+  locationId: string | null = null,
+): Promise<StoredSettings | null> {
   const row = await queryOne<any>(
-    `SELECT ${SETTINGS_COLUMNS} FROM RestaurantSettings WHERE tenantId = ? LIMIT 1`,
-    [tenantId],
+    `SELECT ${SETTINGS_COLUMNS} FROM RestaurantSettings
+     WHERE tenantId = ? AND locationKey = ? LIMIT 1`,
+    [tenantId, settingsLocationKey(locationId)],
   );
   return row ? mapSettings(row) : null;
 }
@@ -615,29 +628,57 @@ export async function getSettings(tenantId: string): Promise<StoredSettings | nu
  * defaults applied, or the documented defaults outright when no row exists
  * (Req 4.9).
  */
-export async function getResolvedSettings(tenantId: string): Promise<ServiceSettings> {
-  const stored = await getSettings(tenantId);
+export async function getResolvedSettings(
+  tenantId: string,
+  locationId: string | null = null,
+): Promise<ServiceSettings> {
+  const stored = await getSettings(tenantId, locationId);
   if (!stored) return { ...DEFAULT_SETTINGS, turnTime: DEFAULT_SETTINGS.slotInterval };
   const { id: _id, tenantId: _tenantId, ...settings } = stored;
   return settings;
 }
 
-/** Inserts or updates the single Service_Settings row of a tenant (Req 4.10). */
-export async function upsertSettings(tenantId: string, s: ServiceSettings): Promise<void> {
+/**
+ * Inserts or updates the single Service_Settings row of a Location (Req 4.10).
+ * The row is found by (tenantId, locationKey) and updated by id, so a branch
+ * save can never write the main restaurant's row.
+ */
+export async function upsertSettings(
+  tenantId: string,
+  s: ServiceSettings,
+  locationId: string | null = null,
+): Promise<void> {
+  const key = settingsLocationKey(locationId);
+  const existing = await queryOne<any>(
+    "SELECT id FROM RestaurantSettings WHERE tenantId = ? AND locationKey = ? LIMIT 1",
+    [tenantId, key],
+  );
+  if (existing) {
+    await execute(
+      `UPDATE RestaurantSettings
+       SET slotInterval = ?, turnTime = ?, maxPartySize = ?, advanceBookingWindow = ?,
+           minLeadTime = ?, timezone = ?
+       WHERE id = ?`,
+      [
+        s.slotInterval,
+        s.turnTime,
+        s.maxPartySize,
+        s.advanceBookingWindow,
+        s.minLeadTime,
+        s.timezone,
+        existing.id,
+      ],
+    );
+    return;
+  }
   await execute(
     `INSERT INTO RestaurantSettings
-       (id, tenantId, slotInterval, turnTime, maxPartySize, advanceBookingWindow, minLeadTime, timezone, createdAt)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())
-     ON DUPLICATE KEY UPDATE
-       slotInterval = VALUES(slotInterval),
-       turnTime = VALUES(turnTime),
-       maxPartySize = VALUES(maxPartySize),
-       advanceBookingWindow = VALUES(advanceBookingWindow),
-       minLeadTime = VALUES(minLeadTime),
-       timezone = VALUES(timezone)`,
+       (id, tenantId, locationKey, slotInterval, turnTime, maxPartySize, advanceBookingWindow, minLeadTime, timezone, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
     [
       newId(),
       tenantId,
+      key,
       s.slotInterval,
       s.turnTime,
       s.maxPartySize,
@@ -660,12 +701,15 @@ function mapHours(row: any): StoredHours {
   };
 }
 
-/** The stored Operating_Hours rows of a tenant — 0 to 7 of them, day ascending. */
-export async function getHours(tenantId: string): Promise<StoredHours[]> {
+/** The stored Operating_Hours rows of a Location — 0 to 7 of them, day ascending. */
+export async function getHours(
+  tenantId: string,
+  locationId: string | null = null,
+): Promise<StoredHours[]> {
   const rows = await query<any>(
     `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed, sessions
-     FROM RestaurantHours WHERE tenantId = ? ORDER BY dayOfWeek ASC`,
-    [tenantId],
+     FROM RestaurantHours WHERE tenantId = ? AND locationKey = ? ORDER BY dayOfWeek ASC`,
+    [tenantId, settingsLocationKey(locationId)],
   );
   return rows.map(mapHours);
 }
@@ -677,11 +721,12 @@ export async function getHours(tenantId: string): Promise<StoredHours[]> {
 export async function getHoursForWeekday(
   tenantId: string,
   dayOfWeek: number,
+  locationId: string | null = null,
 ): Promise<StoredHours | null> {
   const row = await queryOne<any>(
     `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed, sessions
-     FROM RestaurantHours WHERE tenantId = ? AND dayOfWeek = ? LIMIT 1`,
-    [tenantId, dayOfWeek],
+     FROM RestaurantHours WHERE tenantId = ? AND locationKey = ? AND dayOfWeek = ? LIMIT 1`,
+    [tenantId, settingsLocationKey(locationId), dayOfWeek],
   );
   return row ? mapHours(row) : null;
 }
@@ -691,19 +736,42 @@ export async function getHoursForWeekday(
  * a partial save is impossible (Req 4.2). Every statement runs on the
  * transaction's connection.
  */
-export async function replaceHours(tenantId: string, days: DayHours[]): Promise<void> {
+export async function replaceHours(
+  tenantId: string,
+  days: DayHours[],
+  locationId: string | null = null,
+): Promise<void> {
+  const key = settingsLocationKey(locationId);
   await withTransaction(async (conn) => {
     for (const day of days) {
-      await conn.query(
-        `INSERT INTO RestaurantHours (id, tenantId, dayOfWeek, openTime, closeTime, isClosed, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, NOW())
-         ON DUPLICATE KEY UPDATE
-           openTime = VALUES(openTime),
-           closeTime = VALUES(closeTime),
-           isClosed = VALUES(isClosed),
-           sessions = NULL`,
-        [newId(), tenantId, day.dayOfWeek, day.openTime, day.closeTime, day.isClosed ? 1 : 0],
+      const found = await conn.query(
+        "SELECT id FROM RestaurantHours WHERE tenantId = ? AND locationKey = ? AND dayOfWeek = ? LIMIT 1",
+        [tenantId, key, day.dayOfWeek],
       );
+      const existing = Array.isArray(found) ? found[0] : null;
+      if (existing) {
+        await conn.query(
+          `UPDATE RestaurantHours
+           SET openTime = ?, closeTime = ?, isClosed = ?, sessions = NULL
+           WHERE id = ?`,
+          [day.openTime, day.closeTime, day.isClosed ? 1 : 0, existing.id],
+        );
+      } else {
+        await conn.query(
+          `INSERT INTO RestaurantHours
+             (id, tenantId, locationKey, dayOfWeek, openTime, closeTime, isClosed, createdAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NOW())`,
+          [
+            newId(),
+            tenantId,
+            key,
+            day.dayOfWeek,
+            day.openTime,
+            day.closeTime,
+            day.isClosed ? 1 : 0,
+          ],
+        );
+      }
     }
   });
 }
@@ -2036,11 +2104,16 @@ export async function getRestaurantOverviewAnalytics(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** The resolved Service_Settings of a tenant through an arbitrary runner. */
-async function selectResolvedSettings(run: SqlRunner, tenantId: string): Promise<ServiceSettings> {
+async function selectResolvedSettings(
+  run: SqlRunner,
+  tenantId: string,
+  locationId: string | null = null,
+): Promise<ServiceSettings> {
   const row = await selectOne(
     run,
-    `SELECT ${SETTINGS_COLUMNS} FROM RestaurantSettings WHERE tenantId = ? LIMIT 1`,
-    [tenantId],
+    `SELECT ${SETTINGS_COLUMNS} FROM RestaurantSettings
+     WHERE tenantId = ? AND locationKey = ? LIMIT 1`,
+    [tenantId, settingsLocationKey(locationId)],
   );
   if (!row) return { ...DEFAULT_SETTINGS, turnTime: DEFAULT_SETTINGS.slotInterval };
   const { id: _id, tenantId: _tenantId, ...settings } = mapSettings(row);
@@ -2052,12 +2125,13 @@ async function selectHoursForWeekday(
   run: SqlRunner,
   tenantId: string,
   dayOfWeek: number,
+  locationId: string | null = null,
 ): Promise<StoredHours | null> {
   const row = await selectOne(
     run,
     `SELECT id, tenantId, dayOfWeek, openTime, closeTime, isClosed, sessions
-     FROM RestaurantHours WHERE tenantId = ? AND dayOfWeek = ? LIMIT 1`,
-    [tenantId, dayOfWeek],
+     FROM RestaurantHours WHERE tenantId = ? AND locationKey = ? AND dayOfWeek = ? LIMIT 1`,
+    [tenantId, settingsLocationKey(locationId), dayOfWeek],
   );
   return row ? mapHours(row) : null;
 }
@@ -2361,9 +2435,14 @@ export async function createBookingAtomic(
     const run = connRunner(conn);
 
     // The snapshot inputs, all read on the transaction's connection.
-    const settings = await selectResolvedSettings(run, tenantId);
+    const settings = await selectResolvedSettings(run, tenantId, scopeLocationId);
     const now = tenantNow(settings.timezone, req.now ?? new Date());
-    const hours = await selectHoursForWeekday(run, tenantId, dayOfWeekForDate(date));
+    const hours = await selectHoursForWeekday(
+      run,
+      tenantId,
+      dayOfWeekForDate(date),
+      scopeLocationId,
+    );
 
     // ── Step 1: take the lock, in id order. ──────────────────────────────────
     // Every Dining_Table of the requested Table_Group is locked in one ordered
@@ -2556,7 +2635,7 @@ export async function reassignBookingAtomic(
     if (!bookingRow) return { ok: false as const, message: MSG_BOOKING_NOT_FOUND };
 
     const booking = mapBooking(bookingRow);
-    const settings = await selectResolvedSettings(run, tenantId);
+    const settings = await selectResolvedSettings(run, tenantId, booking.locationId);
     const partySize = booking.partySize ?? 0;
     const turnTime = booking.turnTimeMinutes ?? settings.turnTime;
 
@@ -2656,7 +2735,7 @@ export async function setBookingStatus(
     if (isBlockingStatus(status) && !isBlockingStatus(booking.status)) {
       const reinstating = members.filter((m) => m.tableId !== null);
       if (reinstating.length > 0) {
-        const settings = await selectResolvedSettings(run, tenantId);
+        const settings = await selectResolvedSettings(run, tenantId, booking.locationId);
 
         // ── Step 1: the same lock, in the same order. ────────────────────────
         const lockIds = [...new Set(reinstating.map((m) => m.tableId as string))].sort();

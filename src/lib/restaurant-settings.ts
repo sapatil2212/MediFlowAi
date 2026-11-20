@@ -10,6 +10,7 @@ import {
   resolveFeatureAccess,
   type AccountContext,
   type AccountRole,
+  type Permission,
   type ResolvedAccess,
 } from "./feature-access";
 import {
@@ -141,8 +142,14 @@ import {
 import {
   validateTableInput,
   MSG_DUPLICATE_TABLE_NAME,
+  validateServiceSettings,
+  type ServiceSettings,
   type TableState,
 } from "./restaurant-availability";
+import {
+  getResolvedSettings as getResolvedServiceSettings,
+  upsertSettings as upsertServiceSettings,
+} from "./restaurant.server";
 
 export const MSG_RESTAURANT_SETTINGS_UNAUTHORIZED = "Unauthorized";
 
@@ -565,6 +572,8 @@ export interface RestaurantSettingsBootstrapDependencies {
   getSubUserRoleCounts(tenantId: string): Promise<UserRoleCounts>;
   /** Details entered at signup, used while no profile has been saved. */
   getOnboardingProfile?(tenantId: string): Promise<Partial<RestaurantProfile> | null>;
+  /** A branch's own profile (never the main restaurant's). */
+  getBranchProfile?(tenantId: string, locationId: string): Promise<StoredRestaurantProfile | null>;
 }
 
 const defaultBootstrapDependencies = createServerOnlyFn(
@@ -577,6 +586,8 @@ const defaultBootstrapDependencies = createServerOnlyFn(
     getSubUserRoleCounts: (tenantId) => restaurantSettingsRepository.getSubUserRoleCounts(tenantId),
     getOnboardingProfile: (tenantId) =>
       restaurantSettingsRepository.getOwnerOnboardingProfile(tenantId),
+    getBranchProfile: (tenantId, locationId) =>
+      restaurantSettingsRepository.getBranchProfile(tenantId, locationId),
   }),
 );
 
@@ -708,8 +719,9 @@ export function createRestaurantSettingsBootstrap(
 
       // Profile is always reachable, so its summary and the account identity are
       // loaded regardless of whether feature access resolves.
+      const branchId = context.scope.locationId;
       const [profileRow, security] = await Promise.all([
-        dependencies.getTenantProfile(context.tenantId),
+        loadScopedProfile(dependencies, context.tenantId, branchId),
         dependencies.getAccountSecurity(context.tenantId, accountType, context.accountId),
       ]);
 
@@ -722,11 +734,10 @@ export function createRestaurantSettingsBootstrap(
         locationId: context.scope.locationId,
       };
       const savedSummary = profileSummaryOf(profileRow);
-      const onboarding = await loadOnboarding(
-        dependencies.getOnboardingProfile,
-        context.tenantId,
-        savedSummary,
-      );
+      // Signup details belong to the main restaurant; a branch starts empty.
+      const onboarding = branchId
+        ? null
+        : await loadOnboarding(dependencies.getOnboardingProfile, context.tenantId, savedSummary);
       const profileSummary =
         savedSummary || onboarding ? mergeOnboardingProfile(savedSummary, onboarding) : null;
       const profilePhoto = security?.profilePhoto ?? null;
@@ -895,6 +906,34 @@ export interface RestaurantProfileServiceDependencies {
   saveProfile(tenantId: string, profile: RestaurantProfile): Promise<StoredRestaurantProfile>;
   /** Details entered at signup, used while no profile has been saved. */
   getOnboardingProfile?(tenantId: string): Promise<Partial<RestaurantProfile> | null>;
+  /** A branch's own profile (never the main restaurant's). */
+  getBranchProfile?(tenantId: string, locationId: string): Promise<StoredRestaurantProfile | null>;
+  /** Saves a branch's own profile without touching the main restaurant's. */
+  saveBranchProfile?(
+    tenantId: string,
+    locationId: string,
+    profile: RestaurantProfile,
+  ): Promise<StoredRestaurantProfile>;
+}
+
+/**
+ * The profile row of the resolved scope: the main restaurant's ClinicProfile,
+ * or the branch's own RestaurantBranchProfile (null when it has none yet).
+ */
+async function loadScopedProfile(
+  dependencies: {
+    getTenantProfile(tenantId: string): Promise<StoredRestaurantProfile | null>;
+    getBranchProfile?(
+      tenantId: string,
+      locationId: string,
+    ): Promise<StoredRestaurantProfile | null>;
+  },
+  tenantId: string,
+  locationId: string | null,
+): Promise<StoredRestaurantProfile | null> {
+  if (!locationId) return dependencies.getTenantProfile(tenantId);
+  if (!dependencies.getBranchProfile) return null;
+  return dependencies.getBranchProfile(tenantId, locationId);
 }
 
 const defaultProfileDependencies = createServerOnlyFn(
@@ -907,6 +946,10 @@ const defaultProfileDependencies = createServerOnlyFn(
       restaurantSettingsRepository.saveRestaurantProfile(tenantId, profile),
     getOnboardingProfile: (tenantId) =>
       restaurantSettingsRepository.getOwnerOnboardingProfile(tenantId),
+    getBranchProfile: (tenantId, locationId) =>
+      restaurantSettingsRepository.getBranchProfile(tenantId, locationId),
+    saveBranchProfile: (tenantId, locationId, profile) =>
+      restaurantSettingsRepository.saveBranchProfile(tenantId, locationId, profile),
   }),
 );
 
@@ -955,15 +998,19 @@ export function createRestaurantProfileService(
     async read(input: ResolveRestaurantSettingsContextInput = {}): Promise<RestaurantProfileView> {
       const context = await dependencies.resolveContext(input);
       const accountType = accountTypeForRole(context.role);
+      const branchId = context.scope.locationId;
       const [profileRow, security] = await Promise.all([
-        dependencies.getTenantProfile(context.tenantId),
+        loadScopedProfile(dependencies, context.tenantId, branchId),
         dependencies.getAccountSecurity(context.tenantId, accountType, context.accountId),
       ]);
-      const onboarding = await loadOnboarding(
-        dependencies.getOnboardingProfile,
-        context.tenantId,
-        profileSummaryOf(profileRow),
-      );
+      // Signup details belong to the main restaurant; a branch starts empty.
+      const onboarding = branchId
+        ? null
+        : await loadOnboarding(
+            dependencies.getOnboardingProfile,
+            context.tenantId,
+            profileSummaryOf(profileRow),
+          );
       return buildRestaurantProfileView(context, profileRow, security, onboarding);
     },
     /** Requires `restaurant_config: operate`, then trims and atomically persists. */
@@ -972,7 +1019,15 @@ export function createRestaurantProfileService(
       // Reject before any repository write so view_only/none never persist.
       assertRestaurantSettingsFeatureOperate(context, "restaurant_config");
       const profile = normaliseRestaurantProfile(input.profile);
-      const stored = await dependencies.saveProfile(context.tenantId, profile);
+      const branchId = context.scope.locationId;
+      let stored: StoredRestaurantProfile;
+      if (branchId) {
+        // A branch writes only its own profile row.
+        if (!dependencies.saveBranchProfile) throw new Error(MSG_SETTINGS_RESOURCE_NOT_FOUND);
+        stored = await dependencies.saveBranchProfile(context.tenantId, branchId, profile);
+      } else {
+        stored = await dependencies.saveProfile(context.tenantId, profile);
+      }
       const security = await dependencies.getAccountSecurity(
         context.tenantId,
         accountTypeForRole(context.role),
@@ -1938,16 +1993,22 @@ export interface RestaurantOperatingHoursServiceDependencies {
   resolveContext(
     input: ResolveRestaurantSettingsContextInput,
   ): Promise<AuthenticatedRestaurantSettingsContext>;
-  getTenantHours(tenantId: string): Promise<StoredRestaurantHours[]>;
-  replaceTenantHours(tenantId: string, days: readonly DayHours[]): Promise<void>;
+  /** `locationId` null = main restaurant; a branch id reads only that branch's rows. */
+  getTenantHours(tenantId: string, locationId?: string | null): Promise<StoredRestaurantHours[]>;
+  replaceTenantHours(
+    tenantId: string,
+    days: readonly DayHours[],
+    locationId?: string | null,
+  ): Promise<void>;
 }
 
 const defaultOperatingHoursDependencies = createServerOnlyFn(
   (): RestaurantOperatingHoursServiceDependencies => ({
     resolveContext: (input) => resolveAuthenticatedRestaurantSettingsContext(input),
-    getTenantHours: (tenantId) => restaurantSettingsRepository.getTenantHours(tenantId),
-    replaceTenantHours: (tenantId, days) =>
-      restaurantSettingsRepository.replaceTenantHours(tenantId, days),
+    getTenantHours: (tenantId, locationId) =>
+      restaurantSettingsRepository.getTenantHours(tenantId, locationId ?? null),
+    replaceTenantHours: (tenantId, days, locationId) =>
+      restaurantSettingsRepository.replaceTenantHours(tenantId, days, locationId ?? null),
   }),
 );
 
@@ -1975,7 +2036,7 @@ export function createRestaurantOperatingHoursService(
     ): Promise<RestaurantOperatingHoursView> {
       const context = await dependencies.resolveContext(input);
       assertRestaurantSettingsFeatureVisible(context, "restaurant_config");
-      const stored = await dependencies.getTenantHours(context.tenantId);
+      const stored = await dependencies.getTenantHours(context.tenantId, context.scope.locationId);
       const canSave = operatingHoursCanSave(context);
       return { days: toSevenWeekdays(stored), canSave, readOnly: !canSave };
     },
@@ -1995,7 +2056,11 @@ export function createRestaurantOperatingHoursService(
         // Req 3.7: name each invalid weekday and leave stored hours unchanged.
         return { status: "invalid", errors: validated.errors };
       }
-      await dependencies.replaceTenantHours(context.tenantId, validated.value);
+      await dependencies.replaceTenantHours(
+        context.tenantId,
+        validated.value,
+        context.scope.locationId,
+      );
       return { status: "saved", days: validated.value };
     },
   };
@@ -4859,3 +4924,91 @@ export const deleteRestaurantBranchServerFn = createServerFn({ method: "POST" })
     requestedLocationId: (data?.requestedLocationId as string | null | undefined) ?? null,
   }))
   .handler(({ data }) => deleteRestaurantBranch(data));
+
+// ---------------------------------------------------------------------------
+// Booking Rules (Service_Settings) read/save, per Location
+//
+// Each Location has its own Booking Rules row: the main restaurant's, or a
+// branch's. A branch with no row of its own reads the documented defaults,
+// never the main restaurant's rules. The scope is the server-derived
+// `context.scope.locationId` (a branch login is forced to its own branch; the
+// owner's selected branch is validated against the tenant), exactly like the
+// Operating Hours service above.
+// ---------------------------------------------------------------------------
+
+export interface RestaurantBookingRulesView {
+  settings: ServiceSettings;
+  permission: Permission;
+  canSave: boolean;
+}
+
+export interface RestaurantBookingRulesServiceDependencies {
+  resolveContext(
+    input: ResolveRestaurantSettingsContextInput,
+  ): Promise<AuthenticatedRestaurantSettingsContext>;
+  getRules(tenantId: string, locationId: string | null): Promise<ServiceSettings>;
+  saveRules(tenantId: string, rules: ServiceSettings, locationId: string | null): Promise<void>;
+}
+
+const defaultBookingRulesDependencies = createServerOnlyFn(
+  (): RestaurantBookingRulesServiceDependencies => ({
+    resolveContext: (input) => resolveAuthenticatedRestaurantSettingsContext(input),
+    getRules: (tenantId, locationId) => getResolvedServiceSettings(tenantId, locationId),
+    saveRules: (tenantId, rules, locationId) => upsertServiceSettings(tenantId, rules, locationId),
+  }),
+);
+
+export function createRestaurantBookingRulesService(
+  overrides: Partial<RestaurantBookingRulesServiceDependencies> = {},
+) {
+  const dependencies: RestaurantBookingRulesServiceDependencies = {
+    ...defaultBookingRulesDependencies(),
+    ...overrides,
+  };
+  return {
+    async read(
+      input: ResolveRestaurantSettingsContextInput = {},
+    ): Promise<RestaurantBookingRulesView> {
+      const context = await dependencies.resolveContext(input);
+      assertRestaurantSettingsFeatureVisible(context, "restaurant_config");
+      const permission =
+        (context.access as ResolvedAccess | null)?.restaurant_config?.permission ?? "none";
+      const settings = await dependencies.getRules(context.tenantId, context.scope.locationId);
+      return { settings, permission, canSave: permission === "operate" };
+    },
+    async save(
+      input: ResolveRestaurantSettingsContextInput & { rules: unknown },
+    ): Promise<{ success: true; settings: ServiceSettings }> {
+      const context = await dependencies.resolveContext(input);
+      assertRestaurantSettingsFeatureOperate(context, "restaurant_config");
+      const validated = validateServiceSettings(input.rules as Partial<ServiceSettings>);
+      if (!validated.ok) {
+        throw new Error(validated.errors.map((e) => e.message).join("; "));
+      }
+      await dependencies.saveRules(context.tenantId, validated.value, context.scope.locationId);
+      return { success: true, settings: validated.value };
+    },
+  };
+}
+
+let restaurantBookingRulesServiceInstance:
+  | ReturnType<typeof createRestaurantBookingRulesService>
+  | undefined;
+const restaurantBookingRulesService = createServerOnlyFn(
+  () => (restaurantBookingRulesServiceInstance ??= createRestaurantBookingRulesService()),
+);
+
+/** Guarded read for the `Booking Rules` sub-tab of the resolved Location. */
+export const getRestaurantBookingRulesServerFn = createServerFn({ method: "GET" })
+  .validator((data?: { requestedLocationId?: string | null }) => ({
+    requestedLocationId: data?.requestedLocationId ?? null,
+  }))
+  .handler(({ data }) => restaurantBookingRulesService().read(data));
+
+/** Guarded all-or-nothing save for the `Booking Rules` sub-tab of the resolved Location. */
+export const saveRestaurantBookingRulesServerFn = createServerFn({ method: "POST" })
+  .validator((data: { rules: unknown; requestedLocationId?: string | null }) => ({
+    rules: data?.rules,
+    requestedLocationId: data?.requestedLocationId ?? null,
+  }))
+  .handler(({ data }) => restaurantBookingRulesService().save(data));

@@ -146,7 +146,10 @@ import type { RestaurantSettingsBootstrap } from "../../lib/restaurant-settings"
 // Fixtures
 // ---------------------------------------------------------------------------
 
-const ALL_TABS = RESTAURANT_SETTINGS_TAB_ORDER as readonly RestaurantSettingsTab[];
+// The restaurant dashboard never shows the WhatsApp Alerts tab.
+const ALL_TABS = (RESTAURANT_SETTINGS_TAB_ORDER as readonly RestaurantSettingsTab[]).filter(
+  (tab) => tab !== "WhatsApp Alerts",
+);
 
 /** Every tab whose body is a mocked stub we can assert against precisely. */
 const STUBBED_BODY_TABS: RestaurantSettingsTab[] = [
@@ -371,7 +374,8 @@ describe("Invalid requested-tab fallback (Req 1.7)", () => {
 
   it("falls back to the first visible tab when config is hidden but other features are visible", async () => {
     // Config `none` hides the four config tabs; the first visible tab is still
-    // Restaurant Profile, and WhatsApp/Users/Multi Location remain visible.
+    // Restaurant Profile, and Multi Location remains visible. WhatsApp Alerts is
+    // never shown in restaurant Settings, even with the whatsapp feature on.
     const access: RestaurantSettingsPermissions = {
       restaurant_config: perm("none"),
       users: perm("operate"),
@@ -382,8 +386,9 @@ describe("Invalid requested-tab fallback (Req 1.7)", () => {
     const panel = await screen.findByTestId("settings-active-panel");
 
     expect(panel.getAttribute("data-active-tab")).toBe("Restaurant Profile");
+    expect(screen.queryByTestId("whatsapp-panel")).toBeNull();
     const labels = tabButtons().map((b) => (b.textContent ?? "").trim());
-    expect(labels).toEqual(["Restaurant Profile", "WhatsApp Alerts", "Multi Location"]);
+    expect(labels).toEqual(["Restaurant Profile", "Multi Location"]);
   });
 });
 

@@ -162,7 +162,8 @@ describe("restaurant operating-hours service", () => {
 
     expect(result.status).toBe("saved");
     expect(replaceTenantHours).toHaveBeenCalledOnce();
-    expect(replaceTenantHours).toHaveBeenCalledWith(TENANT, sevenValidDays());
+    // Owner, no branch selected: the main restaurant's hours (location null).
+    expect(replaceTenantHours).toHaveBeenCalledWith(TENANT, sevenValidDays(), null);
   });
 
   it("rejects an invalid submission naming each bad weekday and writes nothing", async () => {

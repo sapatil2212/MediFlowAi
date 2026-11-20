@@ -112,7 +112,8 @@ import {
 // Fixtures
 // ---------------------------------------------------------------------------
 
-const CANONICAL_ORDER = [...RESTAURANT_SETTINGS_TAB_ORDER];
+// The restaurant dashboard never shows the WhatsApp Alerts tab.
+const CANONICAL_ORDER = RESTAURANT_SETTINGS_TAB_ORDER.filter((tab) => tab !== "WhatsApp Alerts");
 
 function featurePermission(permission: Permission) {
   return {

@@ -233,6 +233,17 @@ function messageFor(errors: FieldError[]): string {
   return errors.map((e) => e.message).join("; ");
 }
 
+/**
+ * A branch (sub-location) session's own Location, or null for every other
+ * account. A branch login reads and writes only its own rules and hours.
+ */
+function sessionBranchLocation(user: any): string | null {
+  if (user?.role !== "location") return null;
+  const id = scopeLocation(user.locationId ?? user.id);
+  if (!id) throw new Error(MSG_UNAUTHORIZED);
+  return id;
+}
+
 /** Req 11.7 — an absent Location means the Primary_Location (`locationId IS NULL`). */
 function scopeLocation(locationId?: string | null): string | null {
   const raw = locationId === null || locationId === undefined ? "" : String(locationId).trim();
@@ -267,9 +278,10 @@ async function loadSnapshot(
   partySize: number,
   locationId: string | null,
 ): Promise<Snapshot> {
-  const settings = await getResolvedSettings(tenantId);
+  // A branch uses only its own Booking Rules and Operating Hours.
+  const settings = await getResolvedSettings(tenantId, locationId);
   const now = tenantNow(settings.timezone, new Date());
-  const hours = await getHoursForWeekday(tenantId, dayOfWeekForDate(date));
+  const hours = await getHoursForWeekday(tenantId, dayOfWeekForDate(date), locationId);
   const tables = await listTables(tenantId, { locationId, includeInactive: true });
   const bookings = await listBlockingBookings(
     tenantId,
@@ -766,10 +778,11 @@ export const deleteRestaurantTableServerFn = createServerFn({ method: "POST" })
  * (Req 4.13, 5.4), so the form never renders a gap.
  */
 export const getRestaurantRulesServerFn = createServerFn({ method: "GET" }).handler(async () => {
-  const { tenantId, permission } = await requireRestaurant("restaurant_config", "view");
+  const { tenantId, permission, user } = await requireRestaurant("restaurant_config", "view");
+  const locationId = sessionBranchLocation(user);
 
-  const settings = await getResolvedSettings(tenantId);
-  const stored = await getHours(tenantId);
+  const settings = await getResolvedSettings(tenantId, locationId);
+  const stored = await getHours(tenantId, locationId);
 
   const hours: DayHours[] = Array.from({ length: 7 }, (_, dayOfWeek) => {
     const row = stored.find((h) => h.dayOfWeek === dayOfWeek);
@@ -794,12 +807,12 @@ export const saveRestaurantHoursServerFn = createServerFn({ method: "POST" })
     }) => data,
   )
   .handler(async ({ data }) => {
-    const { tenantId } = await requireRestaurant("restaurant_config", "operate");
+    const { tenantId, user } = await requireRestaurant("restaurant_config", "operate");
 
     // Req 4.2 — all seven days, all-or-nothing; `replaceHours` writes them in one
     // transaction so a partial save is impossible.
     const days = unwrap(validateOperatingHours(data?.days));
-    await replaceHours(tenantId, days);
+    await replaceHours(tenantId, days, sessionBranchLocation(user));
 
     return { success: true as const, hours: days };
   });
@@ -816,13 +829,13 @@ export const saveRestaurantSettingsServerFn = createServerFn({ method: "POST" })
     }) => data,
   )
   .handler(async ({ data }) => {
-    const { tenantId } = await requireRestaurant("restaurant_config", "operate");
+    const { tenantId, user } = await requireRestaurant("restaurant_config", "operate");
 
     // Req 4.8 — all-or-nothing, with a per-field message for each offender.
     const settings = unwrap(validateServiceSettings(data));
     // Req 4.12 — existing bookings carry their own Turn_Time snapshot, so this
     // write cannot move an existing Occupancy_Window.
-    await upsertSettings(tenantId, settings);
+    await upsertSettings(tenantId, settings, sessionBranchLocation(user));
 
     return { success: true as const, settings };
   });
@@ -1301,9 +1314,11 @@ async function occupancyForDate(
   tenantId: string,
   date: string,
   locationId: string | null,
-  settings: ServiceSettings,
+  mainSettings: ServiceSettings,
 ): Promise<DayOccupancy> {
-  const hours = await getHoursForWeekday(tenantId, dayOfWeekForDate(date));
+  // A branch's occupancy is measured against its own rules and hours.
+  const settings = locationId ? await getResolvedSettings(tenantId, locationId) : mainSettings;
+  const hours = await getHoursForWeekday(tenantId, dayOfWeekForDate(date), locationId);
   const tables = await listTables(tenantId, { locationId, includeInactive: true });
   const active = tables.filter((t) => t.state === "active");
 

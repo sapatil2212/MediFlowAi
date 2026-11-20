@@ -1060,6 +1060,82 @@ if (typeof window === "undefined") {
           /* column already exists */
         }
 
+        // Per-branch Operating Hours and Booking Rules. `locationKey` is the
+        // branch (Location.id) a row belongs to; '' is the main restaurant, so
+        // every existing row stays the main restaurant's. A branch starts with
+        // no rows of its own (closed, default rules) and never reads the main
+        // restaurant's. The new unique keys are added BEFORE the old
+        // tenant-only ones are dropped; until the old key is gone a branch
+        // insert fails instead of touching the main restaurant's row.
+        for (const t of ["RestaurantHours", "RestaurantSettings"]) {
+          try {
+            await conn.query(
+              `ALTER TABLE ${t} ADD COLUMN locationKey VARCHAR(255) NOT NULL DEFAULT ''`,
+            );
+          } catch (_) {
+            /* column already exists */
+          }
+        }
+        try {
+          await conn.query(
+            `ALTER TABLE RestaurantHours ADD UNIQUE KEY uq_resto_hours_loc (tenantId, locationKey, dayOfWeek)`,
+          );
+        } catch (_) {
+          /* key already exists */
+        }
+        try {
+          const [hasNew] = await conn.query(
+            `SHOW INDEX FROM RestaurantHours WHERE Key_name = 'uq_resto_hours_loc'`,
+          );
+          if (hasNew) await conn.query(`ALTER TABLE RestaurantHours DROP INDEX uq_resto_hours`);
+        } catch (_) {
+          /* old key already dropped */
+        }
+        try {
+          await conn.query(
+            `ALTER TABLE RestaurantSettings ADD UNIQUE KEY uq_resto_settings_loc (tenantId, locationKey)`,
+          );
+        } catch (_) {
+          /* key already exists */
+        }
+        try {
+          const [hasNew] = await conn.query(
+            `SHOW INDEX FROM RestaurantSettings WHERE Key_name = 'uq_resto_settings_loc'`,
+          );
+          // The inline "tenantId VARCHAR(255) NOT NULL UNIQUE" key is named tenantId.
+          if (hasNew) await conn.query(`ALTER TABLE RestaurantSettings DROP INDEX tenantId`);
+        } catch (_) {
+          /* old key already dropped */
+        }
+
+        // A branch's own Restaurant Profile (same columns as ClinicProfile). A
+        // branch with no row shows an empty profile, never the main one.
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantBranchProfile (
+              id               VARCHAR(255) PRIMARY KEY,
+              tenantId         VARCHAR(255) NOT NULL,
+              locationId       VARCHAR(255) NOT NULL,
+              clinicName       VARCHAR(255) NULL,
+              clinicianName    VARCHAR(255) NULL,
+              phone            VARCHAR(50) NULL,
+              practiceSize     VARCHAR(50) NULL,
+              email            VARCHAR(255) NULL,
+              contactNo        VARCHAR(50) NULL,
+              whatsappNo       VARCHAR(50) NULL,
+              landlineNo       VARCHAR(50) NULL,
+              address          VARCHAR(500) NULL,
+              services         TEXT NULL,
+              shortDescription TEXT NULL,
+              createdAt        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updatedAt        TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              UNIQUE KEY uq_resto_branch_profile (tenantId, locationId)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantBranchProfile table:", err.message);
+        }
+
         // Create RestaurantTokenCounter Table. The (tenantId, bookingDate)
         // primary key is the concurrency guarantee: INSERT ... ON DUPLICATE KEY
         // UPDATE lastToken = lastToken + 1 is atomic, so two concurrent bookings

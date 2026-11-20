@@ -143,9 +143,7 @@ vi.mock("./db", async (importOriginal) => {
     queryOne: async (sql: string, params: unknown[]) => {
       if (/FROM\s+Location/i.test(sql)) {
         const [tenantId, id] = params as string[];
-        return (
-          mockDb.branches.find((b) => b.tenantId === tenantId && b.id === id) ?? null
-        );
+        return mockDb.branches.find((b) => b.tenantId === tenantId && b.id === id) ?? null;
       }
       return null;
     },
@@ -201,8 +199,7 @@ const ownerB = () => session({ id: "owner-b", tenantId: TENANT_B });
 const receptionA = (plan = "Premium") =>
   session({ id: "recep-a", role: "reception", subscriptionPlan: plan });
 const doctorA = () => session({ id: "doc-a", role: "doctor" });
-const branchSessionA1 = () =>
-  session({ id: BRANCH_A1, role: "location", locationId: BRANCH_A1 });
+const branchSessionA1 = () => session({ id: BRANCH_A1, role: "location", locationId: BRANCH_A1 });
 const inactiveOwnerA = () => session({ isActive: false });
 
 interface BoundaryOptions {
@@ -220,12 +217,12 @@ interface BoundaryOptions {
 function resolveContextWith(
   sess: FakeSession,
   opts: BoundaryOptions = {},
-): (input: ResolveRestaurantSettingsContextInput) => Promise<AuthenticatedRestaurantSettingsContext> {
+): (
+  input: ResolveRestaurantSettingsContextInput,
+) => Promise<AuthenticatedRestaurantSettingsContext> {
   const boundary = createRestaurantSettingsBoundary({
     verifySession: async () => sess,
-    resolveFeatureAccess: opts.unresolved
-      ? () => null as never
-      : resolveFeatureAccess,
+    resolveFeatureAccess: opts.unresolved ? () => null as never : resolveFeatureAccess,
     findBranchById: async (tenantId, id) =>
       (opts.branches ?? []).find((b) => b.tenantId === tenantId && b.id === id) ?? null,
     now: () => new Date(BASE_NOW),
@@ -284,16 +281,40 @@ function createProfileStore() {
     },
   );
 
+  // A branch's own profile rows, keyed by `${tenantId}:${locationId}`.
+  const branchRows = new Map<string, StoredRestaurantProfile>();
+  const saveBranchProfile = vi.fn(
+    async (
+      tenantId: string,
+      locationId: string,
+      profile: RestaurantProfile,
+    ): Promise<StoredRestaurantProfile> => {
+      const stored: StoredRestaurantProfile = {
+        id: `branch-profile-${locationId}`,
+        tenantId,
+        ...profile,
+      };
+      branchRows.set(`${tenantId}:${locationId}`, stored);
+      return { ...stored };
+    },
+  );
+
   return {
     saveProfile,
-    snapshot: () => JSON.stringify([...rows.entries()]),
+    saveBranchProfile,
+    snapshot: () => JSON.stringify([[...rows.entries()], [...branchRows.entries()]]),
     deps: {
       getTenantProfile: async (tenantId: string) => {
         const row = rows.get(tenantId);
         return row ? { ...row } : null;
       },
+      getBranchProfile: async (tenantId: string, locationId: string) => {
+        const row = branchRows.get(`${tenantId}:${locationId}`);
+        return row ? { ...row } : null;
+      },
       getAccountSecurity: async (tenantId: string) => accountSecurity(tenantId),
       saveProfile,
+      saveBranchProfile,
     },
   };
 }
@@ -402,7 +423,9 @@ function createClosureStore() {
             id: r.id,
             date: r.date,
             scope:
-              r.scopeType === "table" ? { type: "table", tableId: r.tableId! } : { type: "restaurant" },
+              r.scopeType === "table"
+                ? { type: "table", tableId: r.tableId! }
+                : { type: "restaurant" },
             reason: r.reason,
             isHoliday: r.isHoliday,
             affectedBookingCount: 0,
@@ -441,7 +464,13 @@ interface AreaRow {
 function createAreaStore() {
   const areas: AreaRow[] = [
     { id: "area-a-primary", tenantId: TENANT_A, locationId: null, name: "Patio", displayOrder: 1 },
-    { id: "area-a-branch", tenantId: TENANT_A, locationId: BRANCH_A1, name: "Terrace", displayOrder: 1 },
+    {
+      id: "area-a-branch",
+      tenantId: TENANT_A,
+      locationId: BRANCH_A1,
+      name: "Terrace",
+      displayOrder: 1,
+    },
     { id: "area-b-primary", tenantId: TENANT_B, locationId: null, name: "Garden", displayOrder: 1 },
   ];
   let idCounter = 0;
@@ -453,15 +482,25 @@ function createAreaStore() {
     ): Promise<CreateDiningAreaResult> => {
       if (
         areas.some(
-          (a) => inScope(a, scope) && a.name.trim().toLowerCase() === input.name.trim().toLowerCase(),
+          (a) =>
+            inScope(a, scope) && a.name.trim().toLowerCase() === input.name.trim().toLowerCase(),
         )
       ) {
         return { status: "duplicate" };
       }
       const id = `area-new-${idCounter++}`;
       const displayOrder = input.displayOrder ?? areas.filter((a) => inScope(a, scope)).length + 1;
-      areas.push({ id, tenantId: scope.tenantId, locationId: scope.locationId, name: input.name, displayOrder });
-      return { status: "created", area: { id, name: input.name, displayOrder, tableCount: 0, locationId: scope.locationId } };
+      areas.push({
+        id,
+        tenantId: scope.tenantId,
+        locationId: scope.locationId,
+        name: input.name,
+        displayOrder,
+      });
+      return {
+        status: "created",
+        area: { id, name: input.name, displayOrder, tableCount: 0, locationId: scope.locationId },
+      };
     },
   );
 
@@ -492,7 +531,13 @@ function createAreaStore() {
           }));
         if (scoped.length > 0) return scoped;
         return [
-          { id: EFFECTIVE_MAIN_AREA_ID, name: "Main", displayOrder: 1, tableCount: 0, locationId: scope.locationId },
+          {
+            id: EFFECTIVE_MAIN_AREA_ID,
+            name: "Main",
+            displayOrder: 1,
+            tableCount: 0,
+            locationId: scope.locationId,
+          },
         ];
       },
       createDiningArea,
@@ -524,9 +569,27 @@ interface ItemRow {
 
 function createMenuStore() {
   const categories: CategoryRow[] = [
-    { id: "cat-a-primary", tenantId: TENANT_A, locationId: null, name: "Starters", displayOrder: 1 },
-    { id: "cat-a-branch", tenantId: TENANT_A, locationId: BRANCH_A1, name: "Branch Mains", displayOrder: 1 },
-    { id: "cat-b-primary", tenantId: TENANT_B, locationId: null, name: "B Starters", displayOrder: 1 },
+    {
+      id: "cat-a-primary",
+      tenantId: TENANT_A,
+      locationId: null,
+      name: "Starters",
+      displayOrder: 1,
+    },
+    {
+      id: "cat-a-branch",
+      tenantId: TENANT_A,
+      locationId: BRANCH_A1,
+      name: "Branch Mains",
+      displayOrder: 1,
+    },
+    {
+      id: "cat-b-primary",
+      tenantId: TENANT_B,
+      locationId: null,
+      name: "B Starters",
+      displayOrder: 1,
+    },
   ];
   const items: ItemRow[] = [
     mkItem("item-a-primary", PRIMARY_A, "cat-a-primary", "Soup"),
@@ -546,11 +609,35 @@ function createMenuStore() {
         if (!existing) return { status: "not_found" };
         existing.name = input.name;
         existing.displayOrder = input.displayOrder;
-        return { status: "saved", category: { id: existing.id, name: existing.name, displayOrder: existing.displayOrder, items: [], locationId: existing.locationId } };
+        return {
+          status: "saved",
+          category: {
+            id: existing.id,
+            name: existing.name,
+            displayOrder: existing.displayOrder,
+            items: [],
+            locationId: existing.locationId,
+          },
+        };
       }
       const id = `cat-new-${idCounter++}`;
-      categories.push({ id, tenantId: scope.tenantId, locationId: scope.locationId, name: input.name, displayOrder: input.displayOrder });
-      return { status: "saved", category: { id, name: input.name, displayOrder: input.displayOrder, items: [], locationId: scope.locationId } };
+      categories.push({
+        id,
+        tenantId: scope.tenantId,
+        locationId: scope.locationId,
+        name: input.name,
+        displayOrder: input.displayOrder,
+      });
+      return {
+        status: "saved",
+        category: {
+          id,
+          name: input.name,
+          displayOrder: input.displayOrder,
+          items: [],
+          locationId: scope.locationId,
+        },
+      };
     },
   );
 
@@ -568,14 +655,23 @@ function createMenuStore() {
         Object.assign(existing, input);
         return { status: "saved", item: { ...existing } };
       }
-      const row: ItemRow = { id: `item-new-${idCounter++}`, tenantId: scope.tenantId, locationId: scope.locationId, ...input };
+      const row: ItemRow = {
+        id: `item-new-${idCounter++}`,
+        tenantId: scope.tenantId,
+        locationId: scope.locationId,
+        ...input,
+      };
       items.push(row);
       return { status: "saved", item: { ...row } };
     },
   );
 
   const updateMenuItemState = vi.fn(
-    async (scope: RestaurantResourceScope, itemId: string, state: MenuItemState): Promise<SaveMenuItemResult> => {
+    async (
+      scope: RestaurantResourceScope,
+      itemId: string,
+      state: MenuItemState,
+    ): Promise<SaveMenuItemResult> => {
       const existing = items.find((i) => inScope(i, scope) && i.id === itemId);
       if (!existing) return { status: "not_found" };
       existing.state = state;
@@ -593,7 +689,10 @@ function createMenuStore() {
   );
 
   const confirmDeleteMenuCategory = vi.fn(
-    async (scope: RestaurantResourceScope, categoryId: string): Promise<DeleteMenuCategoryResult> => {
+    async (
+      scope: RestaurantResourceScope,
+      categoryId: string,
+    ): Promise<DeleteMenuCategoryResult> => {
       const cIdx = categories.findIndex((c) => inScope(c, scope) && c.id === categoryId);
       if (cIdx === -1) return { status: "not_found" };
       const kept = items.filter((i) => !(inScope(i, scope) && i.categoryId === categoryId));
@@ -621,7 +720,9 @@ function createMenuStore() {
             name: c.name,
             displayOrder: c.displayOrder,
             locationId: c.locationId,
-            items: items.filter((i) => inScope(i, scope) && i.categoryId === c.id).map<MenuItem>((i) => ({ ...i })),
+            items: items
+              .filter((i) => inScope(i, scope) && i.categoryId === c.id)
+              .map<MenuItem>((i) => ({ ...i })),
           })),
       saveMenuCategory,
       saveMenuItem,
@@ -633,7 +734,9 @@ function createMenuStore() {
       ): Promise<PreviewMenuCategoryDeletionResult> => {
         const category = categories.find((c) => inScope(c, scope) && c.id === categoryId);
         if (!category) return { status: "not_found" };
-        const itemCount = items.filter((i) => inScope(i, scope) && i.categoryId === categoryId).length;
+        const itemCount = items.filter(
+          (i) => inScope(i, scope) && i.categoryId === categoryId,
+        ).length;
         return { status: "preview", categoryId, itemCount, confirmationRequired: itemCount > 0 };
       },
       confirmDeleteMenuCategory,
@@ -641,7 +744,12 @@ function createMenuStore() {
   };
 }
 
-function mkItem(id: string, scope: RestaurantResourceScope, categoryId: string, name: string): ItemRow {
+function mkItem(
+  id: string,
+  scope: RestaurantResourceScope,
+  categoryId: string,
+  name: string,
+): ItemRow {
   return {
     id,
     tenantId: scope.tenantId,
@@ -670,8 +778,18 @@ function whatsAppStatus(): WhatsAppSettingsStatus {
 
 function createWhatsAppStore() {
   const configs = new Map<string, WhatsAppAlertConfig>();
-  configs.set(TENANT_A, { id: "wa-a", tenantId: TENANT_A, phoneNumber: "+15550000001", isEnabled: true });
-  configs.set(TENANT_B, { id: "wa-b", tenantId: TENANT_B, phoneNumber: "+15550000002", isEnabled: true });
+  configs.set(TENANT_A, {
+    id: "wa-a",
+    tenantId: TENANT_A,
+    phoneNumber: "+15550000001",
+    isEnabled: true,
+  });
+  configs.set(TENANT_B, {
+    id: "wa-b",
+    tenantId: TENANT_B,
+    phoneNumber: "+15550000002",
+    isEnabled: true,
+  });
 
   // External microservice/session state that must be byte-stable on refusal.
   const external = { initialized: false, disconnected: false, queued: [] as string[] };
@@ -697,10 +815,12 @@ function createWhatsAppStore() {
     external.disconnected = true;
     return { status: "ok" };
   });
-  const sendTestMessage = vi.fn(async (_t: string, phone: string): Promise<WhatsAppActionOutcome> => {
-    external.queued.push(phone);
-    return { status: "ok" };
-  });
+  const sendTestMessage = vi.fn(
+    async (_t: string, phone: string): Promise<WhatsAppActionOutcome> => {
+      external.queued.push(phone);
+      return { status: "ok" };
+    },
+  );
 
   return {
     saveWhatsAppConfig,
@@ -733,44 +853,82 @@ function createUserStore(seed: StoredSubUser[] = []) {
     reception: users.filter((u) => u.role === "reception").length,
   });
 
-  const createSubUser = vi.fn(async (tenantId: string, input: CreateSubUserInput): Promise<CreateSubUserResult> => {
-    if (users.some((u) => u.tenantId === tenantId && u.email.toLowerCase() === input.email.toLowerCase())) {
-      return { status: "duplicate" };
-    }
-    const id = `sub-${idCounter++}`;
-    users.push({ id, tenantId, name: input.name, email: input.email, phone: input.phone, role: input.role, isActive: input.isActive, profilePhoto: null });
-    return { status: "created", id };
-  });
-  const updateSubUser = vi.fn(async (tenantId: string, id: string, input: UpdateSubUserInput): Promise<UpdateSubUserResult> => {
-    const existing = users.find((u) => u.tenantId === tenantId && u.id === id);
-    if (!existing) return { status: "not_found" };
-    Object.assign(existing, { name: input.name, email: input.email, phone: input.phone, role: input.role, isActive: input.isActive });
-    return { status: "updated" };
-  });
-  const setSubUserActive = vi.fn(async (tenantId: string, id: string, isActive: boolean): Promise<SubUserLifecycleResult> => {
-    const existing = users.find((u) => u.tenantId === tenantId && u.id === id);
-    if (!existing) return { status: "not_found" };
-    existing.isActive = isActive;
-    return { status: "updated" };
-  });
-  const deleteSubUser = vi.fn(async (tenantId: string, id: string): Promise<DeleteSubUserResult> => {
-    const idx = users.findIndex((u) => u.tenantId === tenantId && u.id === id);
-    if (idx === -1) return { status: "not_found" };
-    users.splice(idx, 1);
-    return { status: "deleted" };
-  });
+  const createSubUser = vi.fn(
+    async (tenantId: string, input: CreateSubUserInput): Promise<CreateSubUserResult> => {
+      if (
+        users.some(
+          (u) => u.tenantId === tenantId && u.email.toLowerCase() === input.email.toLowerCase(),
+        )
+      ) {
+        return { status: "duplicate" };
+      }
+      const id = `sub-${idCounter++}`;
+      users.push({
+        id,
+        tenantId,
+        name: input.name,
+        email: input.email,
+        phone: input.phone,
+        role: input.role,
+        isActive: input.isActive,
+        profilePhoto: null,
+      });
+      return { status: "created", id };
+    },
+  );
+  const updateSubUser = vi.fn(
+    async (
+      tenantId: string,
+      id: string,
+      input: UpdateSubUserInput,
+    ): Promise<UpdateSubUserResult> => {
+      const existing = users.find((u) => u.tenantId === tenantId && u.id === id);
+      if (!existing) return { status: "not_found" };
+      Object.assign(existing, {
+        name: input.name,
+        email: input.email,
+        phone: input.phone,
+        role: input.role,
+        isActive: input.isActive,
+      });
+      return { status: "updated" };
+    },
+  );
+  const setSubUserActive = vi.fn(
+    async (tenantId: string, id: string, isActive: boolean): Promise<SubUserLifecycleResult> => {
+      const existing = users.find((u) => u.tenantId === tenantId && u.id === id);
+      if (!existing) return { status: "not_found" };
+      existing.isActive = isActive;
+      return { status: "updated" };
+    },
+  );
+  const deleteSubUser = vi.fn(
+    async (tenantId: string, id: string): Promise<DeleteSubUserResult> => {
+      const idx = users.findIndex((u) => u.tenantId === tenantId && u.id === id);
+      if (idx === -1) return { status: "not_found" };
+      users.splice(idx, 1);
+      return { status: "deleted" };
+    },
+  );
 
   return {
     createSubUser,
     updateSubUser,
     setSubUserActive,
     deleteSubUser,
-    snapshot: () => JSON.stringify(users.map((u) => ({ ...u })).sort((a, b) => a.id.localeCompare(b.id))),
+    snapshot: () =>
+      JSON.stringify(users.map((u) => ({ ...u })).sort((a, b) => a.id.localeCompare(b.id))),
     deps: {
-      listSubUsers: async (tenantId: string) => users.filter((u) => u.tenantId === tenantId).map((u) => ({ ...u })),
+      listSubUsers: async (tenantId: string) =>
+        users.filter((u) => u.tenantId === tenantId).map((u) => ({ ...u })),
       getSubUserRoleCounts: async () => roleCounts(),
       checkEmailUnique: async (tenantId: string, email: string, excludeId?: string) =>
-        !users.some((u) => u.tenantId === tenantId && u.email.toLowerCase() === email.toLowerCase() && u.id !== excludeId),
+        !users.some(
+          (u) =>
+            u.tenantId === tenantId &&
+            u.email.toLowerCase() === email.toLowerCase() &&
+            u.id !== excludeId,
+        ),
       getSubUserById: async (tenantId: string, id: string) =>
         users.find((u) => u.tenantId === tenantId && u.id === id) ?? null,
       createSubUser,
@@ -802,20 +960,50 @@ function createBranchStore(seed: StoredBranch[] = []) {
   const branches: StoredBranch[] = seed.map((b) => ({ ...b }));
   let idCounter = 0;
 
-  const createBranch = vi.fn(async (tenantId: string, input: CreateBranchInput): Promise<CreateBranchResult> => {
-    if (branches.some((b) => b.tenantId === tenantId && b.email.toLowerCase() === input.email.toLowerCase())) {
-      return { status: "duplicate" };
-    }
-    const id = `branch-new-${idCounter++}`;
-    branches.push({ id, tenantId, name: input.name, email: input.email, phone: input.phone, address: input.address, city: input.city, state: input.state, pincode: input.pincode, managerName: input.managerName, profilePhoto: null, isActive: true });
-    return { status: "created", id };
-  });
-  const updateBranch = vi.fn(async (tenantId: string, id: string, input: UpdateBranchInput): Promise<UpdateBranchResult> => {
-    const existing = branches.find((b) => b.tenantId === tenantId && b.id === id);
-    if (!existing) return { status: "not_found" };
-    Object.assign(existing, { name: input.name, phone: input.phone, address: input.address, city: input.city, state: input.state, pincode: input.pincode, managerName: input.managerName, isActive: input.isActive });
-    return { status: "updated" };
-  });
+  const createBranch = vi.fn(
+    async (tenantId: string, input: CreateBranchInput): Promise<CreateBranchResult> => {
+      if (
+        branches.some(
+          (b) => b.tenantId === tenantId && b.email.toLowerCase() === input.email.toLowerCase(),
+        )
+      ) {
+        return { status: "duplicate" };
+      }
+      const id = `branch-new-${idCounter++}`;
+      branches.push({
+        id,
+        tenantId,
+        name: input.name,
+        email: input.email,
+        phone: input.phone,
+        address: input.address,
+        city: input.city,
+        state: input.state,
+        pincode: input.pincode,
+        managerName: input.managerName,
+        profilePhoto: null,
+        isActive: true,
+      });
+      return { status: "created", id };
+    },
+  );
+  const updateBranch = vi.fn(
+    async (tenantId: string, id: string, input: UpdateBranchInput): Promise<UpdateBranchResult> => {
+      const existing = branches.find((b) => b.tenantId === tenantId && b.id === id);
+      if (!existing) return { status: "not_found" };
+      Object.assign(existing, {
+        name: input.name,
+        phone: input.phone,
+        address: input.address,
+        city: input.city,
+        state: input.state,
+        pincode: input.pincode,
+        managerName: input.managerName,
+        isActive: input.isActive,
+      });
+      return { status: "updated" };
+    },
+  );
   const setBranchActive = vi.fn(async (tenantId: string, id: string, isActive: boolean) => {
     const existing = branches.find((b) => b.tenantId === tenantId && b.id === id);
     if (!existing) return { status: "not_found" as const };
@@ -834,12 +1022,20 @@ function createBranchStore(seed: StoredBranch[] = []) {
     updateBranch,
     setBranchActive,
     deleteBranch,
-    snapshot: () => JSON.stringify(branches.map((b) => ({ ...b })).sort((a, b) => a.id.localeCompare(b.id))),
+    snapshot: () =>
+      JSON.stringify(branches.map((b) => ({ ...b })).sort((a, b) => a.id.localeCompare(b.id))),
     deps: {
-      listBranches: async (tenantId: string) => branches.filter((b) => b.tenantId === tenantId).map((b) => ({ ...b })),
-      getBranchCount: async (tenantId: string) => branches.filter((b) => b.tenantId === tenantId).length,
+      listBranches: async (tenantId: string) =>
+        branches.filter((b) => b.tenantId === tenantId).map((b) => ({ ...b })),
+      getBranchCount: async (tenantId: string) =>
+        branches.filter((b) => b.tenantId === tenantId).length,
       checkEmailUnique: async (tenantId: string, email: string, excludeId?: string) =>
-        !branches.some((b) => b.tenantId === tenantId && b.email.toLowerCase() === email.toLowerCase() && b.id !== excludeId),
+        !branches.some(
+          (b) =>
+            b.tenantId === tenantId &&
+            b.email.toLowerCase() === email.toLowerCase() &&
+            b.id !== excludeId,
+        ),
       createBranch,
       updateBranch,
       setBranchActive,
@@ -890,7 +1086,9 @@ function freshConfigStores(): ConfigStores {
 }
 
 function configServices(
-  resolveContext: (input: ResolveRestaurantSettingsContextInput) => Promise<AuthenticatedRestaurantSettingsContext>,
+  resolveContext: (
+    input: ResolveRestaurantSettingsContextInput,
+  ) => Promise<AuthenticatedRestaurantSettingsContext>,
   stores: ConfigStores,
 ) {
   return {
@@ -949,7 +1147,12 @@ const configMutations: ConfigMutation[] = [
   {
     name: "closure create",
     run: (s) =>
-      s.closure.create({ date: "2026-05-01", scope: { type: "restaurant" }, reason: "Holiday", isHoliday: true }),
+      s.closure.create({
+        date: "2026-05-01",
+        scope: { type: "restaurant" },
+        reason: "Holiday",
+        isHoliday: true,
+      }),
     spy: (st) => st.closure.createClosureDay,
   },
   {
@@ -990,7 +1193,14 @@ describe("restaurant_config permission matrix (Req 10.1-10.4, 10.11)", () => {
       const stores = freshConfigStores();
       const services = configServices(resolveContextWith(branchSessionA1(), { branches }), stores);
       await expect(mutation.run(services)).resolves.toBeDefined();
-      expect(mutation.spy(stores)).toHaveBeenCalledTimes(1);
+      if (mutation.name === "profile save") {
+        // A branch saves its own profile; the main restaurant's is untouched.
+        expect(stores.profile.saveBranchProfile).toHaveBeenCalledTimes(1);
+        expect(stores.profile.saveBranchProfile.mock.calls[0][1]).toBe(BRANCH_A1);
+        expect(stores.profile.saveProfile).not.toHaveBeenCalled();
+      } else {
+        expect(mutation.spy(stores)).toHaveBeenCalledTimes(1);
+      }
     }
   });
 
@@ -1097,10 +1307,13 @@ describe("restaurant_config tenant and location isolation (Req 9.3-9.7, 10.11, 1
 
     expect((await services.closure.remove({ closureId: "cl-b-primary" })).status).toBe("not_found");
     expect((await services.area.remove({ areaId: "area-b-primary" })).status).toBe("not_found");
-    expect((await services.menu.confirmCategoryDeletion({ categoryId: "cat-b-primary" })).status).toBe(
-      "not_found",
-    );
-    const edit = await services.menu.saveCategory({ categoryId: "cat-b-primary", name: "Hijacked" });
+    expect(
+      (await services.menu.confirmCategoryDeletion({ categoryId: "cat-b-primary" })).status,
+    ).toBe("not_found");
+    const edit = await services.menu.saveCategory({
+      categoryId: "cat-b-primary",
+      name: "Hijacked",
+    });
     expect(edit.status).toBe("not_found");
 
     // Tenant B rows are byte-for-byte unchanged.
@@ -1115,9 +1328,9 @@ describe("restaurant_config tenant and location isolation (Req 9.3-9.7, 10.11, 1
     // The branch-scoped ids are invisible to the primary scope -> not found.
     expect((await services.closure.remove({ closureId: "cl-a-branch" })).status).toBe("not_found");
     expect((await services.area.remove({ areaId: "area-a-branch" })).status).toBe("not_found");
-    expect((await services.menu.confirmCategoryDeletion({ categoryId: "cat-a-branch" })).status).toBe(
-      "not_found",
-    );
+    expect(
+      (await services.menu.confirmCategoryDeletion({ categoryId: "cat-a-branch" })).status,
+    ).toBe("not_found");
     expect(snapshotConfig(stores)).toEqual(before);
   });
 
@@ -1128,11 +1341,13 @@ describe("restaurant_config tenant and location isolation (Req 9.3-9.7, 10.11, 1
 
     // A branch-scoped closure is reachable only under the selected branch scope.
     expect(
-      (await services.closure.remove({ closureId: "cl-a-branch", requestedLocationId: BRANCH_A1 })).status,
+      (await services.closure.remove({ closureId: "cl-a-branch", requestedLocationId: BRANCH_A1 }))
+        .status,
     ).toBe("deleted");
     // The primary closure is NOT reachable while the branch is selected.
     expect(
-      (await services.closure.remove({ closureId: "cl-a-primary", requestedLocationId: BRANCH_A1 })).status,
+      (await services.closure.remove({ closureId: "cl-a-primary", requestedLocationId: BRANCH_A1 }))
+        .status,
     ).toBe("not_found");
   });
 
@@ -1152,7 +1367,10 @@ describe("restaurant_config branch session scope forcing (Req 9.6, 10.11, 10.12)
 
   it("forces a branch session to its own scope on reads (never the primary)", async () => {
     const stores = freshConfigStores();
-    const services = configServices(resolveContextWith(branchSessionA1(), { branches: activeBranch }), stores);
+    const services = configServices(
+      resolveContextWith(branchSessionA1(), { branches: activeBranch }),
+      stores,
+    );
 
     const menu = await services.menu.list();
     expect(menu.categories.map((c) => c.id)).toEqual(["cat-a-branch"]);
@@ -1160,7 +1378,10 @@ describe("restaurant_config branch session scope forcing (Req 9.6, 10.11, 10.12)
 
   it("prevents a branch session from reaching the primary or another branch", async () => {
     const stores = freshConfigStores();
-    const services = configServices(resolveContextWith(branchSessionA1(), { branches: activeBranch }), stores);
+    const services = configServices(
+      resolveContextWith(branchSessionA1(), { branches: activeBranch }),
+      stores,
+    );
 
     // A branch-scoped delete of the primary closure resolves to not-found.
     expect((await services.closure.remove({ closureId: "cl-a-primary" })).status).toBe("not_found");
@@ -1172,7 +1393,9 @@ describe("restaurant_config branch session scope forcing (Req 9.6, 10.11, 10.12)
     const stores = freshConfigStores();
     const spoof = session({ id: BRANCH_A1, role: "location", locationId: BRANCH_A2 });
     const services = configServices(
-      resolveContextWith(spoof, { branches: [{ id: BRANCH_A2, tenantId: TENANT_A, isActive: true }] }),
+      resolveContextWith(spoof, {
+        branches: [{ id: BRANCH_A2, tenantId: TENANT_A, isActive: true }],
+      }),
       stores,
     );
     await expect(services.menu.list()).rejects.toThrow(MSG_RESTAURANT_SETTINGS_UNAUTHORIZED);
@@ -1181,7 +1404,9 @@ describe("restaurant_config branch session scope forcing (Req 9.6, 10.11, 10.12)
   it("rejects a branch session whose branch is inactive", async () => {
     const stores = freshConfigStores();
     const services = configServices(
-      resolveContextWith(branchSessionA1(), { branches: [{ id: BRANCH_A1, tenantId: TENANT_A, isActive: false }] }),
+      resolveContextWith(branchSessionA1(), {
+        branches: [{ id: BRANCH_A1, tenantId: TENANT_A, isActive: false }],
+      }),
       stores,
     );
     await expect(services.menu.list()).rejects.toThrow(MSG_RESTAURANT_SETTINGS_UNAUTHORIZED);
@@ -1217,7 +1442,10 @@ const whatsAppMutations: WhatsAppMutation[] = [
 ];
 
 function whatsAppService(store: WhatsAppStore, sess: FakeSession, opts: BoundaryOptions = {}) {
-  return createWhatsAppSettingsService({ resolveContext: resolveContextWith(sess, opts), ...store.deps });
+  return createWhatsAppSettingsService({
+    resolveContext: resolveContextWith(sess, opts),
+    ...store.deps,
+  });
 }
 
 describe("whatsapp permission matrix (Req 7.10, 10.9, 10.10)", () => {
@@ -1230,10 +1458,30 @@ describe("whatsapp permission matrix (Req 7.10, 10.9, 10.10)", () => {
   });
 
   const whatsAppRefusals = [
-    { label: "view_only (reception, Premium)", sess: () => receptionA(), opts: {}, message: MSG_NOT_AUTHORISED_WHATSAPP },
-    { label: "none (owner, Basic plan)", sess: () => session({ subscriptionPlan: "Basic" }), opts: {}, message: MSG_NOT_AUTHORISED_WHATSAPP },
-    { label: "unresolved access (owner)", sess: () => ownerA(), opts: { unresolved: true }, message: MSG_NOT_AUTHORISED_WHATSAPP },
-    { label: "inactive child account", sess: () => inactiveOwnerA(), opts: {}, message: MSG_RESTAURANT_SETTINGS_UNAUTHORIZED },
+    {
+      label: "view_only (reception, Premium)",
+      sess: () => receptionA(),
+      opts: {},
+      message: MSG_NOT_AUTHORISED_WHATSAPP,
+    },
+    {
+      label: "none (owner, Basic plan)",
+      sess: () => session({ subscriptionPlan: "Basic" }),
+      opts: {},
+      message: MSG_NOT_AUTHORISED_WHATSAPP,
+    },
+    {
+      label: "unresolved access (owner)",
+      sess: () => ownerA(),
+      opts: { unresolved: true },
+      message: MSG_NOT_AUTHORISED_WHATSAPP,
+    },
+    {
+      label: "inactive child account",
+      sess: () => inactiveOwnerA(),
+      opts: {},
+      message: MSG_RESTAURANT_SETTINGS_UNAUTHORIZED,
+    },
   ];
 
   for (const refusal of whatsAppRefusals) {
@@ -1261,9 +1509,9 @@ describe("whatsapp permission matrix (Req 7.10, 10.9, 10.10)", () => {
 
   it("refuses the whatsapp status read entirely when the feature is not visible (Basic plan)", async () => {
     const store = createWhatsAppStore();
-    await expect(whatsAppService(store, session({ subscriptionPlan: "Basic" })).status({})).rejects.toThrow(
-      MSG_RESTAURANT_SETTINGS_UNAUTHORIZED,
-    );
+    await expect(
+      whatsAppService(store, session({ subscriptionPlan: "Basic" })).status({}),
+    ).rejects.toThrow(MSG_RESTAURANT_SETTINGS_UNAUTHORIZED);
   });
 });
 
@@ -1284,12 +1532,26 @@ const userMutations: UserMutation[] = [
   {
     name: "create",
     run: (svc) =>
-      svc.create({ name: "Ada Lin", email: "ada@example.com", phone: "", role: "doctor", password: "supersecret", confirmation: "supersecret" }),
+      svc.create({
+        name: "Ada Lin",
+        email: "ada@example.com",
+        phone: "",
+        role: "doctor",
+        password: "supersecret",
+        confirmation: "supersecret",
+      }),
     spy: (st) => st.createSubUser,
   },
   {
     name: "update",
-    run: (svc) => svc.update({ id: "sub-a", name: "Sam II", email: "sam@example.com", phone: "555-0201", role: "doctor" }),
+    run: (svc) =>
+      svc.update({
+        id: "sub-a",
+        name: "Sam II",
+        email: "sam@example.com",
+        phone: "555-0201",
+        role: "doctor",
+      }),
     spy: (st) => st.updateSubUser,
   },
   {
@@ -1306,7 +1568,18 @@ describe("users permission matrix (Req 8.15, 10.5, 10.6)", () => {
     // create
     let store = createUserStore();
     let svc = createRestaurantUserService({ ...store.deps });
-    expect((await svc.create({ name: "Ada", email: "ada@example.com", phone: "", role: "doctor", password: "supersecret", confirmation: "supersecret" })).status).toBe("created");
+    expect(
+      (
+        await svc.create({
+          name: "Ada",
+          email: "ada@example.com",
+          phone: "",
+          role: "doctor",
+          password: "supersecret",
+          confirmation: "supersecret",
+        })
+      ).status,
+    ).toBe("created");
     expect(store.createSubUser).toHaveBeenCalledTimes(1);
 
     // update / deactivate / delete against a seeded row
@@ -1320,10 +1593,30 @@ describe("users permission matrix (Req 8.15, 10.5, 10.6)", () => {
   });
 
   const userRefusals = [
-    { label: "none (reception)", session: () => receptionA(), branches: [] as typeof mockDb.branches, message: MSG_NOT_AUTHORISED_USERS },
-    { label: "none (branch/location session)", session: () => branchSessionA1(), branches: [{ id: BRANCH_A1, tenantId: TENANT_A, isActive: true }], message: MSG_NOT_AUTHORISED_USERS },
-    { label: "unentitled (inactive subscription owner)", session: () => session({ subscriptionStatus: "Cancelled" }), branches: [], message: MSG_NOT_AUTHORISED_USERS },
-    { label: "inactive child account", session: () => inactiveOwnerA(), branches: [], message: MSG_RESTAURANT_SETTINGS_UNAUTHORIZED },
+    {
+      label: "none (reception)",
+      session: () => receptionA(),
+      branches: [] as typeof mockDb.branches,
+      message: MSG_NOT_AUTHORISED_USERS,
+    },
+    {
+      label: "none (branch/location session)",
+      session: () => branchSessionA1(),
+      branches: [{ id: BRANCH_A1, tenantId: TENANT_A, isActive: true }],
+      message: MSG_NOT_AUTHORISED_USERS,
+    },
+    {
+      label: "unentitled (inactive subscription owner)",
+      session: () => session({ subscriptionStatus: "Cancelled" }),
+      branches: [],
+      message: MSG_NOT_AUTHORISED_USERS,
+    },
+    {
+      label: "inactive child account",
+      session: () => inactiveOwnerA(),
+      branches: [],
+      message: MSG_RESTAURANT_SETTINGS_UNAUTHORIZED,
+    },
   ];
 
   for (const refusal of userRefusals) {
@@ -1351,7 +1644,17 @@ describe("users permission matrix (Req 8.15, 10.5, 10.6)", () => {
     const before = store.snapshot();
     const svc = createRestaurantUserService({ ...store.deps });
 
-    expect((await svc.update({ id: "sub-b", name: "X", email: "b@example.com", phone: "", role: "doctor" })).status).toBe("not_found");
+    expect(
+      (
+        await svc.update({
+          id: "sub-b",
+          name: "X",
+          email: "b@example.com",
+          phone: "",
+          role: "doctor",
+        })
+      ).status,
+    ).toBe("not_found");
     expect((await svc.setActive({ id: "sub-b", isActive: false })).status).toBe("not_found");
     expect((await svc.delete({ id: "sub-b" })).status).toBe("not_found");
     expect(store.snapshot()).toBe(before);
@@ -1375,12 +1678,33 @@ const branchMutations: BranchMutation[] = [
   {
     name: "create",
     run: (svc) =>
-      svc.create({ name: "New Branch", email: "new@example.com", phone: "", address: "", city: "", state: "", pincode: "", managerName: "", password: "supersecret", confirmation: "supersecret" }),
+      svc.create({
+        name: "New Branch",
+        email: "new@example.com",
+        phone: "",
+        address: "",
+        city: "",
+        state: "",
+        pincode: "",
+        managerName: "",
+        password: "supersecret",
+        confirmation: "supersecret",
+      }),
     spy: (st) => st.createBranch,
   },
   {
     name: "update",
-    run: (svc) => svc.update({ id: BRANCH_A1, name: "Renamed", phone: "", address: "", city: "", state: "", pincode: "", managerName: "" }),
+    run: (svc) =>
+      svc.update({
+        id: BRANCH_A1,
+        name: "Renamed",
+        phone: "",
+        address: "",
+        city: "",
+        state: "",
+        pincode: "",
+        managerName: "",
+      }),
     spy: (st) => st.updateBranch,
   },
   {
@@ -1397,7 +1721,22 @@ describe("branches permission matrix (Req 9.8, 10.7, 10.8)", () => {
     // create against an empty tenant (Premium permits 1 branch)
     let store = createBranchStore();
     let svc = createRestaurantBranchService({ ...store.deps });
-    expect((await svc.create({ name: "Downtown", email: "dt@example.com", phone: "", address: "", city: "", state: "", pincode: "", managerName: "", password: "supersecret", confirmation: "supersecret" })).status).toBe("created");
+    expect(
+      (
+        await svc.create({
+          name: "Downtown",
+          email: "dt@example.com",
+          phone: "",
+          address: "",
+          city: "",
+          state: "",
+          pincode: "",
+          managerName: "",
+          password: "supersecret",
+          confirmation: "supersecret",
+        })
+      ).status,
+    ).toBe("created");
     expect(store.createBranch).toHaveBeenCalledTimes(1);
 
     for (const mutation of branchMutations.slice(1)) {
@@ -1410,9 +1749,21 @@ describe("branches permission matrix (Req 9.8, 10.7, 10.8)", () => {
   });
 
   const branchRefusals = [
-    { label: "none (reception)", session: () => receptionA(), message: MSG_NOT_AUTHORISED_LOCATIONS },
-    { label: "unentitled (Basic plan owner)", session: () => session({ subscriptionPlan: "Basic" }), message: MSG_NOT_AUTHORISED_LOCATIONS },
-    { label: "inactive child account", session: () => inactiveOwnerA(), message: MSG_RESTAURANT_SETTINGS_UNAUTHORIZED },
+    {
+      label: "none (reception)",
+      session: () => receptionA(),
+      message: MSG_NOT_AUTHORISED_LOCATIONS,
+    },
+    {
+      label: "unentitled (Basic plan owner)",
+      session: () => session({ subscriptionPlan: "Basic" }),
+      message: MSG_NOT_AUTHORISED_LOCATIONS,
+    },
+    {
+      label: "inactive child account",
+      session: () => inactiveOwnerA(),
+      message: MSG_RESTAURANT_SETTINGS_UNAUTHORIZED,
+    },
   ];
 
   for (const refusal of branchRefusals) {
@@ -1440,7 +1791,20 @@ describe("branches permission matrix (Req 9.8, 10.7, 10.8)", () => {
     const before = store.snapshot();
     const svc = createRestaurantBranchService({ ...store.deps });
 
-    expect((await svc.update({ id: "branch-b-1", name: "X", phone: "", address: "", city: "", state: "", pincode: "", managerName: "" })).status).toBe("not_found");
+    expect(
+      (
+        await svc.update({
+          id: "branch-b-1",
+          name: "X",
+          phone: "",
+          address: "",
+          city: "",
+          state: "",
+          pincode: "",
+          managerName: "",
+        })
+      ).status,
+    ).toBe("not_found");
     expect((await svc.setActive({ id: "branch-b-1", isActive: false })).status).toBe("not_found");
     expect((await svc.delete({ id: "branch-b-1" })).status).toBe("not_found");
     expect(store.snapshot()).toBe(before);

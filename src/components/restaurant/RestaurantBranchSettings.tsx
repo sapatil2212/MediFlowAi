@@ -38,6 +38,7 @@
 // default, exactly like `RestaurantUsersSettings.tsx`.
 // ─────────────────────────────────────────────────────────────────────────────
 import { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -139,8 +140,74 @@ function errorMap(errors: FieldError[]): Record<string, string> {
   return map;
 }
 
+const errorInputClass = "border-red-300 bg-red-50/40 focus:border-red-400";
+const sectionClass = "text-[10px] font-bold uppercase tracking-wider text-zinc-500";
+
 function FieldMessage({ message }: { message: string }) {
-  return <span className="mt-1 block pl-1 text-[10px] font-bold text-red-500">{message}</span>;
+  return (
+    <span
+      role="alert"
+      className="mt-1 flex items-center gap-1 pl-1 text-[10px] font-bold text-red-500"
+    >
+      <AlertCircle className="h-3 w-3 shrink-0" />
+      {message}
+    </span>
+  );
+}
+
+/** One labelled form field with its own error directly underneath. */
+function FormField({
+  label,
+  required = false,
+  error,
+  className,
+  children,
+}: {
+  label: string;
+  required?: boolean;
+  error?: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <label className={cn("block", className)}>
+      <span className={labelClass}>
+        {label}
+        {required ? <span className="text-red-400"> *</span> : null}
+      </span>
+      {children}
+      {error ? <FieldMessage message={error} /> : null}
+    </label>
+  );
+}
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * Client-side checks so obvious mistakes show under the field before any
+ * server call. The server repeats every check; this is only for fast feedback.
+ */
+function validateBranchForm(form: BranchFormState): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const isCreate = form.id === null;
+  if (!form.name.trim()) errors.name = "Branch name is required";
+  if (isCreate) {
+    const email = form.email.trim();
+    if (!email) errors.email = "Login email is required";
+    else if (!EMAIL_PATTERN.test(email)) errors.email = "Enter a valid email address";
+  }
+  const wantsPassword = isCreate || form.password !== "" || form.confirmation !== "";
+  if (wantsPassword) {
+    if (!form.password) errors.password = "Password is required";
+    else if (form.password.length < 8) errors.password = "Use at least 8 characters";
+    if (!form.confirmation) errors.confirmation = "Confirm the password";
+    else if (form.password && form.confirmation !== form.password) {
+      errors.confirmation = "Passwords do not match";
+    }
+  }
+  const pincode = form.pincode.trim();
+  if (pincode && !/^[0-9A-Za-z -]{3,10}$/.test(pincode)) errors.pincode = "Enter a valid pincode";
+  return errors;
 }
 
 /** Joins the address/city/state/pincode fragments a Branch has into one line. */
@@ -286,7 +353,39 @@ export function RestaurantBranchSettings({
   const closeForm = () => {
     setForm(null);
     setFieldErrors({});
+    setFormError(null);
+    setUpgradeMessage(null);
   };
+
+  /** Updates one field and clears that field's error. */
+  const updateField = (field: keyof BranchFormState, value: string) => {
+    setForm((f) => (f ? { ...f, [field]: value } : f));
+    setFieldErrors((errors) => {
+      if (!errors[field]) return errors;
+      const next = { ...errors };
+      delete next[field];
+      return next;
+    });
+  };
+
+  // While the pop-up is open: Escape closes it and the page behind does not scroll.
+  const formOpen = form !== null;
+  useEffect(() => {
+    if (!formOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !saving) {
+        setForm(null);
+        setFieldErrors({});
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [formOpen, saving]);
 
   // ── Create / edit submit ────────────────────────────────────────────────────
 
@@ -295,7 +394,9 @@ export function RestaurantBranchSettings({
       e.preventDefault();
       if (!canManage || !form) return;
       clearFeedback();
-      setFieldErrors({});
+      const localErrors = validateBranchForm(form);
+      setFieldErrors(localErrors);
+      if (Object.keys(localErrors).length > 0) return;
       setSaving(true);
       try {
         if (form.id) {
@@ -352,8 +453,11 @@ export function RestaurantBranchSettings({
           } else if (result.status === "plan_limit_exceeded") {
             // Plan-limit refusal plus the upgrade navigation control.
             setUpgradeMessage(result.message);
+          } else if (result.status === "email_taken") {
+            // The in-use email belongs under the email field; no branch created.
+            setFieldErrors({ email: result.message });
           } else {
-            // email_taken / storage_failed — stable message, no branch created.
+            // storage_failed — stable message, no branch created.
             setFormError(result.message);
           }
         }
@@ -422,15 +526,27 @@ export function RestaurantBranchSettings({
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
-        <div>
-          <h3 className="text-sm font-bold text-zinc-900">Branches</h3>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <h3 className="flex items-center gap-2 text-sm font-bold text-zinc-900">
+            Branches
+            {loading && <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-400" />}
+          </h3>
           <p className="text-[11px] font-semibold text-zinc-400">
             Each branch registers its own dining tables, dining areas, menu, and closure days
             {!canManage && " · view only"}
           </p>
         </div>
-        {loading && <Loader2 className="h-4 w-4 animate-spin text-zinc-400" />}
+        {/* Req 9.8 — the create control, absent entirely under view_only. */}
+        {canManage && (
+          <button
+            type="button"
+            onClick={openCreate}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-zinc-950 px-4 py-2 text-[11px] font-bold text-white hover:bg-zinc-800 cursor-pointer transition-colors"
+          >
+            <Plus className="h-3.5 w-3.5" /> Add a branch
+          </button>
+        )}
       </div>
 
       {/* The centralized location plan-limit message of the current subscription. */}
@@ -459,32 +575,11 @@ export function RestaurantBranchSettings({
         </p>
       )}
 
-      {formError && (
+      {/* Delete / activation failures. Create/edit failures show inside the pop-up. */}
+      {formError && !form && (
         <p role="alert" className="flex items-center gap-1 text-[11px] font-bold text-red-500">
           <AlertCircle className="h-3.5 w-3.5" /> {formError}
         </p>
-      )}
-
-      {/* A plan-limit refusal plus the upgrade navigation control. */}
-      {upgradeMessage && (
-        <div
-          role="alert"
-          data-testid="branches-upgrade"
-          className="flex flex-wrap items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] font-bold text-amber-700"
-        >
-          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-          <span className="flex-1">{upgradeMessage}</span>
-          {onUpgrade && (
-            <button
-              type="button"
-              onClick={onUpgrade}
-              data-testid="branches-upgrade-button"
-              className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-3 py-1 text-[10px] font-bold text-white hover:bg-amber-600 cursor-pointer transition-colors"
-            >
-              Upgrade plan <ArrowUpRight className="h-3 w-3" />
-            </button>
-          )}
-        </div>
       )}
 
       {success && (
@@ -495,8 +590,14 @@ export function RestaurantBranchSettings({
 
       {/* Req 9.2 — the branch directory with name, address, contact, active state. */}
       {branches.length === 0 && !loading ? (
-        <div className="rounded-2xl border border-dashed border-zinc-200 py-10 text-center text-xs font-semibold text-zinc-400">
-          No branches yet.
+        <div className="rounded-2xl border border-dashed border-zinc-200 px-4 py-10 text-center">
+          <Building2 className="mx-auto h-6 w-6 text-zinc-300" />
+          <p className="mt-2 text-xs font-bold text-zinc-500">No branches yet.</p>
+          {canManage && (
+            <p className="mt-1 text-[11px] font-semibold text-zinc-400">
+              Use “Add a branch” to give a new location its own login and dashboard.
+            </p>
+          )}
         </div>
       ) : (
         <div
@@ -659,184 +760,281 @@ export function RestaurantBranchSettings({
         </div>
       )}
 
-      {/* Req 9.8 — the create control, absent entirely under view_only. */}
-      {canManage && !form && (
-        <button
-          type="button"
-          onClick={openCreate}
-          className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-4 py-2 text-[11px] font-bold text-zinc-600 hover:bg-zinc-50 cursor-pointer transition-colors"
-        >
-          <Plus className="h-3.5 w-3.5 text-brand" /> Add a branch
-        </button>
-      )}
-
-      {/* The create/edit form. Its submit is the create/edit confirmation. */}
-      {canManage && form && (
-        <form onSubmit={submit} className="space-y-3 rounded-2xl border border-zinc-200 p-4">
-          <div className="flex items-center gap-2">
-            <Building2 className="h-4 w-4 text-brand" />
-            <h4 className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-              {form.id ? "Edit branch" : "Add a branch"}
-            </h4>
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="block">
-              <span className={labelClass}>Branch name</span>
-              <input
-                type="text"
-                value={form.name}
-                onChange={(e) => setForm((f) => (f ? { ...f, name: e.target.value } : f))}
-                placeholder="Andheri Branch"
-                maxLength={100}
-                aria-label="Branch name"
-                className={cn(inputClass, fieldErrors.name && "border-red-300")}
-              />
-              {fieldErrors.name && <FieldMessage message={fieldErrors.name} />}
-            </label>
-            <label className="block">
-              <span className={labelClass}>
-                {form.id ? "Login email (not editable)" : "Login email"}
-              </span>
-              <input
-                type="email"
-                value={form.email}
-                onChange={(e) => setForm((f) => (f ? { ...f, email: e.target.value } : f))}
-                placeholder="andheri.branch@example.com"
-                aria-label="Branch login email"
-                disabled={form.id !== null}
-                className={cn(inputClass, fieldErrors.email && "border-red-300")}
-              />
-              {fieldErrors.email && <FieldMessage message={fieldErrors.email} />}
-            </label>
-            <label className="block">
-              <span className={labelClass}>Phone (optional)</span>
-              <input
-                type="tel"
-                value={form.phone}
-                onChange={(e) => setForm((f) => (f ? { ...f, phone: e.target.value } : f))}
-                placeholder="+91 98765 43210"
-                aria-label="Branch phone"
-                className={inputClass}
-              />
-            </label>
-            <label className="block">
-              <span className={labelClass}>Manager name (optional)</span>
-              <input
-                type="text"
-                value={form.managerName}
-                onChange={(e) => setForm((f) => (f ? { ...f, managerName: e.target.value } : f))}
-                placeholder="Rohan Mehta"
-                aria-label="Branch manager name"
-                className={inputClass}
-              />
-            </label>
-            <label className="block sm:col-span-2">
-              <span className={labelClass}>Address (optional)</span>
-              <input
-                type="text"
-                value={form.address}
-                onChange={(e) => setForm((f) => (f ? { ...f, address: e.target.value } : f))}
-                placeholder="12, MG Road, Andheri West"
-                aria-label="Branch address"
-                className={inputClass}
-              />
-            </label>
-            <label className="block">
-              <span className={labelClass}>City (optional)</span>
-              <input
-                type="text"
-                value={form.city}
-                onChange={(e) => setForm((f) => (f ? { ...f, city: e.target.value } : f))}
-                placeholder="Mumbai"
-                aria-label="Branch city"
-                className={inputClass}
-              />
-            </label>
-            <label className="block">
-              <span className={labelClass}>State (optional)</span>
-              <input
-                type="text"
-                value={form.state}
-                onChange={(e) => setForm((f) => (f ? { ...f, state: e.target.value } : f))}
-                placeholder="Maharashtra"
-                aria-label="Branch state"
-                className={inputClass}
-              />
-            </label>
-            <label className="block">
-              <span className={labelClass}>Pincode (optional)</span>
-              <input
-                type="text"
-                value={form.pincode}
-                onChange={(e) => setForm((f) => (f ? { ...f, pincode: e.target.value } : f))}
-                placeholder="400058"
-                aria-label="Branch pincode"
-                className={inputClass}
-              />
-            </label>
-            <label className="block">
-              <span className={labelClass}>
-                {form.id ? "New password (optional)" : "Password"}
-              </span>
-              <input
-                type="password"
-                value={form.password}
-                onChange={(e) => setForm((f) => (f ? { ...f, password: e.target.value } : f))}
-                placeholder={form.id ? "Leave blank to keep current" : "At least 8 characters"}
-                autoComplete="new-password"
-                aria-label={form.id ? "New branch password" : "Branch password"}
-                className={cn(inputClass, fieldErrors.password && "border-red-300")}
-              />
-              {fieldErrors.password && <FieldMessage message={fieldErrors.password} />}
-            </label>
-            <label className="block">
-              <span className={labelClass}>Confirm password</span>
-              <input
-                type="password"
-                value={form.confirmation}
-                onChange={(e) => setForm((f) => (f ? { ...f, confirmation: e.target.value } : f))}
-                placeholder={form.id ? "Leave blank to keep current" : "Repeat the password"}
-                autoComplete="new-password"
-                aria-label="Confirm branch password"
-                className={cn(inputClass, fieldErrors.confirmation && "border-red-300")}
-              />
-              {fieldErrors.confirmation && <FieldMessage message={fieldErrors.confirmation} />}
-            </label>
-          </div>
-
-          {/* Active/inactive state is editable on edit only (create defaults to active). */}
-          {form.id && (
-            <label className="flex items-center gap-2 pl-1">
-              <input
-                type="checkbox"
-                checked={form.isActive}
-                onChange={(e) => setForm((f) => (f ? { ...f, isActive: e.target.checked } : f))}
-                aria-label="Branch is active"
-                className="h-3.5 w-3.5 rounded border-zinc-300 text-brand focus:ring-brand"
-              />
-              <span className="text-[11px] font-semibold text-zinc-600">Branch is active</span>
-            </label>
-          )}
-
-          <div className="flex items-center gap-2 pt-1">
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 rounded-full bg-zinc-950 px-4 py-2 text-[11px] font-bold text-white hover:bg-zinc-800 disabled:opacity-50 cursor-pointer transition-colors"
+      {/* The create/edit pop-up. Its submit is the create/edit confirmation. */}
+      {canManage &&
+        form &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-zinc-950/40 p-3 backdrop-blur-[2px] sm:p-6"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !saving) closeForm();
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="branch-form-title"
+              className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-3xl border border-zinc-200 bg-white"
             >
-              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Building2 className="h-3.5 w-3.5" />}
-              {form.id ? "Save branch" : "Create branch"}
-            </button>
-            <button
-              type="button"
-              onClick={closeForm}
-              className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-4 py-2 text-[11px] font-bold text-zinc-500 hover:bg-zinc-50 cursor-pointer transition-colors"
-            >
-              <X className="h-3.5 w-3.5" /> Cancel
-            </button>
-          </div>
-        </form>
-      )}
+              <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
+                <div className="flex items-start justify-between gap-3 border-b border-zinc-100 px-5 py-4">
+                  <div className="flex items-center gap-2.5">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-full bg-brand/10">
+                      <Building2 className="h-4 w-4 text-brand" />
+                    </span>
+                    <div>
+                      <h4 id="branch-form-title" className="text-sm font-bold text-zinc-900">
+                        {form.id ? "Edit branch" : "Add a branch"}
+                      </h4>
+                      <p className="text-[11px] font-semibold text-zinc-400">
+                        {form.id
+                          ? "Update the branch details. Leave the password blank to keep it."
+                          : "The branch signs in with this email and gets its own dashboard."}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={closeForm}
+                    disabled={saving}
+                    aria-label="Close"
+                    className="rounded-full p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600 disabled:opacity-50 cursor-pointer transition-colors"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+                  {/* A plan-limit refusal plus the upgrade navigation control. */}
+                  {upgradeMessage && (
+                    <div
+                      role="alert"
+                      data-testid="branches-upgrade"
+                      className="flex flex-wrap items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-[11px] font-bold text-amber-700"
+                    >
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                      <span className="flex-1">{upgradeMessage}</span>
+                      {onUpgrade && (
+                        <button
+                          type="button"
+                          onClick={onUpgrade}
+                          data-testid="branches-upgrade-button"
+                          className="inline-flex items-center gap-1 rounded-full bg-amber-500 px-3 py-1 text-[10px] font-bold text-white hover:bg-amber-600 cursor-pointer transition-colors"
+                        >
+                          Upgrade plan <ArrowUpRight className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  <section className="space-y-3">
+                    <p className={sectionClass}>Branch & login</p>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <FormField label="Branch name" required error={fieldErrors.name}>
+                        <input
+                          type="text"
+                          value={form.name}
+                          onChange={(e) => updateField("name", e.target.value)}
+                          placeholder="Andheri Branch"
+                          maxLength={100}
+                          aria-label="Branch name"
+                          aria-invalid={Boolean(fieldErrors.name)}
+                          className={cn(inputClass, fieldErrors.name && errorInputClass)}
+                        />
+                      </FormField>
+                      <FormField
+                        label={form.id ? "Login email (not editable)" : "Login email"}
+                        required={!form.id}
+                        error={fieldErrors.email}
+                      >
+                        <input
+                          type="email"
+                          value={form.email}
+                          onChange={(e) => updateField("email", e.target.value)}
+                          placeholder="andheri.branch@example.com"
+                          aria-label="Branch login email"
+                          aria-invalid={Boolean(fieldErrors.email)}
+                          disabled={form.id !== null}
+                          className={cn(inputClass, fieldErrors.email && errorInputClass)}
+                        />
+                      </FormField>
+                      <FormField
+                        label={form.id ? "New password (optional)" : "Password"}
+                        required={!form.id}
+                        error={fieldErrors.password}
+                      >
+                        <input
+                          type="password"
+                          value={form.password}
+                          onChange={(e) => updateField("password", e.target.value)}
+                          placeholder={
+                            form.id ? "Leave blank to keep current" : "At least 8 characters"
+                          }
+                          autoComplete="new-password"
+                          aria-label={form.id ? "New branch password" : "Branch password"}
+                          aria-invalid={Boolean(fieldErrors.password)}
+                          className={cn(inputClass, fieldErrors.password && errorInputClass)}
+                        />
+                      </FormField>
+                      <FormField
+                        label="Confirm password"
+                        required={!form.id}
+                        error={fieldErrors.confirmation}
+                      >
+                        <input
+                          type="password"
+                          value={form.confirmation}
+                          onChange={(e) => updateField("confirmation", e.target.value)}
+                          placeholder={
+                            form.id ? "Leave blank to keep current" : "Repeat the password"
+                          }
+                          autoComplete="new-password"
+                          aria-label="Confirm branch password"
+                          aria-invalid={Boolean(fieldErrors.confirmation)}
+                          className={cn(inputClass, fieldErrors.confirmation && errorInputClass)}
+                        />
+                      </FormField>
+                    </div>
+                  </section>
+
+                  <section className="space-y-3">
+                    <p className={sectionClass}>Contact</p>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <FormField label="Phone" error={fieldErrors.phone}>
+                        <input
+                          type="tel"
+                          value={form.phone}
+                          onChange={(e) => updateField("phone", e.target.value)}
+                          placeholder="+91 98765 43210"
+                          aria-label="Branch phone"
+                          aria-invalid={Boolean(fieldErrors.phone)}
+                          className={cn(inputClass, fieldErrors.phone && errorInputClass)}
+                        />
+                      </FormField>
+                      <FormField label="Manager name" error={fieldErrors.managerName}>
+                        <input
+                          type="text"
+                          value={form.managerName}
+                          onChange={(e) => updateField("managerName", e.target.value)}
+                          placeholder="Rohan Mehta"
+                          aria-label="Branch manager name"
+                          aria-invalid={Boolean(fieldErrors.managerName)}
+                          className={cn(inputClass, fieldErrors.managerName && errorInputClass)}
+                        />
+                      </FormField>
+                    </div>
+                  </section>
+
+                  <section className="space-y-3">
+                    <p className={sectionClass}>Address</p>
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <FormField
+                        label="Street address"
+                        error={fieldErrors.address}
+                        className="sm:col-span-3"
+                      >
+                        <input
+                          type="text"
+                          value={form.address}
+                          onChange={(e) => updateField("address", e.target.value)}
+                          placeholder="12, MG Road, Andheri West"
+                          aria-label="Branch address"
+                          aria-invalid={Boolean(fieldErrors.address)}
+                          className={cn(inputClass, fieldErrors.address && errorInputClass)}
+                        />
+                      </FormField>
+                      <FormField label="City" error={fieldErrors.city}>
+                        <input
+                          type="text"
+                          value={form.city}
+                          onChange={(e) => updateField("city", e.target.value)}
+                          placeholder="Mumbai"
+                          aria-label="Branch city"
+                          aria-invalid={Boolean(fieldErrors.city)}
+                          className={cn(inputClass, fieldErrors.city && errorInputClass)}
+                        />
+                      </FormField>
+                      <FormField label="State" error={fieldErrors.state}>
+                        <input
+                          type="text"
+                          value={form.state}
+                          onChange={(e) => updateField("state", e.target.value)}
+                          placeholder="Maharashtra"
+                          aria-label="Branch state"
+                          aria-invalid={Boolean(fieldErrors.state)}
+                          className={cn(inputClass, fieldErrors.state && errorInputClass)}
+                        />
+                      </FormField>
+                      <FormField label="Pincode" error={fieldErrors.pincode}>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={form.pincode}
+                          onChange={(e) => updateField("pincode", e.target.value)}
+                          placeholder="400058"
+                          aria-label="Branch pincode"
+                          aria-invalid={Boolean(fieldErrors.pincode)}
+                          className={cn(inputClass, fieldErrors.pincode && errorInputClass)}
+                        />
+                      </FormField>
+                    </div>
+                  </section>
+
+                  {/* Active/inactive state is editable on edit only (create defaults to active). */}
+                  {form.id && (
+                    <label className="flex items-center gap-2 pl-1">
+                      <input
+                        type="checkbox"
+                        checked={form.isActive}
+                        onChange={(e) =>
+                          setForm((f) => (f ? { ...f, isActive: e.target.checked } : f))
+                        }
+                        aria-label="Branch is active"
+                        className="h-3.5 w-3.5 rounded border-zinc-300 text-brand focus:ring-brand"
+                      />
+                      <span className="text-[11px] font-semibold text-zinc-600">
+                        Branch is active
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-zinc-100 bg-zinc-50/60 px-5 py-3">
+                  {formError && (
+                    <p
+                      role="alert"
+                      className="mr-auto flex items-center gap-1 text-[11px] font-bold text-red-500"
+                    >
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" /> {formError}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    onClick={closeForm}
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-4 py-2 text-[11px] font-bold text-zinc-500 hover:bg-zinc-50 disabled:opacity-50 cursor-pointer transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-zinc-950 px-4 py-2 text-[11px] font-bold text-white hover:bg-zinc-800 disabled:opacity-50 cursor-pointer transition-colors"
+                  >
+                    {saving ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Building2 className="h-3.5 w-3.5" />
+                    )}
+                    {form.id ? "Save branch" : "Create branch"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

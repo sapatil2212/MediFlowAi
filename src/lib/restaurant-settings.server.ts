@@ -553,6 +553,11 @@ function unionType(type: string): string {
 
 const HOURS_COLUMNS = "id, tenantId, dayOfWeek, openTime, closeTime, isClosed, sessions";
 
+/** RestaurantHours.locationKey: '' is the main restaurant, otherwise the branch id. */
+function hoursLocationKey(locationId?: string | null): string {
+  return locationId === null || locationId === undefined ? "" : String(locationId).trim();
+}
+
 const VERIFICATION_COLUMNS = `
   verification.id, account.tenantId, verification.accountType,
   verification.accountId, verification.targetEmail, verification.codeHash,
@@ -679,11 +684,77 @@ export class RestaurantSettingsRepository {
     });
   }
 
-  async getTenantHours(tenantId: string): Promise<StoredRestaurantHours[]> {
+  /** A branch's own profile row, or null when the branch has not saved one. */
+  async getBranchProfile(
+    tenantId: string,
+    locationId: string,
+  ): Promise<StoredRestaurantProfile | null> {
+    const row = await this.runner.queryOne<any>(
+      `SELECT ${PROFILE_COLUMNS} FROM RestaurantBranchProfile
+       WHERE tenantId = ? AND locationId = ? LIMIT 1`,
+      [tenantId, locationId],
+    );
+    return row ? mapProfile(row) : null;
+  }
+
+  /**
+   * Saves a branch's own profile. Only RestaurantBranchProfile is written: the
+   * main restaurant's ClinicProfile and the owner's User row never change.
+   */
+  async saveBranchProfile(
+    tenantId: string,
+    locationId: string,
+    profile: RestaurantProfile,
+  ): Promise<StoredRestaurantProfile> {
+    const values = [
+      profile.restaurantName,
+      profile.ownerOrManagerName,
+      profile.accountPhone,
+      profile.teamSize,
+      profile.publicEmail,
+      profile.contactNumber,
+      profile.whatsappNumber,
+      profile.landline,
+      profile.address,
+      profile.cuisineOrServices,
+      profile.description,
+    ];
+    const existing = await this.runner.queryOne<any>(
+      "SELECT id FROM RestaurantBranchProfile WHERE tenantId = ? AND locationId = ? LIMIT 1",
+      [tenantId, locationId],
+    );
+    if (existing) {
+      await this.runner.execute(
+        `UPDATE RestaurantBranchProfile
+         SET clinicName = ?, clinicianName = ?, phone = ?, practiceSize = ?, email = ?,
+             contactNo = ?, whatsappNo = ?, landlineNo = ?, address = ?, services = ?,
+             shortDescription = ?
+         WHERE id = ?`,
+        [...values, existing.id],
+      );
+    } else {
+      await this.runner.execute(
+        `INSERT INTO RestaurantBranchProfile
+          (id, tenantId, locationId, clinicName, clinicianName, phone, practiceSize, email,
+           contactNo, whatsappNo, landlineNo, address, services, shortDescription)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [crypto.randomUUID(), tenantId, locationId, ...values],
+      );
+    }
+    const stored = await this.getBranchProfile(tenantId, locationId);
+    if (!stored) throw new Error("Branch profile could not be read after save");
+    return stored;
+  }
+
+  /** The stored hours of a Location (null = main restaurant), 0 to 7 rows. */
+  async getTenantHours(
+    tenantId: string,
+    locationId: string | null = null,
+  ): Promise<StoredRestaurantHours[]> {
     const rows = await this.runner.query<any>(
       `SELECT ${HOURS_COLUMNS} FROM RestaurantHours
-       WHERE tenantId = ? ORDER BY dayOfWeek ASC`,
-      [tenantId],
+       WHERE tenantId = ? AND locationKey = ? ORDER BY dayOfWeek ASC`,
+      [tenantId, hoursLocationKey(locationId)],
     );
     return rows.map(mapHours);
   }
@@ -691,40 +762,64 @@ export class RestaurantSettingsRepository {
   async getTenantHoursForDay(
     tenantId: string,
     dayOfWeek: number,
+    locationId: string | null = null,
   ): Promise<StoredRestaurantHours | null> {
     const row = await this.runner.queryOne<any>(
       `SELECT ${HOURS_COLUMNS} FROM RestaurantHours
-       WHERE tenantId = ? AND dayOfWeek = ? LIMIT 1`,
-      [tenantId, dayOfWeek],
+       WHERE tenantId = ? AND locationKey = ? AND dayOfWeek = ? LIMIT 1`,
+      [tenantId, hoursLocationKey(locationId), dayOfWeek],
     );
     return row ? mapHours(row) : null;
   }
-  async replaceTenantHours(tenantId: string, days: readonly DayHours[]): Promise<void> {
+
+  /**
+   * Replaces the seven weekday rows of ONE Location in a transaction. Rows are
+   * found by (tenantId, locationKey, dayOfWeek) and updated by id, so a branch
+   * save can never write the main restaurant's rows.
+   */
+  async replaceTenantHours(
+    tenantId: string,
+    days: readonly DayHours[],
+    locationId: string | null = null,
+  ): Promise<void> {
+    const key = hoursLocationKey(locationId);
     await this.transaction(async (repository) => {
       for (const day of days) {
-        await repository.runner.execute(
-          `INSERT INTO RestaurantHours
-            (id, tenantId, dayOfWeek, openTime, closeTime, isClosed, createdAt)
-           VALUES (?, ?, ?, ?, ?, ?, NOW())
-           ON DUPLICATE KEY UPDATE
-             openTime = VALUES(openTime), closeTime = VALUES(closeTime),
-             isClosed = VALUES(isClosed)`,
-          [
-            crypto.randomUUID(),
-            tenantId,
-            day.dayOfWeek,
-            day.openTime,
-            day.closeTime,
-            day.isClosed ? 1 : 0,
-          ],
+        const existing = await repository.runner.queryOne<any>(
+          "SELECT id FROM RestaurantHours WHERE tenantId = ? AND locationKey = ? AND dayOfWeek = ? LIMIT 1",
+          [tenantId, key, day.dayOfWeek],
         );
+        let rowId: string;
+        if (existing) {
+          rowId = String(existing.id);
+          await repository.runner.execute(
+            "UPDATE RestaurantHours SET openTime = ?, closeTime = ?, isClosed = ? WHERE id = ?",
+            [day.openTime, day.closeTime, day.isClosed ? 1 : 0, rowId],
+          );
+        } else {
+          rowId = crypto.randomUUID();
+          await repository.runner.execute(
+            `INSERT INTO RestaurantHours
+              (id, tenantId, locationKey, dayOfWeek, openTime, closeTime, isClosed, createdAt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NOW())`,
+            [
+              rowId,
+              tenantId,
+              key,
+              day.dayOfWeek,
+              day.openTime,
+              day.closeTime,
+              day.isClosed ? 1 : 0,
+            ],
+          );
+        }
         // Session windows are written only when the editor sent them, so a
         // caller that knows nothing about sessions never clears them.
         if (day.sessions !== undefined) {
-          await repository.runner.execute(
-            "UPDATE RestaurantHours SET sessions = ? WHERE tenantId = ? AND dayOfWeek = ?",
-            [day.sessions ? JSON.stringify(day.sessions) : null, tenantId, day.dayOfWeek],
-          );
+          await repository.runner.execute("UPDATE RestaurantHours SET sessions = ? WHERE id = ?", [
+            day.sessions ? JSON.stringify(day.sessions) : null,
+            rowId,
+          ]);
         }
       }
     });
@@ -2105,10 +2200,13 @@ export const saveTenantProfile = (tenantId: string, profile: RestaurantProfile) 
   restaurantSettingsRepository.saveTenantProfile(tenantId, profile);
 export const saveRestaurantProfile = (tenantId: string, profile: RestaurantProfile) =>
   restaurantSettingsRepository.saveRestaurantProfile(tenantId, profile);
-export const getTenantHours = (tenantId: string) =>
-  restaurantSettingsRepository.getTenantHours(tenantId);
-export const replaceTenantHours = (tenantId: string, days: readonly DayHours[]) =>
-  restaurantSettingsRepository.replaceTenantHours(tenantId, days);
+export const getTenantHours = (tenantId: string, locationId: string | null = null) =>
+  restaurantSettingsRepository.getTenantHours(tenantId, locationId);
+export const replaceTenantHours = (
+  tenantId: string,
+  days: readonly DayHours[],
+  locationId: string | null = null,
+) => restaurantSettingsRepository.replaceTenantHours(tenantId, days, locationId);
 export const getWhatsAppConfig = (tenantId: string) =>
   restaurantSettingsRepository.getWhatsAppConfig(tenantId);
 export const saveWhatsAppConfig = (tenantId: string, input: SaveWhatsAppAlertConfigInput) =>

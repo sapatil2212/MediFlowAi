@@ -12,7 +12,7 @@
  * `auth.server` into jsdom.
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 
 // Keep the real server-function module (and its db/auth imports) out of jsdom;
 // the component only uses these as defaults, and every test injects its own.
@@ -46,7 +46,9 @@ import type { RestaurantPermission } from "../../lib/restaurant-availability";
 const PLAN_MESSAGE = "Your Premium plan allows 1 branch.";
 const SCOPE = "loc-1";
 
-function buildPlanLimit(overrides: Partial<RestaurantLocationPlanLimit> = {}): RestaurantLocationPlanLimit {
+function buildPlanLimit(
+  overrides: Partial<RestaurantLocationPlanLimit> = {},
+): RestaurantLocationPlanLimit {
   return {
     maximum: 1,
     current: 1,
@@ -104,6 +106,16 @@ async function mountBranches(
   return utils;
 }
 
+/** Fills the create pop-up with values that pass the client-side checks. */
+function fillValidCreateForm() {
+  const set = (label: string, value: string) =>
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  set("Branch name", "Warje Branch");
+  set("Branch login email", "warje.branch@example.com");
+  set("Branch password", "secret123");
+  set("Confirm branch password", "secret123");
+}
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -158,6 +170,67 @@ describe("Plan-limit message", () => {
 // ---------------------------------------------------------------------------
 
 describe("Create validation", () => {
+  it("opens the create form as a pop-up dialog", async () => {
+    await mountBranches();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add a branch" }));
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("button", { name: "Create branch" })).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("checks required fields locally and shows each error under its field", async () => {
+    const createBranch = vi.fn<CreateRestaurantBranch>(async () => ({
+      status: "created" as const,
+      id: "x",
+    }));
+    await mountBranches({ createBranch });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add a branch" }));
+    fireEvent.change(screen.getByLabelText("Branch password"), { target: { value: "short" } });
+    fireEvent.change(screen.getByLabelText("Confirm branch password"), {
+      target: { value: "other" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Create branch" }));
+      await Promise.resolve();
+    });
+
+    expect(createBranch).not.toHaveBeenCalled();
+    const fieldOf = (label: string) => screen.getByLabelText(label).closest("label") as HTMLElement;
+    expect(fieldOf("Branch name").textContent).toContain("Branch name is required");
+    expect(fieldOf("Branch login email").textContent).toContain("Login email is required");
+    expect(fieldOf("Branch password").textContent).toContain("Use at least 8 characters");
+    expect(fieldOf("Confirm branch password").textContent).toContain("Passwords do not match");
+
+    // Typing in a field clears only that field's error.
+    fireEvent.change(screen.getByLabelText("Branch name"), { target: { value: "Warje" } });
+    expect(fieldOf("Branch name").textContent).not.toContain("Branch name is required");
+    expect(fieldOf("Branch login email").textContent).toContain("Login email is required");
+  });
+
+  it("shows an in-use email under the email field", async () => {
+    const createBranch = vi.fn(async () => ({
+      status: "email_taken" as const,
+      message: "This email is already in use by another account",
+    }));
+    await mountBranches({ createBranch });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add a branch" }));
+    fillValidCreateForm();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Create branch" }));
+      await Promise.resolve();
+    });
+
+    const emailField = screen.getByLabelText("Branch login email").closest("label") as HTMLElement;
+    expect(
+      await within(emailField).findByText("This email is already in use by another account"),
+    ).toBeTruthy();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+  });
+
   it("surfaces every field error the server returns for a create", async () => {
     const createBranch = vi.fn(async () => ({
       status: "validation_failed" as const,
@@ -171,6 +244,7 @@ describe("Create validation", () => {
     await mountBranches({ createBranch });
 
     fireEvent.click(screen.getByRole("button", { name: "Add a branch" }));
+    fillValidCreateForm();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Create branch" }));
       await Promise.resolve();
@@ -192,6 +266,7 @@ describe("Create validation", () => {
     await mountBranches({ createBranch, fetchBranches });
 
     fireEvent.click(screen.getByRole("button", { name: "Add a branch" }));
+    fillValidCreateForm();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Create branch" }));
       await Promise.resolve();
@@ -219,6 +294,7 @@ describe("Plan-limit refusal", () => {
     await mountBranches({ createBranch, onUpgrade });
 
     fireEvent.click(screen.getByRole("button", { name: "Add a branch" }));
+    fillValidCreateForm();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Create branch" }));
       await Promise.resolve();
@@ -239,7 +315,9 @@ describe("Plan-limit refusal", () => {
 
 describe("Delete", () => {
   it("deletes only the targeted branch and leaves the others unchanged", async () => {
-    const deleteBranch = vi.fn<DeleteRestaurantBranch>(async () => ({ status: "deleted" as const }));
+    const deleteBranch = vi.fn<DeleteRestaurantBranch>(async () => ({
+      status: "deleted" as const,
+    }));
     let reloaded = false;
     const fetchBranches = vi.fn(async () => {
       const view = reloaded ? buildView([BRANCH_B]) : buildView([BRANCH_A, BRANCH_B]);
@@ -274,7 +352,9 @@ describe("Scope forwarding", () => {
       status: "created" as const,
       id: "new",
     }));
-    const deleteBranch = vi.fn<DeleteRestaurantBranch>(async () => ({ status: "deleted" as const }));
+    const deleteBranch = vi.fn<DeleteRestaurantBranch>(async () => ({
+      status: "deleted" as const,
+    }));
     const setBranchActive = vi.fn<SetRestaurantBranchActive>(async () => ({
       status: "updated" as const,
     }));
@@ -292,6 +372,7 @@ describe("Scope forwarding", () => {
 
     // Create forwards the scope.
     fireEvent.click(screen.getByRole("button", { name: "Add a branch" }));
+    fillValidCreateForm();
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Create branch" }));
       await Promise.resolve();

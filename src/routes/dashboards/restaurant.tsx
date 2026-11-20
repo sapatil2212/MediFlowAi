@@ -151,7 +151,6 @@ import { RestaurantProfilePanel } from "../../components/restaurant/RestaurantPr
 import { TableManager } from "../../components/restaurant/TableManager";
 import { WalkInDrawer } from "../../components/restaurant/WalkInDrawer";
 import { RestaurantCalendar } from "../../components/restaurant/RestaurantCalendar";
-import { WhatsAppAlertsSettings } from "../../components/restaurant/WhatsAppAlertsSettings";
 import ManagePlansPanel, {
   type ManagePlansCheckoutRequest,
 } from "../../components/settings/ManagePlansPanel";
@@ -334,7 +333,6 @@ const SETTINGS_SUB_TAB_ENTRIES: ReadonlyArray<{ id: string; label: string; icon:
   { id: "Dining Areas", label: "Dining Areas", icon: LayoutDashboard },
   { id: "Tables", label: "Tables", icon: Utensils },
   { id: "Booking Rules", label: "Booking Rules", icon: SlidersHorizontal },
-  { id: "WhatsApp Alerts", label: "WhatsApp Alerts", icon: Smartphone },
   { id: "Multi Location", label: "Multi Location", icon: MapPin },
 ];
 
@@ -4108,7 +4106,7 @@ function ManageUsersPanel({
 //
 // Only `Restaurant Profile` is wired to the extracted `RestaurantProfilePanel`
 // here; the remaining bodies keep the interim editors already present in this
-// route (`OperatingHours`, `TableManager`, `BookingRules`, `WhatsAppAlertsSettings`,
+// route (`OperatingHours`, `TableManager`, `BookingRules`,
 // `MultiLocationSettings`, `ManageUsersPanel`) or a placeholder for the two new
 // tabs (`Dining Areas`, `Menu`). Tasks 7.3/7.4/8.2/9.2/10.2/10.4 replace them.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4180,7 +4178,7 @@ export function SettingsPanel({
       </h3>
       <p className="text-[10px] text-zinc-400 mt-1.5 leading-relaxed">
         Configure your restaurant profile, operating hours, dining areas, tables, booking rules,
-        WhatsApp alerts, and branches.
+        and branches.
       </p>
     </div>
   );
@@ -4213,7 +4211,8 @@ export function SettingsPanel({
   }
 
   const { navigation, permissions, branchChoices } = bootstrap;
-  const visibleTabs = navigation.visibleTabs;
+  // WhatsApp Alerts is no longer offered in restaurant Settings.
+  const visibleTabs = navigation.visibleTabs.filter((tab) => tab !== "WhatsApp Alerts");
   const configPermission = (permissions?.restaurant_config.permission ??
     "none") as RestaurantPermission;
   const showBranchSelector = permissions?.locations.visible === true;
@@ -4253,10 +4252,8 @@ export function SettingsPanel({
       case "Tables":
         return <TableManager permission={configPermission} locationId={selectedBranchId} />;
       case "Booking Rules":
-        return <BookingRules permission={configPermission} />;
-      case "WhatsApp Alerts":
         return (
-          <WhatsAppAlertsSettings requestedLocationId={selectedBranchId} showToast={showToast} />
+          <BookingRules permission={configPermission} requestedLocationId={selectedBranchId} />
         );
       case "Multi Location":
         return (

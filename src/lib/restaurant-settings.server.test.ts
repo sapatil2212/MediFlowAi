@@ -235,8 +235,10 @@ describe("global operating-hours access", () => {
       },
     ]);
     expect(compact(fake.query.mock.calls[0][0])).toContain(
-      "WHERE tenantId = ? ORDER BY dayOfWeek ASC",
+      "WHERE tenantId = ? AND locationKey = ? ORDER BY dayOfWeek ASC",
     );
+    // No branch: the main restaurant's rows ('' location key).
+    expect(fake.query.mock.calls[0][1]).toEqual(["tenant-a", ""]);
   });
 
   it("replaces all seven rows on the transaction connection", async () => {
@@ -252,12 +254,45 @@ describe("global operating-hours access", () => {
     await repository.replaceTenantHours("tenant-a", days);
 
     expect(fake.withTransaction).toHaveBeenCalledOnce();
-    expect(fake.connectionQuery).toHaveBeenCalledTimes(7);
     expect(fake.execute).not.toHaveBeenCalled();
-    for (const call of fake.connectionQuery.mock.calls) {
-      expect(compact(call[0])).toContain("INSERT INTO RestaurantHours");
-      expect(call[1][1]).toBe("tenant-a");
-    }
+    // One lookup per weekday, then an insert because no row exists yet.
+    const calls = fake.connectionQuery.mock.calls;
+    const lookups = calls.filter((call) =>
+      compact(call[0]).startsWith("SELECT id FROM RestaurantHours"),
+    );
+    const inserts = calls.filter((call) =>
+      compact(call[0]).includes("INSERT INTO RestaurantHours"),
+    );
+    expect(lookups).toHaveLength(7);
+    expect(inserts).toHaveLength(7);
+    for (const call of lookups) expect(call[1].slice(0, 2)).toEqual(["tenant-a", ""]);
+    for (const call of inserts) expect(call[1].slice(1, 3)).toEqual(["tenant-a", ""]);
+  });
+
+  it("writes a branch's hours under its own location key, never the main restaurant's", async () => {
+    const days: DayHours[] = Array.from({ length: 7 }, (_, dayOfWeek) => ({
+      dayOfWeek,
+      openTime: "10:00",
+      closeTime: "20:00",
+      isClosed: false,
+    }));
+    const fake = fakeDatabase();
+    const repository = createRestaurantSettingsRepository(fake.database);
+
+    await repository.replaceTenantHours("tenant-a", days, "branch-1");
+
+    const calls = fake.connectionQuery.mock.calls;
+    const lookups = calls.filter((call) =>
+      compact(call[0]).startsWith("SELECT id FROM RestaurantHours"),
+    );
+    const inserts = calls.filter((call) =>
+      compact(call[0]).includes("INSERT INTO RestaurantHours"),
+    );
+    expect(lookups).toHaveLength(7);
+    for (const call of lookups) expect(call[1].slice(0, 2)).toEqual(["tenant-a", "branch-1"]);
+    for (const call of inserts) expect(call[1].slice(1, 3)).toEqual(["tenant-a", "branch-1"]);
+    // No write is keyed by tenant alone.
+    for (const call of calls) expect(compact(call[0])).not.toMatch(/ON DUPLICATE KEY/);
   });
 });
 describe("account-bound email verification access", () => {

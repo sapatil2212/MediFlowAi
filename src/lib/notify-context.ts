@@ -93,7 +93,8 @@ export async function loadTenantSnapshot(tenantId: string): Promise<TenantSnapsh
   if (!timezone && category === "restaurant") {
     try {
       const rs = await queryOne<any>(
-        "SELECT timezone FROM RestaurantSettings WHERE tenantId = ? LIMIT 1",
+        // The main restaurant's row ('' = main; branches have their own rows).
+        "SELECT timezone FROM RestaurantSettings WHERE tenantId = ? ORDER BY locationKey = '' DESC LIMIT 1",
         [tenantId],
       );
       timezone = rs?.timezone ? String(rs.timezone) : null;

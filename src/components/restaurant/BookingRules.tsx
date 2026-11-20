@@ -24,12 +24,20 @@ import {
   type RestaurantPermission,
   type ServiceSettings,
 } from "../../lib/restaurant-availability";
-import { getRestaurantRulesServerFn, saveRestaurantSettingsServerFn } from "../../lib/restaurant";
+import {
+  getRestaurantBookingRulesServerFn,
+  saveRestaurantBookingRulesServerFn,
+} from "../../lib/restaurant-settings";
 import { cn } from "../../lib/utils";
 
 interface BookingRulesProps {
   /** The resolved `restaurant_config` permission (Req 2.8). */
   permission: RestaurantPermission;
+  /**
+   * Owner-selected branch scope, forwarded verbatim. Each branch has its own
+   * Booking Rules; a branch login is always scoped to itself by the server.
+   */
+  requestedLocationId?: string | null;
 }
 
 type FormState = {
@@ -62,7 +70,7 @@ const inputClass =
   "mt-1 block w-full rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs font-semibold text-zinc-800 focus:border-brand focus:outline-none transition-all disabled:bg-zinc-50 disabled:text-zinc-500";
 const labelClass = "text-[10px] font-bold uppercase tracking-wider text-zinc-400 pl-1";
 
-export function BookingRules({ permission }: BookingRulesProps) {
+export function BookingRules({ permission, requestedLocationId = null }: BookingRulesProps) {
   const canWrite = permission === "operate";
 
   const [stored, setStored] = useState<ServiceSettings>(DEFAULT_SETTINGS);
@@ -78,7 +86,7 @@ export function BookingRules({ permission }: BookingRulesProps) {
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await getRestaurantRulesServerFn();
+      const res = await getRestaurantBookingRulesServerFn({ data: { requestedLocationId } });
       setStored(res.settings as ServiceSettings);
       setForm(toForm(res.settings as ServiceSettings));
     } catch (e: any) {
@@ -86,7 +94,7 @@ export function BookingRules({ permission }: BookingRulesProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [requestedLocationId]);
 
   useEffect(() => {
     void load();
@@ -131,7 +139,9 @@ export function BookingRules({ permission }: BookingRulesProps) {
 
     setSaving(true);
     try {
-      const res = await saveRestaurantSettingsServerFn({ data: result.value });
+      const res = await saveRestaurantBookingRulesServerFn({
+        data: { rules: result.value, requestedLocationId },
+      });
       setStored(res.settings as ServiceSettings);
       setForm(toForm(res.settings as ServiceSettings));
       setSuccess("Booking rules saved");
