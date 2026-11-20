@@ -245,5 +245,6 @@ export function buildNotifyContext(
     dateText: w ? formatTemplateDate(w) : null,
     timeText,
     absenceReason: extra.absenceReason ?? null,
+    businessCategory: tenant.category,
   };
 }

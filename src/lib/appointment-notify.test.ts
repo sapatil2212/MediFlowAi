@@ -88,3 +88,41 @@ describe("save-guard mismatch detection", () => {
     expect(countBodyPlaceholders(tooFew)).not.toBe(expectedVarCount(kind));
   });
 });
+
+describe("restaurant reservation reference and table", () => {
+  const resto: AptNotifyContext = {
+    name: "Asha",
+    clinicName: "Spice Garden",
+    dateTime: new Date("2026-11-20T21:00:00"),
+    timeSlot: "9:00 PM",
+    tokenNo: 7,
+    partySize: 4,
+    tableName: "T4",
+    appointmentId: "f8eb3ad6-345b-4a9d-874b-3d19fee26d42",
+    businessCategory: "restaurant",
+  };
+
+  it("uses the short reservation token as the reference", () => {
+    expect(resolveTemplateField("bookingCode", resto)).toBe("#7");
+  });
+
+  it("falls back to the 8-character code when a reservation has no token", () => {
+    expect(resolveTemplateField("bookingCode", { ...resto, tokenNo: null })).toBe("F8EB3AD6");
+  });
+
+  it("keeps the 8-character code for other businesses", () => {
+    expect(resolveTemplateField("bookingCode", { ...resto, businessCategory: "clinic" })).toBe(
+      "F8EB3AD6",
+    );
+  });
+
+  it("names the table, or says it is still to be assigned", () => {
+    expect(resolveTemplateField("tableName", resto)).toBe("T4");
+    expect(resolveTemplateField("tableName", { ...resto, tableName: "T1 + T2" })).toBe("T1 + T2");
+    expect(resolveTemplateField("tableName", { ...resto, tableName: null })).toBe("To be assigned");
+    // Other businesses still fail closed without a table.
+    expect(
+      resolveTemplateField("tableName", { ...resto, tableName: null, businessCategory: "clinic" }),
+    ).toBeNull();
+  });
+});

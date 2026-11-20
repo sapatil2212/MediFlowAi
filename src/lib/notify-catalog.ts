@@ -225,6 +225,9 @@ const S = {
   time: "10:30 AM",
   token: "12",
   ref: "BK7Q2M9X",
+  /** Restaurants use the short reservation token as the reference. */
+  restaurantRef: "#12",
+  table: "T4",
 };
 
 /** Builds the catalog. `publicOrigin` fixes the static prefix of the video join button. */
@@ -617,6 +620,34 @@ export function buildTemplateCatalog(
       fields: ["name", "clinicName", "date", "time", "partySize", "bookingCode"],
       samples: [S.name, S.restaurant, S.date, "8:00 PM", "4", S.ref],
       purpose: "Day-before and optional same-day reminder for table reservations.",
+    }),
+    // v2: names the table. The v1 templates keep serving until these are
+    // approved; activation then moves the routes onto them.
+    entry({
+      name: "restaurant_reservation_confirmed_v2",
+      language: "en_US",
+      appliesTo: ["restaurant"],
+      kinds: ["restaurantBooked"],
+      origin: "catalog_new",
+      supersedes: "restaurant_reservation_confirmed",
+      bodyText:
+        "Hello {{1}},\n\nYour table reservation at {{2}} is confirmed for {{3}} at {{4}}.\n\nTable: {{5}}\nParty size: {{6}}\nReservation reference: {{7}}\n\nPlease arrive on time to keep your table. If your plans change, please contact the restaurant so the table can be released for other guests.",
+      fields: ["name", "clinicName", "date", "time", "tableName", "partySize", "bookingCode"],
+      samples: [S.name, S.restaurant, S.date, "8:00 PM", S.table, "4", S.restaurantRef],
+      purpose: "Reservation confirmation (with the table) sent when a table booking is created.",
+    }),
+    entry({
+      name: "restaurant_reservation_reminder_v2",
+      language: "en_US",
+      appliesTo: ["restaurant"],
+      kinds: ["reminderDayBefore", "reminder2h"],
+      origin: "catalog_new",
+      supersedes: "restaurant_reservation_reminder",
+      bodyText:
+        "Hello {{1}},\n\nThis is a reminder of your table reservation at {{2}} on {{3}} at {{4}}.\n\nTable: {{5}}\nParty size: {{6}}\nReservation reference: {{7}}\n\nPlease arrive on time to keep your table. If your plans change, please contact the restaurant so the table can be released for other guests.",
+      fields: ["name", "clinicName", "date", "time", "tableName", "partySize", "bookingCode"],
+      samples: [S.name, S.restaurant, S.date, "8:00 PM", S.table, "4", S.restaurantRef],
+      purpose: "Day-before and optional same-day reminder (with the table) for table reservations.",
     }),
     entry({
       name: "restaurant_reservation_cancelled",

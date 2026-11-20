@@ -123,8 +123,14 @@ describe("template catalog", () => {
       "appointment_reminder_day_before",
     );
     expect(catalogRouteFor("salon", "completed")?.templateName).toBe("salon_service_completed");
-    expect(catalogRouteFor("restaurant", "restaurantBooked")?.templateName).toBe(
-      "restaurant_reservation_confirmed",
+    // v2 names the table and replaces v1 once Meta approves it.
+    const booked = catalogRouteFor("restaurant", "restaurantBooked");
+    expect(booked?.templateName).toBe("restaurant_reservation_confirmed_v2");
+    expect(
+      TEMPLATE_CATALOG.find((t) => t.name === "restaurant_reservation_confirmed_v2")?.supersedes,
+    ).toBe("restaurant_reservation_confirmed");
+    expect(catalogRouteFor("restaurant", "reminderDayBefore")?.templateName).toBe(
+      "restaurant_reservation_reminder_v2",
     );
   });
 

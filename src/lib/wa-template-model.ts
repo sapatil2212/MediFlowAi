@@ -158,7 +158,8 @@ export const VARIABLE_CATALOGUE: readonly CatalogueEntry[] = [
   {
     field: "bookingCode",
     label: "Confirmation Code",
-    description: "First 8 characters of the appointment id, upper-cased.",
+    description:
+      "First 8 characters of the appointment id, upper-cased. For restaurants, the short reservation token (e.g. #7).",
   },
   {
     field: "tokenNo",
@@ -249,6 +250,7 @@ export const KIND_RESOLVABLE_FIELDS: Record<AptNotifyKind, readonly CatalogueFie
     "tokenNo",
     "serviceName",
     "partySize",
+    "tableName",
   ],
   reminderDayOf: ["name", "clinicName", "doctorName", "time", "bookingCode", "tokenNo"],
   reminder2h: [
@@ -261,6 +263,7 @@ export const KIND_RESOLVABLE_FIELDS: Record<AptNotifyKind, readonly CatalogueFie
     "tokenNo",
     "serviceName",
     "partySize",
+    "tableName",
   ],
   reminder1h: ["name", "clinicName", "doctorName", "time", "bookingCode", "tokenNo"],
   tokenUpdated: ["name", "clinicName", "doctorName", "date", "time", "bookingCode", "tokenNo"],

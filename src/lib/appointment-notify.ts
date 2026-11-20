@@ -66,7 +66,15 @@ export interface AptNotifyContext {
    * declare the leave (rescheduleNeeded notices only).
    */
   absenceReason?: string | null;
+  /**
+   * The tenant's business category (e.g. "restaurant"). Restaurants show the
+   * short reservation token as the reference and always name a table.
+   */
+  businessCategory?: string | null;
 }
+
+/** Shown for a restaurant reservation whose table is not assigned yet. */
+export const TABLE_TO_BE_ASSIGNED = "To be assigned";
 
 const MONTH_NAMES = [
   "January",
@@ -266,9 +274,23 @@ export function resolveTemplateField(
         : null;
     case "partySize":
       return ctx.partySize != null && Number(ctx.partySize) > 0 ? String(ctx.partySize) : null;
-    case "tableName":
-      return text(ctx.tableName);
+    case "tableName": {
+      const table = text(ctx.tableName);
+      // A restaurant message never fails just because no table is assigned yet.
+      if (!table && ctx.businessCategory === "restaurant") return TABLE_TO_BE_ASSIGNED;
+      return table;
+    }
     case "bookingCode": {
+      // Restaurants: the short reservation token the guest also sees on the
+      // booking page ("#7"), instead of a long code from the booking id.
+      if (
+        ctx.businessCategory === "restaurant" &&
+        ctx.tokenNo != null &&
+        Number.isFinite(Number(ctx.tokenNo)) &&
+        Number(ctx.tokenNo) > 0
+      ) {
+        return `#${Number(ctx.tokenNo)}`;
+      }
       const id = ctx.appointmentId;
       if (!id || String(id).trim() === "") return null;
       return String(id).slice(0, 8).toUpperCase();
