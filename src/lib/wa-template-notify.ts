@@ -41,6 +41,10 @@ export interface TemplatePlan {
   bodyParams: Array<{ text: string; name?: string }>;
   headerParams: Array<{ text: string; name?: string }>;
   urlButtons: Array<{ index: number; suffix: string }>;
+  /** "DOCUMENT" when the approved template attaches a file to every message. */
+  headerFormat?: "NONE" | "TEXT" | "DOCUMENT";
+  /** The uploaded file for a DOCUMENT header; set by the dispatcher before sending. */
+  headerDocument?: { id: string; filename: string } | null;
 }
 
 export type TemplateNotReadyReason =
@@ -233,6 +237,13 @@ async function buildPlan(
     bodyParams,
     headerParams,
     urlButtons,
+    headerFormat:
+      String(row.headerType || "NONE").toUpperCase() === "DOCUMENT"
+        ? "DOCUMENT"
+        : String(row.headerType || "NONE").toUpperCase() === "TEXT"
+          ? "TEXT"
+          : "NONE",
+    headerDocument: null,
   };
 }
 

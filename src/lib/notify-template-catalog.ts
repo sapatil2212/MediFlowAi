@@ -286,7 +286,7 @@ export async function submitCatalogTemplates(input: {
       name: entry.name,
       language: entry.language,
       parameterFormat: "POSITIONAL" as const,
-      headerType: "NONE",
+      headerType: entry.headerType ?? "NONE",
       headerText: null,
       bodyText: entry.bodyText,
       footerText: entry.footerText,

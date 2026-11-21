@@ -4958,8 +4958,16 @@ export const savePrescriptionServerFn = createServerFn({ method: "POST" })
       notes?: string;
       /** Consultation snapshot printed on the PDF (visit, vitals, tests, follow-up). */
       details?: object | null;
+      /**
+       * The visit this prescription was written for. When given, the patient is
+       * sent the prescription PDF on WhatsApp (newest version only).
+       */
+      appointmentId?: string | null;
     }) => {
       if (!data.patientId) throw new Error("Patient ID is required");
+      if (data.appointmentId != null && typeof data.appointmentId !== "string") {
+        throw new Error("Invalid appointment");
+      }
       if (data.details != null) {
         if (typeof data.details !== "object" || Array.isArray(data.details)) {
           throw new Error("Invalid prescription details");
@@ -4990,8 +4998,40 @@ export const savePrescriptionServerFn = createServerFn({ method: "POST" })
         data.details ? JSON.stringify(data.details) : null,
       ],
     );
-    return { success: true, prescriptionId: id };
+
+    // Queue the WhatsApp message with the PDF attached. It waits a short time
+    // so a quick re-save replaces it (only the newest version is sent), and it
+    // never blocks or fails the save.
+    let whatsappQueued = false;
+    const appointmentId = String(data.appointmentId ?? "").trim();
+    if (appointmentId && typeof window === "undefined") {
+      try {
+        const apt = await queryOne<any>(
+          "SELECT id FROM Appointment WHERE id = ? AND tenantId = ? LIMIT 1",
+          [appointmentId, user.tenantId],
+        );
+        if (apt) {
+          const { emitBookingEvent } = await import("./notify-engine");
+          const emitted = await emitBookingEvent({
+            tenantId: user.tenantId,
+            appointmentId,
+            type: "prescription.issued",
+            source: "dashboard",
+            payload: { prescriptionId: id },
+            skipReminders: true,
+            delayMs: PRESCRIPTION_SEND_HOLD_MS,
+          });
+          whatsappQueued = emitted.ok && !!emitted.eventId;
+        }
+      } catch {
+        console.error("[Notify] prescription.issued could not be recorded (prescription kept).");
+      }
+    }
+    return { success: true, prescriptionId: id, whatsappQueued };
   });
+
+/** How long a saved prescription waits before it is sent (a re-save in this window replaces it). */
+const PRESCRIPTION_SEND_HOLD_MS = 90_000;
 
 export const getAppointmentsPagedServerFn = createServerFn({ method: "GET" })
   .validator(

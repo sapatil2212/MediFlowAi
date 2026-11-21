@@ -112,6 +112,7 @@ export const NOTIFY_KIND_LABELS: Record<AptNotifyKind, string> = {
   reinstated: "Appointment Reinstated",
   restaurantBooked: "Restaurant Table Booked",
   restaurantTableChanged: "Restaurant Table Changed",
+  prescriptionIssued: "Prescription Issued (PDF)",
 };
 
 export const NOTIFY_KINDS: readonly AptNotifyKind[] = Object.keys(
@@ -297,6 +298,7 @@ export const KIND_RESOLVABLE_FIELDS: Record<AptNotifyKind, readonly CatalogueFie
     "bookingCode",
     "tokenNo",
   ],
+  prescriptionIssued: ["name", "clinicName", "doctorName", "date", "time", "bookingCode"],
   restaurantTableChanged: [
     "name",
     "clinicName",
@@ -548,10 +550,12 @@ export function validateParameterFormat(format: string): ValidationResult {
 
 export function validateHeaderType(headerType: string): ValidationResult {
   const errors: string[] = [];
-  if (headerType !== "NONE" && headerType !== "TEXT") {
+  // DOCUMENT (a PDF attached per message, e.g. the prescription) is supported:
+  // the sample is uploaded with Meta's Resumable Upload API at submission and
+  // each send attaches an uploaded media id. Image, video and location are not.
+  if (headerType !== "NONE" && headerType !== "TEXT" && headerType !== "DOCUMENT") {
     errors.push(
-      "Media and location headers need Meta's Resumable Upload flow (App ID, user token) and " +
-        "per-message media, which BookMyTime does not support yet.",
+      "Image, video and location headers need per-message media, which BookMyTime does not support yet.",
     );
   }
   return result(errors);
@@ -797,12 +801,14 @@ export interface MetaComponentExample {
   header_text?: string[];
   body_text?: string[][];
   header_text_named_params?: { param_name: string; example: string }[];
+  /** Resumable Upload handle of the sample file, for a DOCUMENT header. */
+  header_handle?: string[];
   body_text_named_params?: { param_name: string; example: string }[];
 }
 
 export interface MetaComponent {
   type: "HEADER" | "BODY" | "FOOTER" | "BUTTONS";
-  format?: "TEXT";
+  format?: "TEXT" | "DOCUMENT";
   text?: string;
   example?: MetaComponentExample;
   buttons?: MetaButton[];
@@ -825,16 +831,36 @@ export interface MetaCreatePayload {
 }
 
 /**
- * Builds the exact Meta create payload for a draft. Throws for a media/location
- * header (the validator must reject before this is reached; the builder is the
- * second owner of the "no media header reaches Meta" invariant).
+ * Builds the exact Meta create payload for a draft. A DOCUMENT header needs the
+ * Resumable Upload handle of its sample file (`opts.documentHeaderHandle`).
+ * Throws for an image/video/location header, or a DOCUMENT header without a
+ * handle (the validator must reject before this is reached; the builder is the
+ * second owner of the "no unsupported media header reaches Meta" invariant).
  */
-export function buildCreatePayload(draft: TemplateDraft): MetaCreatePayload {
-  if (draft.headerType !== "NONE" && draft.headerType !== "TEXT") {
-    throw new Error("buildCreatePayload cannot emit a media or location header.");
+export function buildCreatePayload(
+  draft: TemplateDraft,
+  opts: { documentHeaderHandle?: string | null } = {},
+): MetaCreatePayload {
+  if (
+    draft.headerType !== "NONE" &&
+    draft.headerType !== "TEXT" &&
+    draft.headerType !== "DOCUMENT"
+  ) {
+    throw new Error("buildCreatePayload cannot emit an image, video or location header.");
+  }
+  if (draft.headerType === "DOCUMENT" && !opts.documentHeaderHandle) {
+    throw new Error("A document header needs the uploaded sample's handle.");
   }
   const named = draft.parameterFormat === "NAMED";
   const components: MetaComponent[] = [];
+
+  if (draft.headerType === "DOCUMENT") {
+    components.push({
+      type: "HEADER",
+      format: "DOCUMENT",
+      example: { header_handle: [String(opts.documentHeaderHandle)] },
+    });
+  }
 
   if (draft.headerType === "TEXT" && draft.headerText) {
     const parsed = parsePlaceholders(draft.headerText, draft.parameterFormat, "header");

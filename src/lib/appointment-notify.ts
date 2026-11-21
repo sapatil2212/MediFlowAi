@@ -29,7 +29,8 @@ export type AptNotifyKind =
   | "rescheduleNeeded"
   | "reinstated"
   | "restaurantBooked"
-  | "restaurantTableChanged";
+  | "restaurantTableChanged"
+  | "prescriptionIssued";
 
 export interface AptNotifyContext {
   name: string;
@@ -172,6 +173,7 @@ export const TEMPLATE_VAR_SPEC: Record<
     "tableName",
     "tokenNo",
   ],
+  prescriptionIssued: ["name", "clinicName", "date", "doctorName"],
 };
 
 /** Number of positional body variables an approved template for `kind` must carry. */

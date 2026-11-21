@@ -134,6 +134,7 @@ export async function submitTemplatePlan(input: {
     bodyParams: input.plan.bodyParams,
     headerParams: input.plan.headerParams,
     urlButtons: input.plan.urlButtons,
+    ...(input.plan.headerDocument ? { headerDocument: input.plan.headerDocument } : {}),
   });
 
   if (result.ok) {
@@ -299,6 +300,7 @@ export async function sendPatientMessage(
       bodyParams: readyPlan.bodyParams,
       headerParams: readyPlan.headerParams,
       urlButtons: readyPlan.urlButtons,
+      ...(readyPlan.headerDocument ? { headerDocument: readyPlan.headerDocument } : {}),
     });
 
     if (result.ok) {

@@ -126,6 +126,8 @@ export function kindForEvent(
       return payload?.reissued === true ? "videoLinkReissued" : "videoLinkIssued";
     case "booking.reminder_due":
       return payload?.reminder === "reminder2h" ? "reminder2h" : "reminderDayBefore";
+    case "prescription.issued":
+      return category === "clinic" ? "prescriptionIssued" : null;
     default:
       return null;
   }
@@ -196,6 +198,9 @@ async function eventKeyFor(
       return `${base}:${booking.wallClock.slice(0, 10)}:${booking.tokenNo ?? "?"}`;
     case "video.link_issued":
       return `${base}:${input.dedupeKey ?? d.now()}`;
+    case "prescription.issued":
+      // One message per saved prescription version.
+      return `${base}:${String(input.payload?.prescriptionId ?? input.dedupeKey ?? d.now())}`;
     case "booking.cancelled":
     case "booking.reinstated": {
       // A booking may be cancelled, reinstated and cancelled again: each real
@@ -275,6 +280,18 @@ export async function emitBookingEvent(input: EmitInput): Promise<EmitResult> {
     if (!kind || !isKindApplicable(tenant.category, kind)) {
       return { ok: true, eventId: null, inserted: false, kind, note: "not_applicable" };
     }
+    if (input.type === "prescription.issued") {
+      // A re-saved prescription replaces the one still waiting to be sent, so
+      // only the newest version reaches the patient.
+      await d.repo.cancelPending({
+        tenantId: input.tenantId,
+        appointmentId: input.appointmentId,
+        kinds: ["prescriptionIssued"],
+        status: "superseded",
+        reason: "superseded_by_new_prescription",
+        exceptEventKey: `prescription.issued:${input.appointmentId}:${String(input.payload?.prescriptionId ?? "")}`,
+      });
+    }
 
     const eventKey = await eventKeyFor(d, input, booking);
     const platform = await d.repo.getPlatformSettings();
@@ -344,6 +361,8 @@ function expiryFor(
   tenant: TenantSnapshot,
 ): number | null {
   if (kind === "cancelled" || kind === "completed") return null;
+  // A prescription is written during or after the visit: send it within 3 days.
+  if (kind === "prescriptionIssued") return Date.now() + 3 * 24 * 60 * MINUTE;
   const w = bookingWallClock(booking);
   if (!w) return null;
   // Do not announce changes to a booking whose start time has passed.

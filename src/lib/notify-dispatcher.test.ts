@@ -50,6 +50,7 @@ let bookings: Map<string, BookingSnapshot>;
 let fetchMock: ReturnType<typeof vi.fn>;
 let wamidNo = 0;
 let eventNo = 0;
+let prepareDocumentMock: import("vitest").Mock<(input: unknown) => Promise<any>>;
 
 function tenant(category: BusinessCategory, tenantId = `tenant-${category}`): TenantSnapshot {
   return {
@@ -213,6 +214,11 @@ beforeEach(() => {
   queryOneMock.mockResolvedValue(null);
 
   fetchMock = vi.fn(async () => okResponse());
+  prepareDocumentMock = vi.fn(async () => ({
+    ok: true,
+    id: "media-rx-1",
+    filename: "Prescription-2026-10-28.pdf",
+  }));
   vi.stubGlobal("fetch", fetchMock);
   vi.stubEnv("WA_CLOUD_PHONE_NUMBER_ID", PHONE_ID);
   vi.stubEnv("WA_CLOUD_ACCESS_TOKEN", "test-token-not-secret");
@@ -240,6 +246,7 @@ beforeEach(() => {
     isCloudAvailable: async () => true,
     random: () => 0.5,
     acquireSendSlot: async () => {},
+    prepareDocument: (input) => prepareDocumentMock(input),
     markLegacyReminder: async () => {},
     raiseAlert: async (input) => {
       await notifyRepo.upsertAlert({ ...input, nowMs });
@@ -1006,5 +1013,133 @@ describe("doctor urgent absence (booking.reschedule_needed / reinstated)", () =>
       reason: "template_not_ready:mapping_missing",
     });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("prescription PDF on WhatsApp (prescription.issued)", () => {
+  async function setup(status = "Completed") {
+    const t = tenant("clinic");
+    tenants.set(t.tenantId, t);
+    const b = booking("appt-rx", t.tenantId, { status });
+    bookings.set(b.appointmentId, b);
+    await approveRoute("clinic", "prescriptionIssued", "clinic_prescription_issued");
+    return { t, b };
+  }
+
+  it("sends the approved template with the uploaded PDF in the header", async () => {
+    const { t, b } = await setup();
+    const emitted = await emitBookingEvent({
+      tenantId: t.tenantId,
+      appointmentId: b.appointmentId,
+      type: "prescription.issued",
+      source: "dashboard",
+      payload: { prescriptionId: "rx-1" },
+      skipReminders: true,
+    });
+    expect(emitted).toMatchObject({ ok: true, kind: "prescriptionIssued", inserted: true });
+    const outcome = await dispatchEventNow((emitted as any).eventId);
+    expect(outcome).toMatchObject({ status: "submitted" });
+
+    expect(prepareDocumentMock).toHaveBeenCalledWith({
+      tenantId: t.tenantId,
+      notifyKind: "prescriptionIssued",
+      payload: { prescriptionId: "rx-1" },
+    });
+    const [body] = graphBodies();
+    expect(body.template.name).toBe("clinic_prescription_issued");
+    const header = body.template.components.find((x: any) => x.type === "header");
+    expect(header).toEqual({
+      type: "header",
+      parameters: [
+        {
+          type: "document",
+          document: { id: "media-rx-1", filename: "Prescription-2026-10-28.pdf" },
+        },
+      ],
+    });
+    expect(graphBodyParams(body)).toEqual([
+      "Rahul",
+      "City Care Clinic",
+      "28 October 2026",
+      "Dr. Mehta",
+    ]);
+  });
+
+  it("replaces a waiting earlier version when the prescription is saved again", async () => {
+    const { t, b } = await setup();
+    const first = await emitBookingEvent({
+      tenantId: t.tenantId,
+      appointmentId: b.appointmentId,
+      type: "prescription.issued",
+      source: "dashboard",
+      payload: { prescriptionId: "rx-1" },
+      skipReminders: true,
+      delayMs: 90_000,
+    });
+    const second = await emitBookingEvent({
+      tenantId: t.tenantId,
+      appointmentId: b.appointmentId,
+      type: "prescription.issued",
+      source: "dashboard",
+      payload: { prescriptionId: "rx-2" },
+      skipReminders: true,
+      delayMs: 90_000,
+    });
+    const events = await notifyRepo.listEventsForAppointment(t.tenantId, b.appointmentId);
+    const byId = new Map(events.map((e) => [e.id, e]));
+    expect(byId.get((first as any).eventId)?.status).toBe("superseded");
+    expect(byId.get((second as any).eventId)?.status).toBe("pending");
+  });
+
+  it("sends nothing when the PDF step reports a newer prescription", async () => {
+    const { t, b } = await setup();
+    prepareDocumentMock.mockResolvedValueOnce({
+      ok: false,
+      status: "superseded",
+      reason: "superseded_by_new_prescription",
+    });
+    const emitted = await emitBookingEvent({
+      tenantId: t.tenantId,
+      appointmentId: b.appointmentId,
+      type: "prescription.issued",
+      source: "dashboard",
+      payload: { prescriptionId: "rx-1" },
+      skipReminders: true,
+    });
+    const outcome = await dispatchEventNow((emitted as any).eventId);
+    expect(outcome).toMatchObject({ status: "superseded" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not send for a cancelled visit", async () => {
+    const { t, b } = await setup("Cancelled");
+    const emitted = await emitBookingEvent({
+      tenantId: t.tenantId,
+      appointmentId: b.appointmentId,
+      type: "prescription.issued",
+      source: "dashboard",
+      payload: { prescriptionId: "rx-1" },
+      skipReminders: true,
+    });
+    const outcome = await dispatchEventNow((emitted as any).eventId);
+    expect(outcome).toMatchObject({ status: "skipped" });
+    expect(prepareDocumentMock).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("is not applicable outside healthcare", async () => {
+    const t = tenant("salon");
+    tenants.set(t.tenantId, t);
+    const b = booking("appt-salon", t.tenantId, { status: "Completed" });
+    bookings.set(b.appointmentId, b);
+    const emitted = await emitBookingEvent({
+      tenantId: t.tenantId,
+      appointmentId: b.appointmentId,
+      type: "prescription.issued",
+      source: "dashboard",
+      payload: { prescriptionId: "rx-1" },
+      skipReminders: true,
+    });
+    expect(emitted).toMatchObject({ ok: true, eventId: null });
   });
 });

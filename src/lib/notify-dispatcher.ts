@@ -106,7 +106,21 @@ export interface DispatcherDeps {
   }) => Promise<void>;
   random: () => number;
   acquireSendSlot: () => Promise<void>;
+  /**
+   * Builds and uploads the file a DOCUMENT-header template attaches (the saved
+   * prescription PDF). Runs only after every other gate passed, so patient
+   * documents are never uploaded for a message that will not be sent.
+   */
+  prepareDocument: (input: {
+    tenantId: string;
+    notifyKind: AptNotifyKind;
+    payload: Record<string, unknown> | null;
+  }) => Promise<PreparedDocument>;
 }
+
+export type PreparedDocument =
+  | { ok: true; id: string; filename: string }
+  | { ok: false; status: "skipped" | "superseded" | "failed" | "retry"; reason: string };
 
 /** Parses WA_CLOUD_TEST_RECIPIENTS the same way whatsapp-cloud.ts does. */
 export function testRecipientAllowList(env: NodeJS.ProcessEnv = process.env): string[] | null {
@@ -216,6 +230,35 @@ function defaultDeps(): DispatcherDeps {
     },
     random: Math.random,
     acquireSendSlot: () => bucket.acquire(),
+    prepareDocument: async (input) => {
+      if (input.notifyKind !== "prescriptionIssued") {
+        // A document template on any other kind has nothing to attach.
+        return { ok: false, status: "failed", reason: "document_not_available" };
+      }
+      const prescriptionId =
+        typeof input.payload?.prescriptionId === "string" ? input.payload.prescriptionId : "";
+      if (!prescriptionId) return { ok: false, status: "skipped", reason: "no_prescription" };
+      const pdf = await import("./prescription-pdf.server");
+      if (!(await pdf.isLatestPrescriptionOfPatient(input.tenantId, prescriptionId))) {
+        return { ok: false, status: "superseded", reason: "superseded_by_new_prescription" };
+      }
+      const built = await pdf.buildSavedPrescriptionPdf(input.tenantId, prescriptionId);
+      if (!built) return { ok: false, status: "skipped", reason: "prescription_not_found" };
+      const { uploadMessageMedia } = await import("./whatsapp-cloud");
+      const uploaded = await uploadMessageMedia({
+        bytes: built.bytes,
+        mimeType: "application/pdf",
+        filename: built.filename,
+      });
+      if (!uploaded.ok) {
+        return {
+          ok: false,
+          status: uploaded.kind === "transport" ? "retry" : "failed",
+          reason: `document_upload_failed:${uploaded.code}`,
+        };
+      }
+      return { ok: true, id: uploaded.id, filename: built.filename };
+    },
   };
 }
 
@@ -319,6 +362,15 @@ export function evaluateEligibility(
       }
       return { ok: true };
     }
+    case "prescriptionIssued":
+      // Saving the prescription completes the visit, so "closed" is expected;
+      // only a cancelled visit stops it.
+      if (status === "Cancelled") {
+        return { ok: false, status: "skipped", reason: "booking_cancelled" };
+      }
+      return typeof ev.payload?.prescriptionId === "string" && ev.payload.prescriptionId
+        ? { ok: true }
+        : { ok: false, status: "skipped", reason: "no_prescription" };
     case "restaurantTableChanged": {
       if (closed) return { ok: false, status: "skipped", reason: "booking_closed" };
       const emitted = ev.payload?.tableName;
@@ -500,7 +552,31 @@ export async function processEvent(
       });
     }
 
-    const plan = resolution.plan;
+    let plan = resolution.plan;
+    if (plan.headerFormat === "DOCUMENT") {
+      const prepared = await d.prepareDocument({
+        tenantId: ev.tenantId,
+        notifyKind: ev.notifyKind,
+        payload: ev.payload ?? null,
+      });
+      if (!prepared.ok) {
+        if (prepared.status === "retry" && ev.attempts < ev.maxAttempts) {
+          return finish(d, ev, {
+            status: "retry",
+            statusReason: prepared.reason,
+            errorClass: "retryable",
+            nextAttemptAtMs: nowMs + backoffDelayMs(ev.attempts, { random: d.random }),
+            recipient,
+          });
+        }
+        return finish(d, ev, {
+          status: prepared.status === "retry" ? "dead" : prepared.status,
+          statusReason: prepared.reason,
+          recipient,
+        });
+      }
+      plan = { ...plan, headerDocument: { id: prepared.id, filename: prepared.filename } };
+    }
     await d.acquireSendSlot();
     const started = await d.repo.markSendStarted(ev.id, ev.claimToken ?? "", d.now());
     if (!started) return { status: "processing", reason: "lease_lost" };

@@ -4694,6 +4694,8 @@ function MedicalDashboardPage() {
             notes: consultationAdvice,
             // Everything else the PDF prints, so a past prescription re-exports in full.
             details: buildRxDetails(),
+            // The visit: the patient is sent this prescription as a PDF on WhatsApp.
+            appointmentId: selectedAptForConsultation?.id || null,
           },
         });
       }
@@ -7220,8 +7222,8 @@ function MedicalDashboardPage() {
 
                         {/* Main Layout Grid */}
                         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
-                          {/* Left Column: Patient Info, History, Vitals */}
-                          <div className="space-y-6">
+                          {/* Left Column: Patient Info, Vitals, History (scrolls on its own) */}
+                          <div className="space-y-6 lg:max-h-[calc(100vh-14rem)] lg:overflow-y-auto lg:overscroll-contain lg:pr-1.5 [scrollbar-width:thin]">
                             {/* Demographic details card */}
                             <div className="rounded-2xl border border-zinc-150 bg-gradient-to-br from-indigo-50/15 via-white to-zinc-50/30 p-5 space-y-4 shadow-none text-left transition-all hover:border-zinc-200/80 duration-300">
                               <div className="flex items-center gap-3">
@@ -7299,77 +7301,6 @@ function MedicalDashboardPage() {
                                     {selectedAptForConsultation.departmentName || "General"}
                                   </span>
                                 </div>
-                              </div>
-                            </div>
-
-                            {/* Patient History Accordion/Section */}
-                            <div className="rounded-2xl border border-zinc-150 bg-gradient-to-br from-zinc-50/40 via-white to-zinc-50/20 p-5 space-y-4 shadow-none text-left transition-all hover:border-zinc-200/80 duration-300">
-                              <h4 className="text-xs font-bold text-zinc-800 uppercase tracking-wide">
-                                Patient History ({patientChartData?.soapNotes?.length || 0})
-                              </h4>
-
-                              <div className="max-h-[300px] overflow-y-auto space-y-3 pr-1.5">
-                                {/* Render loaded SOAP Notes */}
-                                {patientChartData?.soapNotes &&
-                                patientChartData.soapNotes.length > 0 ? (
-                                  patientChartData.soapNotes.map((note: any, idx: number) => (
-                                    <div
-                                      key={note.id || idx}
-                                      className="p-3 bg-zinc-50 border border-zinc-150 rounded-xl space-y-2 text-xs"
-                                    >
-                                      <div className="flex justify-between items-center text-[9px] font-bold text-zinc-400">
-                                        <span>RX-{note.id?.substring(0, 4).toUpperCase()}</span>
-                                        <span>
-                                          {new Date(note.createdAt).toLocaleDateString("en-US", {
-                                            day: "numeric",
-                                            month: "short",
-                                            year: "numeric",
-                                          })}
-                                        </span>
-                                      </div>
-                                      <div>
-                                        <span className="font-semibold text-zinc-500 text-[9px] uppercase tracking-wide block">
-                                          Chief Complaint:
-                                        </span>
-                                        <span className="text-zinc-700 font-bold">
-                                          {note.subjective}
-                                        </span>
-                                      </div>
-                                      {note.assessment && (
-                                        <div>
-                                          <span className="font-semibold text-zinc-500 text-[9px] uppercase tracking-wide block">
-                                            Diagnosis:
-                                          </span>
-                                          <span className="text-zinc-700 font-bold">
-                                            {note.assessment}
-                                          </span>
-                                        </div>
-                                      )}
-                                      {note.plan && (
-                                        <div>
-                                          <span className="font-semibold text-zinc-500 text-[9px] uppercase tracking-wide block">
-                                            Advice:
-                                          </span>
-                                          <span className="text-zinc-650 font-semibold">
-                                            {note.plan}
-                                          </span>
-                                        </div>
-                                      )}
-                                    </div>
-                                  ))
-                                ) : (
-                                  /* Empty state — no prior consultation history for this patient. */
-                                  <div className="flex flex-col items-center justify-center py-8 text-center border border-dashed border-zinc-200 rounded-xl bg-zinc-50/30">
-                                    <ClipboardList className="h-6 w-6 text-zinc-300 mb-2" />
-                                    <p className="text-xs font-bold text-zinc-500">
-                                      No previous history
-                                    </p>
-                                    <p className="text-[10px] text-zinc-400 mt-0.5 max-w-[220px]">
-                                      This patient has no earlier consultation records. Saved
-                                      consultations will appear here.
-                                    </p>
-                                  </div>
-                                )}
                               </div>
                             </div>
 
@@ -7475,10 +7406,81 @@ function MedicalDashboardPage() {
                                 </label>
                               </div>
                             </div>
+
+                            {/* Patient History Accordion/Section */}
+                            <div className="rounded-2xl border border-zinc-150 bg-gradient-to-br from-zinc-50/40 via-white to-zinc-50/20 p-5 space-y-4 shadow-none text-left transition-all hover:border-zinc-200/80 duration-300">
+                              <h4 className="text-xs font-bold text-zinc-800 uppercase tracking-wide">
+                                Patient History ({patientChartData?.soapNotes?.length || 0})
+                              </h4>
+
+                              <div className="space-y-3">
+                                {/* Render loaded SOAP Notes */}
+                                {patientChartData?.soapNotes &&
+                                patientChartData.soapNotes.length > 0 ? (
+                                  patientChartData.soapNotes.map((note: any, idx: number) => (
+                                    <div
+                                      key={note.id || idx}
+                                      className="p-3 bg-zinc-50 border border-zinc-150 rounded-xl space-y-2 text-xs"
+                                    >
+                                      <div className="flex justify-between items-center text-[9px] font-bold text-zinc-400">
+                                        <span>RX-{note.id?.substring(0, 4).toUpperCase()}</span>
+                                        <span>
+                                          {new Date(note.createdAt).toLocaleDateString("en-US", {
+                                            day: "numeric",
+                                            month: "short",
+                                            year: "numeric",
+                                          })}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="font-semibold text-zinc-500 text-[9px] uppercase tracking-wide block">
+                                          Chief Complaint:
+                                        </span>
+                                        <span className="text-zinc-700 font-bold">
+                                          {note.subjective}
+                                        </span>
+                                      </div>
+                                      {note.assessment && (
+                                        <div>
+                                          <span className="font-semibold text-zinc-500 text-[9px] uppercase tracking-wide block">
+                                            Diagnosis:
+                                          </span>
+                                          <span className="text-zinc-700 font-bold">
+                                            {note.assessment}
+                                          </span>
+                                        </div>
+                                      )}
+                                      {note.plan && (
+                                        <div>
+                                          <span className="font-semibold text-zinc-500 text-[9px] uppercase tracking-wide block">
+                                            Advice:
+                                          </span>
+                                          <span className="text-zinc-650 font-semibold">
+                                            {note.plan}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </div>
+                                  ))
+                                ) : (
+                                  /* Empty state — no prior consultation history for this patient. */
+                                  <div className="flex flex-col items-center justify-center py-8 text-center border border-dashed border-zinc-200 rounded-xl bg-zinc-50/30">
+                                    <ClipboardList className="h-6 w-6 text-zinc-300 mb-2" />
+                                    <p className="text-xs font-bold text-zinc-500">
+                                      No previous history
+                                    </p>
+                                    <p className="text-[10px] text-zinc-400 mt-0.5 max-w-[220px]">
+                                      This patient has no earlier consultation records. Saved
+                                      consultations will appear here.
+                                    </p>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
                           </div>
 
-                          {/* Right Column: Active Consultation Prescription Form */}
-                          <div className="lg:col-span-2 space-y-6">
+                          {/* Right Column: Active Consultation Prescription Form (scrolls on its own) */}
+                          <div className="lg:col-span-2 space-y-6 lg:max-h-[calc(100vh-14rem)] lg:overflow-y-auto lg:overscroll-contain lg:pr-1.5 [scrollbar-width:thin]">
                             {/* Chief Complaint Widget */}
                             <div className="rounded-2xl border border-zinc-150 bg-gradient-to-br from-blue-50/15 via-white to-zinc-50/20 p-5 space-y-3.5 shadow-none text-left transition-all hover:border-zinc-200/80 duration-300">
                               <div className="flex items-center justify-between">

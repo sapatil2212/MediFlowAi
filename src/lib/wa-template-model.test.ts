@@ -219,10 +219,26 @@ describe("header type", () => {
     expect(validateHeaderType("TEXT").ok).toBe(true);
     expect(validateHeaderType("NONE").ok).toBe(true);
   });
-  it("rejects media headers", () => {
+  it("rejects image, video and location headers", () => {
     expect(validateHeaderType("IMAGE").ok).toBe(false);
     expect(validateHeaderType("VIDEO").ok).toBe(false);
     expect(validateHeaderType("LOCATION").ok).toBe(false);
+  });
+  it("accepts a DOCUMENT header (the PDF attached per message)", () => {
+    expect(validateHeaderType("DOCUMENT").ok).toBe(true);
+  });
+});
+
+describe("document header payload", () => {
+  it("emits the uploaded sample handle and needs one", () => {
+    const d = draft({ headerType: "DOCUMENT" });
+    expect(() => buildCreatePayload(d)).toThrow();
+    const payload = buildCreatePayload(d, { documentHeaderHandle: "4::abc" });
+    expect(payload.components[0]).toEqual({
+      type: "HEADER",
+      format: "DOCUMENT",
+      example: { header_handle: ["4::abc"] },
+    });
   });
 });
 

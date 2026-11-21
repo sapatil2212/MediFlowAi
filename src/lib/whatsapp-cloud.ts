@@ -350,6 +350,8 @@ export interface SendTemplateMessageArgs {
   headerParams?: Array<{ text: string; name?: string }>;
   /** URL-button dynamic suffixes, keyed by the button index. */
   urlButtons?: Array<{ index: number; suffix: string }>;
+  /** Uploaded media for a DOCUMENT header (e.g. the prescription PDF). */
+  headerDocument?: { id: string; filename: string } | null;
 }
 
 /** POST a template message to the Cloud API (documented runtime shape, MV-17). */
@@ -369,7 +371,17 @@ export async function sendTemplateMessage(args: SendTemplateMessageArgs): Promis
       : { type: "text", text: p.text };
 
   const components: any[] = [];
-  if (args.headerParams && args.headerParams.length > 0) {
+  if (args.headerDocument) {
+    components.push({
+      type: "header",
+      parameters: [
+        {
+          type: "document",
+          document: { id: args.headerDocument.id, filename: args.headerDocument.filename },
+        },
+      ],
+    });
+  } else if (args.headerParams && args.headerParams.length > 0) {
     components.push({ type: "header", parameters: args.headerParams.map(toParam) });
   }
   if (args.bodyParams && args.bodyParams.length > 0) {
@@ -423,6 +435,148 @@ export async function sendTemplateMessage(args: SendTemplateMessageArgs): Promis
     };
   } catch (err: any) {
     return { ok: false, kind: "transport", message: err?.message || "network error" };
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Media for DOCUMENT-header templates.
+//
+// uploadMessageMedia: POST /{phoneNumberId}/media (multipart). The file is held
+//   by WhatsApp and referenced by id in the send, so no public link to the
+//   document ever exists. Ids are valid for 30 days; one is created per send.
+// uploadSampleDocumentForTemplate: Meta's Resumable Upload API (app-scoped)
+//   for the sample shown to template reviewers. Returns the `h` handle used in
+//   example.header_handle. The app id comes from WA_CLOUD_APP_ID or, failing
+//   that, from debug_token on the configured access token.
+// ─────────────────────────────────────────────────────────────────────────────
+export type MediaUploadResult =
+  | { ok: true; id: string }
+  | { ok: false; kind: "meta_error" | "transport"; code: string; message: string };
+
+export async function uploadMessageMedia(args: {
+  bytes: Uint8Array;
+  mimeType: string;
+  filename: string;
+}): Promise<MediaUploadResult> {
+  const cfg = await resolveCloudConfig();
+  if (!cfg || !cfg.phoneNumberId || !cfg.accessToken) {
+    return {
+      ok: false,
+      kind: "transport",
+      code: "not_configured",
+      message: "Cloud API not configured",
+    };
+  }
+  try {
+    const form = new FormData();
+    form.append("messaging_product", "whatsapp");
+    form.append("type", args.mimeType);
+    form.append(
+      "file",
+      new Blob([args.bytes as unknown as BlobPart], { type: args.mimeType }),
+      args.filename,
+    );
+    const res = await fetch(`${GRAPH_HOST}/${cfg.apiVersion}/${cfg.phoneNumberId}/media`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cfg.accessToken}` },
+      body: form,
+      signal: AbortSignal.timeout(30_000),
+    });
+    const data = await parseJsonSafe(res);
+    if (res.ok && data?.id) return { ok: true, id: String(data.id) };
+    const error = data?.error || {};
+    return {
+      ok: false,
+      kind: res.status >= 400 && res.status < 500 && data?.error ? "meta_error" : "transport",
+      code: error.code != null ? String(error.code) : String(res.status),
+      message: error.message || `Media upload returned ${res.status}`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      kind: "transport",
+      code: "transport",
+      message: err?.message || "network error",
+    };
+  }
+}
+
+/** The Meta app id for Resumable Upload: WA_CLOUD_APP_ID, else debug_token. */
+async function resolveMetaAppId(cfg: ResolvedCloudConfig): Promise<string | null> {
+  const fromEnv = (process.env.WA_CLOUD_APP_ID || "").trim();
+  if (fromEnv) return fromEnv;
+  if (!cfg.accessToken) return null;
+  try {
+    const token = encodeURIComponent(cfg.accessToken);
+    const res = await fetch(
+      `${GRAPH_HOST}/${cfg.apiVersion}/debug_token?input_token=${token}&access_token=${token}`,
+      { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) },
+    );
+    const data = await parseJsonSafe(res);
+    const appId = data?.data?.app_id;
+    return appId ? String(appId) : null;
+  } catch {
+    return null;
+  }
+}
+
+export type SampleUploadResult =
+  | { ok: true; handle: string }
+  | { ok: false; code: string; message: string };
+
+/** Uploads the sample prescription PDF a DOCUMENT-header template is reviewed with. */
+export async function uploadSampleDocumentForTemplate(): Promise<SampleUploadResult> {
+  const cfg = await resolveCloudConfig();
+  if (!cfg || !cfg.accessToken) {
+    return { ok: false, code: "not_configured", message: "WhatsApp Cloud API is not configured." };
+  }
+  const appId = await resolveMetaAppId(cfg);
+  if (!appId) {
+    return {
+      ok: false,
+      code: "app_id_missing",
+      message:
+        "The Meta app id could not be found for the sample document upload. Set WA_CLOUD_APP_ID on the server and try again.",
+    };
+  }
+  try {
+    const { buildSamplePrescriptionPdfBytes } = await import("./prescription-pdf.server");
+    const bytes = buildSamplePrescriptionPdfBytes();
+    const start = await fetch(
+      `${GRAPH_HOST}/${cfg.apiVersion}/${encodeURIComponent(appId)}/uploads?file_name=sample-prescription.pdf&file_length=${bytes.byteLength}&file_type=application/pdf`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cfg.accessToken}` },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      },
+    );
+    const session = await parseJsonSafe(start);
+    if (!start.ok || !session?.id) {
+      const e = session?.error || {};
+      return {
+        ok: false,
+        code: e.code != null ? String(e.code) : String(start.status),
+        message: e.message || `Sample upload could not start (${start.status}).`,
+      };
+    }
+    const put = await fetch(`${GRAPH_HOST}/${cfg.apiVersion}/${session.id}`, {
+      method: "POST",
+      headers: { Authorization: `OAuth ${cfg.accessToken}`, file_offset: "0" },
+      body: bytes as unknown as BodyInit,
+      signal: AbortSignal.timeout(30_000),
+    });
+    const uploaded = await parseJsonSafe(put);
+    if (!put.ok || !uploaded?.h) {
+      const e = uploaded?.error || {};
+      return {
+        ok: false,
+        code: e.code != null ? String(e.code) : String(put.status),
+        message: e.message || `Sample upload failed (${put.status}).`,
+      };
+    }
+    return { ok: true, handle: String(uploaded.h) };
+  } catch (err: any) {
+    return { ok: false, code: "transport", message: err?.message || "network error" };
   }
 }
 

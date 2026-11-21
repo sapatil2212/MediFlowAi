@@ -49,8 +49,17 @@ describe("template catalog", () => {
         const result = validateDraft(draft, kind);
         expect(result.errors).toEqual([]);
       }
-      const payload = buildCreatePayload(draft);
+      const payload = buildCreatePayload(draft, {
+        documentHeaderHandle: draft.headerType === "DOCUMENT" ? "4::sample-handle" : null,
+      });
       expect(payload.category).toBe("UTILITY");
+      if (draft.headerType === "DOCUMENT") {
+        const header = payload.components.find((c) => c.type === "HEADER")!;
+        expect(header).toMatchObject({
+          format: "DOCUMENT",
+          example: { header_handle: ["4::sample-handle"] },
+        });
+      }
       expect(payload.parameter_format).toBe("POSITIONAL");
       const body = payload.components.find((c) => c.type === "BODY")!;
       const keys = collectPlaceholderKeys(draft).filter((k) => k.startsWith("body."));
@@ -144,10 +153,14 @@ describe("template catalog", () => {
 
   it("carries no clinical detail in new healthcare templates", () => {
     const clinical = /diagnos|prescri|treatment|test result|report|medicine|symptom/i;
+    // The prescription message names the attached document, but its text
+    // still carries no diagnosis, treatment, result or symptom.
+    const prescriptionClinical = /diagnos|treatment|test result|report|symptom/i;
     for (const t of TEMPLATE_CATALOG.filter(
       (x) => x.appliesTo.includes("clinic") && x.origin === "catalog_new",
     )) {
-      expect(t.bodyText, t.name).not.toMatch(clinical);
+      const rule = t.name === "clinic_prescription_issued" ? prescriptionClinical : clinical;
+      expect(t.bodyText, t.name).not.toMatch(rule);
     }
   });
 

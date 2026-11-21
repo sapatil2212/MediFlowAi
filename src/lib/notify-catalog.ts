@@ -95,7 +95,8 @@ export type NotificationEventType =
   | "booking.reschedule_needed"
   | "booking.reinstated"
   | "booking.table_changed"
-  | "video.link_issued";
+  | "video.link_issued"
+  | "prescription.issued";
 
 export const EVENT_TYPE_LABELS: Record<NotificationEventType, string> = {
   "booking.created": "Booking created",
@@ -109,6 +110,7 @@ export const EVENT_TYPE_LABELS: Record<NotificationEventType, string> = {
   "booking.reinstated": "Booking reinstated",
   "booking.table_changed": "Table changed",
   "video.link_issued": "Video link issued",
+  "prescription.issued": "Prescription issued",
 };
 
 /** The notify kinds the engine will attempt for each category. Others are skipped as not applicable. */
@@ -126,6 +128,7 @@ export const CATEGORY_KINDS: Record<BusinessCategory, readonly AptNotifyKind[]> 
     "reinstated",
     "videoLinkIssued",
     "videoLinkReissued",
+    "prescriptionIssued",
   ],
   salon: ["booked", "rescheduled", "cancelled", "completed", "reminderDayBefore", "reminder2h"],
   gym: ["booked", "rescheduled", "cancelled", "completed", "reminderDayBefore", "reminder2h"],
@@ -169,6 +172,8 @@ export interface CatalogTemplate {
    * activation moves the routes onto it.
    */
   supersedes?: string;
+  /** "DOCUMENT": a PDF is attached to every message (uploaded per send). */
+  headerType?: "NONE" | "DOCUMENT";
 }
 
 /** Footer for new templates: states the message is automated and how to opt out. */
@@ -396,6 +401,22 @@ export function buildTemplateCatalog(
       // Meta reviews URL-button examples as the full resolved URL.
       extraSamples: { "button.0.1": `${origin}/consult/AbCdEf123456` },
       purpose: "Delivers the patient's personal video consultation join link.",
+    }),
+
+    // The saved prescription, attached as a PDF. The body names no medicine or
+    // diagnosis; the clinical detail is only inside the attached document.
+    entry({
+      name: "clinic_prescription_issued",
+      language: "en_US",
+      appliesTo: ["clinic"],
+      kinds: ["prescriptionIssued"],
+      origin: "catalog_new",
+      headerType: "DOCUMENT",
+      bodyText:
+        "Hello {{1}},\n\nYour prescription from {{2}} for your visit on {{3}} is attached to this message as a PDF. Please follow the medicines and advice as prescribed by {{4}}.\n\nContact the clinic if you have any questions about your prescription.",
+      fields: ["name", "clinicName", "date", "doctorName"],
+      samples: [S.name, S.clinic, S.date, S.doctor],
+      purpose: "Sends the saved prescription PDF to the patient after the consultation.",
     }),
 
     // ── Salons, spas & beauty ──
@@ -848,7 +869,7 @@ export function catalogEntryToDraft(t: CatalogTemplate): TemplateDraft {
     language: t.language,
     category: "UTILITY",
     parameterFormat: "POSITIONAL",
-    headerType: "NONE",
+    headerType: t.headerType ?? "NONE",
     headerText: null,
     bodyText: t.bodyText,
     footerText: t.footerText,
@@ -886,6 +907,8 @@ export const KIND_SWITCH: Record<AptNotifyKind, TenantNotifySwitch> = {
   reminder2h: "reminder2h",
   reminder1h: "reminder2h",
   tokenUpdated: "queueUpdates",
+  // The prescription is sent after the visit, so it follows "Visit completed messages".
+  prescriptionIssued: "completions",
 };
 
 export const TENANT_SWITCH_LABELS: Record<TenantNotifySwitch, string> = {

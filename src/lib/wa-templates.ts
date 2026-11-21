@@ -18,6 +18,7 @@ import {
   editMessageTemplate,
   listMessageTemplates,
   resolveCloudConfig,
+  uploadSampleDocumentForTemplate,
 } from "./whatsapp-cloud";
 import { getTemplateRepo } from "./wa-template-repo";
 import type { DraftInput, NotifyMappingRow, TemplateRow } from "./wa-template-repo";
@@ -238,7 +239,10 @@ export async function waValidateDraft(
     const kind = validateKind(p.notifyKind);
     const check = validateDraft(draft, kind);
     if (!check.ok) return err("Validation failed", { fieldErrors: check.errors });
-    const payload = buildCreatePayload(draft);
+    const payload = buildCreatePayload(draft, {
+      documentHeaderHandle:
+        draft.headerType === "DOCUMENT" ? "<sample PDF uploaded at submission>" : null,
+    });
     return { ok: true, payload, warnings: check.warnings };
   } catch (e: any) {
     return err(e?.message || "Could not build the payload.");
@@ -265,10 +269,18 @@ export async function waSubmitTemplate(
     const check = validateDraft(draft, validateKind(row.notifyKind));
     if (!check.ok) return err("Validation failed", { fieldErrors: check.errors });
 
+    // A document header: Meta needs a sample file uploaded first.
+    let documentHeaderHandle: string | null = null;
+    if (draft.headerType === "DOCUMENT") {
+      const uploaded = await uploadSampleDocumentForTemplate();
+      if (!uploaded.ok) return err(uploaded.message, { code: uploaded.code });
+      documentHeaderHandle = uploaded.handle;
+    }
+
     claimed = await repo.claimOp(id, "CREATE", actorId);
     if (!claimed) return err("A submission is already in progress for this template.");
 
-    const payload = buildCreatePayload(draft);
+    const payload = buildCreatePayload(draft, { documentHeaderHandle });
     const cfg = await resolveCloudConfig();
     const res = await createMessageTemplate(payload as any);
 
@@ -392,10 +404,17 @@ export async function waEditTemplate(
     const check = validateDraft(draft, validateKind(row.notifyKind));
     if (!check.ok) return err("Validation failed", { fieldErrors: check.errors });
 
+    let documentHeaderHandle: string | null = null;
+    if (draft.headerType === "DOCUMENT") {
+      const uploaded = await uploadSampleDocumentForTemplate();
+      if (!uploaded.ok) return err(uploaded.message, { code: uploaded.code });
+      documentHeaderHandle = uploaded.handle;
+    }
+
     claimed = await repo.claimOp(id, "EDIT", actorId);
     if (!claimed) return err("An edit is already in progress for this template.");
 
-    const payload = buildCreatePayload(draft);
+    const payload = buildCreatePayload(draft, { documentHeaderHandle });
     const res = await editMessageTemplate(row.metaTemplateId, { components: payload.components });
     if (res.ok) {
       await repo.updateDraft(
