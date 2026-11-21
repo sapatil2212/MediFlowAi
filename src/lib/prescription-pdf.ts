@@ -5,12 +5,12 @@
  * every value as input and does no I/O, so the same document is produced for a
  * live consultation, a re-export from the patient chart, and the tests.
  *
- * Layout (prescription pad): clinic name (or logo) and branch/address on the
- * left, doctor, qualifications and department on the right, a teal rule, a
- * boxed patient & visit block, then titled sections: patient vitals, chief
- * complaint, primary diagnosis, Rx (medications) table, recommended lab tests,
- * referrals, advice, follow-up details; authorized signature bottom right and
- * an electronic-prescription footer with the bookmytime.tech link.
+ * Layout (one A4 page): clinic logo (compact) or name with address and contact
+ * on the left, doctor, qualifications and department on the right, a teal
+ * rule, a 3x3 patient & visit block, then titled sections: vitals (BP, weight,
+ * height), chief complaint, primary diagnosis, Rx table, lab tests, referrals,
+ * advice, follow-up; authorized signature bottom right and an
+ * electronic-prescription footer with the bookmytime.tech link.
  */
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -67,7 +67,7 @@ export interface PrescriptionPdfInput {
     phone: string;
     email: string;
     /** Clinic logo as a PNG data URL with its pixel size; replaces the name. */
-    logo?: { dataUrl: string; width: number; height: number } | null;
+    logo?: { dataUrl: string; width: number; height: number; format?: "PNG" | "JPEG" } | null;
   };
   patient: { name: string; id: string; phone: string; ageGender: string };
   /** Visit date (or issue date when the visit date is unknown). */
@@ -131,11 +131,26 @@ function fmtTime(slot: string | undefined, at: Date): string {
 }
 
 /**
- * Builds the document (prescription-pad layout: clinic name and doctor on top,
- * a boxed patient/visit block, then titled sections). The caller saves or
- * emails it.
+ * Builds the document (prescription-pad layout: clinic name or logo and doctor
+ * on top, a 3-column patient/visit block, then titled sections). Everything is
+ * kept on ONE page: the layout is tried at decreasing densities (smaller type
+ * and tighter spacing) and the first that fits is returned. Only a
+ * prescription too long even at the tightest density continues on page 2.
+ * The caller saves or emails it.
  */
 export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
+  let doc: jsPDF | null = null;
+  for (const density of RX_DENSITIES) {
+    doc = buildPrescriptionPdfAt(input, density);
+    if (doc.getNumberOfPages() === 1) return doc;
+  }
+  return doc as jsPDF;
+}
+
+/** Layout densities tried in order: 1 = normal size, lower = more compact. */
+export const RX_DENSITIES = [1, 0.92, 0.85, 0.78, 0.72, 0.66] as const;
+
+function buildPrescriptionPdfAt(input: PrescriptionPdfInput, k: number): jsPDF {
   const { clinic, patient, details: d } = input;
   const visit = d.visit ?? {};
   const doc = new jsPDF({ unit: "mm", format: "a4" });
@@ -144,8 +159,11 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   const L = 14;
   const R = pageW - 14;
   const W = R - L;
-  const FOOTER_SPACE = 20;
-  const TOP = 16;
+  const FOOTER_SPACE = 18;
+  const TOP = 14;
+  /** Scales a size or gap by the density (fonts never below 6.5 pt). */
+  const z = (n: number) => n * k;
+  const fz = (n: number) => Math.max(6.5, n * k);
 
   const doctorName = visit.doctorName || input.fallbackDoctorName || "";
   const qualifications = visit.doctorQualifications || "";
@@ -155,7 +173,7 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   const setColor = (c: [number, number, number]) => doc.setTextColor(c[0], c[1], c[2]);
   const font = (style: "normal" | "bold" | "italic", size: number, color = INK) => {
     doc.setFont("helvetica", style);
-    doc.setFontSize(size);
+    doc.setFontSize(fz(size));
     setColor(color);
   };
 
@@ -170,90 +188,76 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
 
   // Section heading: teal title with a hairline across the page under it.
   const section = (title: string, upper = true) => {
-    ensureSpace(16);
-    y += 3;
-    font("bold", 10.5, ACCENT);
+    ensureSpace(z(14));
+    y += z(2.6);
+    font("bold", 10, ACCENT);
     doc.text(upper ? title.toUpperCase() : title, L, y);
-    y += 2.2;
+    y += z(1.8);
     doc.setDrawColor(HAIRLINE[0], HAIRLINE[1], HAIRLINE[2]);
     doc.setLineWidth(0.3);
     doc.line(L, y, R, y);
-    y += 5;
+    y += z(4.4);
   };
   // Plain paragraph text under a section.
-  const paragraph = (text: string) => {
+  const paragraph = (text: string, gapAfter = 1.6) => {
     font("normal", 9, INK);
     const lines: string[] = doc.splitTextToSize(text, W);
     for (const line of lines) {
-      ensureSpace(5);
+      ensureSpace(z(4.6));
       doc.text(line, L, y);
-      y += 4.6;
+      y += z(4.3);
     }
-    y += 2;
-  };
-  // "Label: value" lines laid out in equal columns.
-  const columns = (items: string[], perRow: number) => {
-    font("normal", 8.5, INK);
-    const colW = W / perRow;
-    for (let i = 0; i < items.length; i += perRow) {
-      ensureSpace(6);
-      items.slice(i, i + perRow).forEach((item, c) => {
-        const text: string[] = doc.splitTextToSize(item, colW - 3);
-        doc.text(text[0], L + c * colW, y);
-      });
-      y += 5.4;
-    }
-    y += 1.5;
+    y += z(gapAfter);
   };
 
-  // ── Header: clinic (or logo) left, doctor right, teal rule ───────────────
-  let leftBottom = 14;
+  // ── Header: clinic (logo or name) left, doctor right, teal rule ──────────
+  let leftBottom = 12;
   let drewLogo = false;
   const logo = clinic.logo;
   if (logo && logo.width > 0 && logo.height > 0) {
     try {
-      // Fit inside 60 x 16 mm, keeping the logo's proportions.
-      const scale = Math.min(60 / logo.width, 16 / logo.height);
+      // A compact logo: fit inside 42 x 11 mm, keeping its proportions.
+      const scale = Math.min(42 / logo.width, 11 / logo.height);
       const w = logo.width * scale;
       const h = logo.height * scale;
-      doc.addImage(logo.dataUrl, "PNG", L, 8, w, h);
-      leftBottom = 8 + h + 1;
+      doc.addImage(logo.dataUrl, logo.format ?? "PNG", L, 8, w, h);
+      leftBottom = 8 + h;
       drewLogo = true;
     } catch {
       drewLogo = false;
     }
   }
   if (!drewLogo) {
-    font("bold", 20, ACCENT);
+    font("bold", 18, ACCENT);
     const nameLines: string[] = doc.splitTextToSize(clinic.name.toUpperCase(), W * 0.6);
-    doc.text(nameLines, L, 17);
-    leftBottom = 17 + (nameLines.length - 1) * 7.5;
+    doc.text(nameLines, L, 15);
+    leftBottom = 15 + (nameLines.length - 1) * z(7);
   }
 
-  // Sub-line under the name: the branch (if any) and the pad title, then the
-  // address and contact in smaller text.
-  let hy = leftBottom + 5.5;
-  font("normal", 8.5, MUTED);
-  const padTitle = [clinic.branchName, "Prescription pad"].filter(Boolean).join("  ·  ");
-  doc.text(padTitle.toUpperCase(), L, hy);
-  hy += 4.2;
+  // Under the name: the sub-branch (if any), the address and the contact.
+  let hy = leftBottom + z(4.6);
   font("normal", 7.8, MUTED);
   const contact = [clinic.phone && `Tel: ${clinic.phone}`, clinic.email]
     .filter(Boolean)
     .join("   |   ");
-  for (const line of [clinic.branchAddress, contact].filter(Boolean)) {
+  const headLines = [
+    clinic.branchName && clinic.branchName.toUpperCase(),
+    clinic.branchAddress,
+    contact,
+  ];
+  for (const line of headLines.filter(Boolean) as string[]) {
     const wrapped: string[] = doc.splitTextToSize(line, W * 0.6);
     doc.text(wrapped, L, hy);
-    hy += wrapped.length * 3.8;
+    hy += wrapped.length * z(3.7);
   }
 
-  let dy = 17;
+  let dy = 15;
   if (doctorName || department) {
-    font("bold", 13, INK);
+    font("bold", 12.5, INK);
     const top = (doctorName || department).toUpperCase();
     doc.text(doc.splitTextToSize(top, W * 0.38)[0], R, dy, { align: "right" });
-    dy += 5.5;
-    font("normal", 9, MUTED);
+    dy += z(5);
+    font("normal", 8.8, MUTED);
     // The department is shown unless the qualification line already names it.
     const showDept =
       doctorName && department && !qualifications.toLowerCase().includes(department.toLowerCase());
@@ -261,97 +265,112 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
     for (const line of sub) {
       const wrapped: string[] = doc.splitTextToSize(line, W * 0.38);
       doc.text(wrapped, R, dy, { align: "right" });
-      dy += wrapped.length * 4.2;
+      dy += wrapped.length * z(4);
     }
   }
 
-  y = Math.max(hy - 1.5, dy - 1, 26);
+  y = Math.max(hy - z(1.6), dy - z(1), 22);
   doc.setFillColor(ACCENT[0], ACCENT[1], ACCENT[2]);
-  doc.rect(L, y, W, 1.3, "F");
-  y += 6;
+  doc.rect(L, y, W, 1.1, "F");
+  y += z(4.6);
 
-  // ── Patient & visit box ──────────────────────────────────────────────────
+  // ── Patient & visit box: 3 rows x 3 columns ─────────────────────────────
   const followUp = parseYmd(d.followUpDate);
-  const visitType =
-    visit.consultationMode === "video" ? "Video consultation" : visit.appointmentType || "";
-  const leftRows = (
+  const time = fmtTime(visit.timeSlot, issuedOn);
+  const cells = (
     [
+      // Row 1: who; row 2: age and when; row 3: token and Rx number.
       ["Patient", patient.name],
       ["ID", patient.id],
       ["Phone", patient.phone],
       ["Age / Gender", patient.ageGender],
+      ["Date", fmtShort(issuedOn)],
+      ["Time", time],
+      ["Token", visit.tokenNo ? `#${visit.tokenNo}` : ""],
+      ["Rx No", rxNo],
       // The main branch is the clinic itself, so only a sub-branch is named.
       ["Branch", clinic.branchName],
     ] as [string, string][]
   ).filter(([, v]) => v && String(v).trim());
-  const time = fmtTime(visit.timeSlot, issuedOn);
-  const rightRows = (
-    [
-      ["Date", fmtShort(issuedOn)],
-      ["Time", time],
-      ["Token", visit.tokenNo ? `#${visit.tokenNo}` : ""],
-      ["Type", visitType],
-      ["Rx No", rxNo],
-    ] as [string, string][]
-  ).filter(([, v]) => v && String(v).trim());
-  const rowsCount = Math.max(leftRows.length, rightRows.length);
+  const perRow = 3;
+  const rowsCount = Math.ceil(cells.length / perRow);
   const reason = visit.reason?.trim() && !d.chiefComplaint?.trim() ? visit.reason.trim() : "";
-  const boxPad = 5;
-  const lineH = 6;
+  const boxPad = z(3.8);
+  const lineH = z(5.6);
+  font("normal", 8.5, INK);
   const reasonLines: string[] = reason
     ? doc.splitTextToSize(`Reason for visit: ${reason}`, W - boxPad * 2)
     : [];
-  const boxH = boxPad * 2 + rowsCount * lineH + reasonLines.length * 4.6 - 1.5;
+  const boxH = boxPad * 2 + rowsCount * lineH + reasonLines.length * z(4.2) - z(1.6);
   doc.setFillColor(BOX_FILL[0], BOX_FILL[1], BOX_FILL[2]);
   doc.setDrawColor(BOX_LINE[0], BOX_LINE[1], BOX_LINE[2]);
   doc.setLineWidth(0.4);
   doc.rect(L, y, W, boxH, "FD");
-  const colX = [L + boxPad, L + W * 0.56];
-  const rowY0 = y + boxPad + 3.2;
-  font("bold", 9, INK);
-  [leftRows, rightRows].forEach((rows, c) => {
-    rows.forEach(([label, value], r) => {
-      const text = `${label}: ${value}`;
-      const maxW = c === 0 ? W * 0.5 - boxPad : W * 0.44 - boxPad;
-      doc.text(doc.splitTextToSize(text, maxW)[0], colX[c], rowY0 + r * lineH);
-    });
+  const colW = (W - boxPad * 2) / perRow;
+  const rowY0 = y + boxPad + z(3);
+  cells.forEach(([label, value], i) => {
+    const c = i % perRow;
+    const r = Math.floor(i / perRow);
+    const x = L + boxPad + c * colW;
+    const ry = rowY0 + r * lineH;
+    font("normal", 8.6, MUTED);
+    const labelText = `${label}: `;
+    doc.text(labelText, x, ry);
+    const lw = doc.getTextWidth(labelText);
+    font("bold", 8.6, INK);
+    doc.text(doc.splitTextToSize(String(value), colW - lw - 2)[0], x + lw, ry);
   });
   if (reasonLines.length) {
     font("normal", 8.5, INK);
-    doc.text(reasonLines, colX[0], rowY0 + rowsCount * lineH);
+    doc.text(reasonLines, L + boxPad, rowY0 + rowsCount * lineH);
   }
-  y += boxH + 6;
+  y += boxH + z(3.6);
 
-  // ── Patient vitals ───────────────────────────────────────────────────────
+  // ── Patient vitals: every recorded vital, in small type ────────────────
   const v = d.vitals ?? {};
   const vitals = (
     [
-      ["Blood Pressure", v.bp, "mmHg"],
+      ["BP", v.bp, "mmHg"],
       ["Pulse", v.pulse, "bpm"],
       ["Temp", v.temp, "°F"],
+      ["SpO2", v.spo2, "%"],
       ["Resp Rate", v.resp, "/min"],
       ["Weight", v.weight, "kg"],
       ["Height", v.height, "cm"],
-      ["SpO2", v.spo2, "%"],
     ] as [string, string | undefined, string][]
   )
     .filter(([, val]) => val && String(val).trim())
     .map(([label, val, unit]) => {
       const value = String(val).trim();
-      // Keep a unit the clinician already typed ("98.6°F", "16/min").
-      const shown = value.toLowerCase().endsWith(unit.toLowerCase().replace("°", ""))
+      // Keep a unit the clinician already typed ("70kg", "98.6°F").
+      const bare = unit.replace("°", "").toLowerCase();
+      const shown = value.toLowerCase().endsWith(bare)
         ? value
         : unit === "%" || unit === "°F" || unit === "/min"
           ? `${value}${unit}`
           : `${value} ${unit}`;
-      return `${label}: ${shown}`;
+      return [label, shown] as [string, string];
     });
   const wt = Number(v.weight);
   const ht = Number(v.height) / 100;
-  if (wt > 0 && ht > 0) vitals.push(`BMI: ${(wt / (ht * ht)).toFixed(1)}`);
+  if (wt > 0 && ht > 0) vitals.push(["BMI", (wt / (ht * ht)).toFixed(1)]);
   if (vitals.length > 0) {
     section("Patient vitals");
-    columns(vitals, 4);
+    const perRowV = 4;
+    const vColW = W / perRowV;
+    for (let i = 0; i < vitals.length; i += perRowV) {
+      vitals.slice(i, i + perRowV).forEach(([label, value], col) => {
+        const x = L + col * vColW;
+        font("normal", 7.6, MUTED);
+        const lab = `${label}: `;
+        doc.text(lab, x, y);
+        const lw = doc.getTextWidth(lab);
+        font("bold", 7.6, INK);
+        doc.text(value, x + lw, y);
+      });
+      y += z(4.2);
+    }
+    y += z(1);
   }
 
   if (d.chiefComplaint?.trim()) {
@@ -368,9 +387,10 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   const meds = (input.medications ?? []).filter((m) => m && String(m.name ?? "").trim());
   if (meds.length > 0) {
     const orNot = (s?: string) => (s && String(s).trim() ? String(s).trim() : "Not specified");
+    const pad = z(2.1);
     autoTable(doc, {
       theme: "plain",
-      startY: y - 2,
+      startY: y - z(2),
       margin: { left: L, right: pageW - R, bottom: FOOTER_SPACE, top: TOP },
       head: [["Drug Name", "Dosage", "Frequency", "Route", "Duration", "Instructions"]],
       body: meds.map((m) => [
@@ -382,8 +402,8 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
         orNot(m.instructions),
       ]),
       styles: {
-        fontSize: 8.5,
-        cellPadding: { top: 2.6, bottom: 2.6, left: 2.4, right: 2.4 },
+        fontSize: fz(8.3),
+        cellPadding: { top: pad, bottom: pad, left: 2.2, right: 2.2 },
         textColor: INK as any,
         overflow: "linebreak",
         valign: "middle",
@@ -392,20 +412,20 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
         fillColor: ACCENT as any,
         textColor: [255, 255, 255] as any,
         fontStyle: "bold",
-        fontSize: 8.5,
+        fontSize: fz(8.3),
       },
       bodyStyles: { fillColor: [255, 255, 255] as any, textColor: [70, 76, 82] as any },
       // First, third, ... rows shaded, as on the printed pad.
       alternateRowStyles: { fillColor: ROW_FILL as any },
       columnStyles: {
-        0: { cellWidth: 34, textColor: INK as any },
-        1: { cellWidth: 25 },
-        2: { cellWidth: 36 },
-        3: { cellWidth: 21 },
-        4: { cellWidth: 27 },
+        0: { cellWidth: 38, textColor: INK as any },
+        1: { cellWidth: 23 },
+        2: { cellWidth: 34 },
+        3: { cellWidth: 17 },
+        4: { cellWidth: 20 },
       },
     } as any);
-    y = lastY(y) + 8;
+    y = lastY(y) + z(5);
   } else {
     paragraph("No medicines prescribed.");
   }
@@ -416,10 +436,8 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
     section("Recommended lab tests");
     tests.forEach((t, i) => {
       const extra = t.instructions?.trim() ? ` - ${t.instructions.trim()}` : "";
-      paragraph(`${i + 1}. ${t.name.trim()}${extra}`);
-      y -= 2;
+      paragraph(`${i + 1}. ${t.name.trim()}${extra}`, i === tests.length - 1 ? 1.6 : 0.6);
     });
-    y += 2;
   }
 
   // ── Referrals ────────────────────────────────────────────────────────────
@@ -428,10 +446,11 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
     section("Referrals");
     referrals.forEach((r, i) => {
       const who = [r.department, r.doctor].filter(Boolean).join(" - ");
-      paragraph(`${i + 1}. ${who || "Referral"}${r.notes ? `: ${r.notes}` : ""}`);
-      y -= 2;
+      paragraph(
+        `${i + 1}. ${who || "Referral"}${r.notes ? `: ${r.notes}` : ""}`,
+        i === referrals.length - 1 ? 1.6 : 0.6,
+      );
     });
-    y += 2;
   }
 
   if (input.advice?.trim()) {
@@ -448,35 +467,37 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   }
   if (followLines.length > 0) {
     section("Follow-up details");
-    for (const line of followLines) {
-      paragraph(line);
-      y -= 2;
-    }
-    y += 2;
+    followLines.forEach((line, i) => paragraph(line, i === followLines.length - 1 ? 1.6 : 0.4));
   }
 
-  // ── Authorized signature, bottom right of the last page ─────────────────
-  // Anchored just above the footer line (which sits at pageH - 11), so it only
-  // moves to a new page when the content reaches that far down.
-  const sigTop = pageH - 34;
-  if (y + 2 > sigTop) {
+  // ── Authorized signature, bottom right ───────────────────────────────────
+  // Anchored just above the footer; it only needs a new page when the content
+  // itself runs into that space.
+  const SIG_H = 18;
+  const sigTop = pageH - FOOTER_SPACE - SIG_H + 2;
+  if (y > sigTop) {
     doc.addPage();
     y = TOP;
   }
   const sigX = R - 52;
   doc.setDrawColor(BOX_LINE[0], BOX_LINE[1], BOX_LINE[2]);
   doc.setLineWidth(0.4);
-  doc.line(sigX, sigTop + 4, R, sigTop + 4);
-  font("bold", 9.5, INK);
-  doc.text("Authorized Signature", sigX, sigTop + 9.5);
-  font("italic", 8.5, MUTED);
-  let sy = sigTop + 14;
+  doc.line(sigX, sigTop + 2, R, sigTop + 2);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(9.5);
+  setColor(INK);
+  doc.text("Authorized Signature", sigX, sigTop + 7);
+  doc.setFont("helvetica", "italic");
+  doc.setFontSize(8.5);
+  setColor(MUTED);
+  let sy = sigTop + 11;
   if (doctorName) {
     doc.text(doctorName.toUpperCase(), sigX, sy);
-    sy += 4;
+    sy += 3.8;
   }
   if (department) {
-    font("normal", 8, MUTED);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(8);
     doc.text(`Department: ${department}`, sigX, sy);
   }
 
@@ -484,23 +505,25 @@ export function buildPrescriptionPdf(input: PrescriptionPdfInput): jsPDF {
   const pages = doc.getNumberOfPages();
   for (let p = 1; p <= pages; p++) {
     doc.setPage(p);
-    font("normal", 7.5, MUTED);
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(7.5);
+    setColor(MUTED);
     doc.text(
       "This is an electronically generated prescription. No physical signature required.",
       L,
-      pageH - 11,
+      pageH - 9,
     );
     // Clickable BookMyTime link, bottom right.
     const prefix = "Powered by ";
     const linkText = "bookmytime.tech";
     const linkW = doc.getTextWidth(linkText);
     const prefixW = doc.getTextWidth(prefix);
-    doc.text(prefix, R - linkW - prefixW, pageH - 11);
+    doc.text(prefix, R - linkW - prefixW, pageH - 9);
     setColor(ACCENT);
-    doc.textWithLink(linkText, R - linkW, pageH - 11, { url: BOOKMYTIME_URL });
+    doc.textWithLink(linkText, R - linkW, pageH - 9, { url: BOOKMYTIME_URL });
     if (pages > 1) {
       setColor(MUTED);
-      doc.text(`Page ${p} of ${pages}`, R, pageH - 6.5, { align: "right" });
+      doc.text(`Page ${p} of ${pages}`, R, pageH - 5, { align: "right" });
     }
   }
   return doc;
