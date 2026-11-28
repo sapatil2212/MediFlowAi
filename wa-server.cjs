@@ -116,11 +116,62 @@ function toGeminiContents(messages) {
   return out;
 }
 
+// Anthropic first (ANTHROPIC_API_KEY), then Gemini. Fastest models first.
+const ANTHROPIC_MODELS = ["claude-haiku-4-5", "claude-sonnet-4-5"];
+
+async function callAnthropic(systemPrompt, contents, opts) {
+  const key = String(process.env.ANTHROPIC_API_KEY || "").trim();
+  if (!key) return null;
+  const messages = contents.map((m) => ({
+    role: m.role === "model" ? "assistant" : "user",
+    content: m.parts[0].text,
+  }));
+  for (const model of ANTHROPIC_MODELS) {
+    try {
+      const response = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": key,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: opts.maxTokens || 500,
+          temperature: opts.temperature ?? 0.7,
+          system: opts.json ? `${systemPrompt}\n\nReply with one JSON object only.` : systemPrompt,
+          messages,
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      if (response.status === 401 || response.status === 403) return null;
+      if (!response.ok) {
+        console.warn(`[WA AI] Anthropic ${model} returned ${response.status}`);
+        continue;
+      }
+      const data = await response.json();
+      const text = (data.content || [])
+        .map((p) => (p.type === "text" ? p.text || "" : ""))
+        .join("")
+        .trim();
+      if (text) {
+        console.log(`[WA AI] ✅ Used model: anthropic ${model}`);
+        return text;
+      }
+    } catch (err) {
+      console.warn(`[WA AI] Anthropic ${model} failed:`, err.message);
+    }
+  }
+  return null;
+}
+
 async function callGemini(systemPrompt, messages, opts = {}) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("GEMINI_API_KEY not configured");
   const contents = toGeminiContents(messages);
   if (!contents.length) throw new Error("No user message to answer");
+  const fromAnthropic = await callAnthropic(systemPrompt, contents, opts);
+  if (fromAnthropic) return fromAnthropic;
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("No AI key configured (ANTHROPIC_API_KEY or GEMINI_API_KEY)");
 
   let lastError = null;
   for (const model of GEMINI_MODELS) {
@@ -421,7 +472,7 @@ async function logConversation(tenantId, phone, name, direction, message) {
 // Helper: Extract booking entities from chat history
 // ──────────────────────────────────────────────
 async function extractBookingEntities(tenantId, messages, doctorsList, today) {
-  if (!process.env.GEMINI_API_KEY) return { date: null, doctorId: null };
+  if (!process.env.GEMINI_API_KEY && !process.env.ANTHROPIC_API_KEY) return { date: null, doctorId: null };
 
   const systemPrompt = `You are a helper that extracts booking details from a chat history.
 Today's date is: ${today}
