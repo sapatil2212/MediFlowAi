@@ -74,6 +74,26 @@ function visitorId(): string {
   return id;
 }
 
+/** Copies text during the user's tap. Returns true when it worked. */
+function copyNow(text: string): boolean {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(text).catch(() => {});
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 const RATING_WORDS = ["", "Very poor", "Poor", "Okay", "Good", "Excellent"];
 
 export function PublicReviewPage({ token }: { token: string }) {
@@ -222,6 +242,9 @@ export function PublicReviewPage({ token }: { token: string }) {
       setApproveError("Please confirm this is your own honest review.");
       return;
     }
+    // Copy during the tap: phones block clipboard writes after an await.
+    const text = finalText.trim();
+    const didCopy = copyNow(text);
     setApproving(true);
     try {
       const res = await publicReviewApproveServerFn({
@@ -237,7 +260,21 @@ export function PublicReviewPage({ token }: { token: string }) {
         },
       });
       setGoogleUrl(res.googleUrl);
+      // Record the events before leaving the page, then open the business's
+      // Google review page in this tab (no pop-up blocker involved).
+      await Promise.allSettled([
+        didCopy
+          ? publicReviewEventServerFn({
+              data: { token, visitorId: visitor, eventType: "review_copied", rating, language },
+            })
+          : Promise.resolve(),
+        publicReviewEventServerFn({
+          data: { token, visitorId: visitor, eventType: "google_opened", rating, language },
+        }),
+      ]);
+      setCopied(didCopy);
       setStep("google");
+      window.location.assign(res.googleUrl);
     } catch (e: any) {
       setApproveError(e?.message || "Could not continue. Please try again.");
     } finally {
@@ -500,8 +537,11 @@ export function PublicReviewPage({ token }: { token: string }) {
             ) : (
               <Check className="h-4 w-4" />
             )}
-            Approve and continue
+            Approve, copy and open Google
           </button>
+          <p className="text-center text-[11px] text-zinc-500">
+            Your review is copied. On Google, choose your stars, paste it and tap Post.
+          </p>
           {!data.googleConfigured && (
             <p className="text-center text-[11px] text-zinc-500">
               This business has not finished setting up its Google review link yet.
@@ -513,12 +553,10 @@ export function PublicReviewPage({ token }: { token: string }) {
       {step === "google" && (
         <div className="mt-6 space-y-4">
           <BackLink onClick={() => setStep("choose")} />
-          <h2 className="text-base font-bold text-zinc-900">Post it on Google</h2>
-          <ol className="space-y-1 text-xs text-zinc-600">
-            <li>1. Copy your review.</li>
-            <li>2. Open the Google review page and choose your stars.</li>
-            <li>3. Paste your review and tap Post.</li>
-          </ol>
+          <h2 className="text-base font-bold text-zinc-900">Opening Google…</h2>
+          <p className="text-xs text-zinc-600">
+            {copied ? "Your review is copied. " : ""}If Google did not open, use the buttons below.
+          </p>
           <div className="rounded-2xl border border-zinc-200 bg-white p-3 text-sm text-zinc-800">
             {finalText}
           </div>
