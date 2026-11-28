@@ -29,6 +29,7 @@ import { Route as CookiesRouteImport } from './routes/cookies'
 import { Route as ContactRouteImport } from './routes/contact'
 import { Route as AboutRouteImport } from './routes/about'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as ReviewTokenRouteImport } from './routes/review.$token'
 import { Route as DashboardsRestaurantRouteImport } from './routes/dashboards/restaurant'
 import { Route as DashboardsProfessionalRouteImport } from './routes/dashboards/professional'
 import { Route as DashboardsMedicalRouteImport } from './routes/dashboards/medical'
@@ -140,6 +141,11 @@ const IndexRoute = IndexRouteImport.update({
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ReviewTokenRoute = ReviewTokenRouteImport.update({
+  id: '/review/$token',
+  path: '/review/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardsRestaurantRoute = DashboardsRestaurantRouteImport.update({
   id: '/dashboards/restaurant',
   path: '/dashboards/restaurant',
@@ -222,6 +228,7 @@ export interface FileRoutesByFullPath {
   '/dashboards/medical': typeof DashboardsMedicalRoute
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
+  '/review/$token': typeof ReviewTokenRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -254,6 +261,7 @@ export interface FileRoutesByTo {
   '/dashboards/medical': typeof DashboardsMedicalRoute
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
+  '/review/$token': typeof ReviewTokenRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -287,6 +295,7 @@ export interface FileRoutesById {
   '/dashboards/medical': typeof DashboardsMedicalRoute
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
+  '/review/$token': typeof ReviewTokenRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -321,6 +330,7 @@ export interface FileRouteTypes {
     | '/dashboards/medical'
     | '/dashboards/professional'
     | '/dashboards/restaurant'
+    | '/review/$token'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -353,6 +363,7 @@ export interface FileRouteTypes {
     | '/dashboards/medical'
     | '/dashboards/professional'
     | '/dashboards/restaurant'
+    | '/review/$token'
   id:
     | '__root__'
     | '/'
@@ -385,6 +396,7 @@ export interface FileRouteTypes {
     | '/dashboards/medical'
     | '/dashboards/professional'
     | '/dashboards/restaurant'
+    | '/review/$token'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -418,6 +430,7 @@ export interface RootRouteChildren {
   DashboardsMedicalRoute: typeof DashboardsMedicalRoute
   DashboardsProfessionalRoute: typeof DashboardsProfessionalRoute
   DashboardsRestaurantRoute: typeof DashboardsRestaurantRoute
+  ReviewTokenRoute: typeof ReviewTokenRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -562,6 +575,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/review/$token': {
+      id: '/review/$token'
+      path: '/review/$token'
+      fullPath: '/review/$token'
+      preLoaderRoute: typeof ReviewTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboards/restaurant': {
       id: '/dashboards/restaurant'
       path: '/dashboards/restaurant'
@@ -666,6 +686,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardsMedicalRoute: DashboardsMedicalRoute,
   DashboardsProfessionalRoute: DashboardsProfessionalRoute,
   DashboardsRestaurantRoute: DashboardsRestaurantRoute,
+  ReviewTokenRoute: ReviewTokenRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

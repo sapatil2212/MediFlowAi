@@ -1136,6 +1136,130 @@ if (typeof window === "undefined") {
           console.error("[DB] ❌ Failed to create RestaurantBranchProfile table:", err.message);
         }
 
+        // ── Reviews module (Google review QR codes + social-links page) ──
+        // Every table carries tenantId; the dashboard only reads/writes rows of
+        // the session's tenant, and the public page resolves the tenant from the
+        // token's own row. Soft delete keeps history for analytics.
+        const REVIEW_DDL: Record<string, string> = {
+          ReviewBusiness: `
+            CREATE TABLE IF NOT EXISTS ReviewBusiness (
+              id              VARCHAR(64) PRIMARY KEY,
+              tenantId        VARCHAR(255) NOT NULL,
+              name            VARCHAR(160) NOT NULL,
+              category        VARCHAR(120) NULL,
+              description     TEXT NULL,
+              address         VARCHAR(500) NULL,
+              googleReviewUrl VARCHAR(2000) NULL,
+              website         VARCHAR(500) NULL,
+              phone           VARCHAR(40) NULL,
+              logoUrl         MEDIUMTEXT NULL,
+              services        JSON NULL,
+              socialLinks     JSON NULL,
+              defaultLanguage VARCHAR(12) NOT NULL DEFAULT 'en',
+              status          VARCHAR(12) NOT NULL DEFAULT 'active',
+              publicToken     VARCHAR(64) NOT NULL,
+              createdAt       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updatedAt       TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              deletedAt       DATETIME NULL,
+              UNIQUE KEY uq_review_business_token (publicToken),
+              INDEX idx_review_business_tenant (tenantId)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+          ReviewCampaign: `
+            CREATE TABLE IF NOT EXISTS ReviewCampaign (
+              id          VARCHAR(64) PRIMARY KEY,
+              tenantId    VARCHAR(255) NOT NULL,
+              businessId  VARCHAR(64) NOT NULL,
+              name        VARCHAR(120) NOT NULL,
+              description VARCHAR(500) NULL,
+              status      VARCHAR(12) NOT NULL DEFAULT 'active',
+              createdAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updatedAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              deletedAt   DATETIME NULL,
+              INDEX idx_review_campaign_tenant (tenantId, businessId)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+          ReviewQRCode: `
+            CREATE TABLE IF NOT EXISTS ReviewQRCode (
+              id          VARCHAR(64) PRIMARY KEY,
+              tenantId    VARCHAR(255) NOT NULL,
+              businessId  VARCHAR(64) NOT NULL,
+              campaignId  VARCHAR(64) NULL,
+              label       VARCHAR(120) NOT NULL,
+              placement   VARCHAR(24) NOT NULL DEFAULT 'other',
+              token       VARCHAR(64) NOT NULL,
+              fgColor     VARCHAR(7) NOT NULL DEFAULT '#000000',
+              bgColor     VARCHAR(7) NOT NULL DEFAULT '#FFFFFF',
+              includeLogo TINYINT(1) NOT NULL DEFAULT 0,
+              status      VARCHAR(12) NOT NULL DEFAULT 'active',
+              createdAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updatedAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              deletedAt   DATETIME NULL,
+              UNIQUE KEY uq_review_qr_token (token),
+              INDEX idx_review_qr_tenant (tenantId, businessId)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+          ReviewCustomerApproval: `
+            CREATE TABLE IF NOT EXISTS ReviewCustomerApproval (
+              id           VARCHAR(64) PRIMARY KEY,
+              tenantId     VARCHAR(255) NOT NULL,
+              businessId   VARCHAR(64) NOT NULL,
+              campaignId   VARCHAR(64) NULL,
+              qrCodeId     VARCHAR(64) NULL,
+              visitorId    VARCHAR(64) NOT NULL,
+              rating       TINYINT NOT NULL,
+              language     VARCHAR(12) NOT NULL,
+              feedbackText TEXT NULL,
+              finalText    TEXT NOT NULL,
+              edited       TINYINT(1) NOT NULL DEFAULT 0,
+              consentAt    DATETIME NOT NULL,
+              createdAt    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              INDEX idx_review_approval_tenant (tenantId, businessId, createdAt)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+          ReviewEngagementEvent: `
+            CREATE TABLE IF NOT EXISTS ReviewEngagementEvent (
+              id         VARCHAR(64) PRIMARY KEY,
+              tenantId   VARCHAR(255) NOT NULL,
+              businessId VARCHAR(64) NOT NULL,
+              campaignId VARCHAR(64) NULL,
+              qrCodeId   VARCHAR(64) NULL,
+              visitorId  VARCHAR(64) NOT NULL,
+              eventType  VARCHAR(32) NOT NULL,
+              language   VARCHAR(12) NULL,
+              rating     TINYINT NULL,
+              platform   VARCHAR(20) NULL,
+              createdAt  DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+              INDEX idx_review_event_business (tenantId, businessId, createdAt),
+              INDEX idx_review_event_type (tenantId, eventType, createdAt),
+              INDEX idx_review_event_qr (qrCodeId, eventType),
+              INDEX idx_review_event_visitor (businessId, visitorId, eventType, createdAt)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+          ReviewAIRequest: `
+            CREATE TABLE IF NOT EXISTS ReviewAIRequest (
+              id          VARCHAR(64) PRIMARY KEY,
+              tenantId    VARCHAR(255) NOT NULL,
+              businessId  VARCHAR(64) NOT NULL,
+              qrCodeId    VARCHAR(64) NULL,
+              kind        VARCHAR(12) NOT NULL,
+              language    VARCHAR(12) NULL,
+              rating      TINYINT NULL,
+              inputChars  INT NOT NULL DEFAULT 0,
+              outputCount INT NOT NULL DEFAULT 0,
+              tokensUsed  INT NULL,
+              provider    VARCHAR(16) NULL,
+              model       VARCHAR(80) NULL,
+              success     TINYINT(1) NOT NULL DEFAULT 0,
+              error       VARCHAR(300) NULL,
+              createdAt   DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+              INDEX idx_review_ai_business (businessId, createdAt),
+              INDEX idx_review_ai_tenant (tenantId, createdAt)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
+        };
+        for (const [table, ddl] of Object.entries(REVIEW_DDL)) {
+          try {
+            await conn.query(ddl);
+          } catch (err: any) {
+            console.error(`[DB] ❌ Failed to create ${table} table:`, err.message);
+          }
+        }
+
         // Create RestaurantTokenCounter Table. The (tenantId, bookingDate)
         // primary key is the concurrency guarantee: INSERT ... ON DUPLICATE KEY
         // UPDATE lastToken = lastToken + 1 is atomic, so two concurrent bookings

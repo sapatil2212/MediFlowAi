@@ -41,7 +41,9 @@ export type StaffAction =
    */
   | "send_patient_notices"
   /** Subscription, billing and payment details. */
-  | "view_billing";
+  | "view_billing"
+  /** Reviews module: businesses, QR codes, campaigns (viewing is open to all staff). */
+  | "manage_reviews";
 
 const ROLE_SETS: Partial<Record<StaffAction, readonly AccountRole[]>> = {
   manage_clinic_profile: ["admin"],
@@ -51,6 +53,7 @@ const ROLE_SETS: Partial<Record<StaffAction, readonly AccountRole[]>> = {
   // Whoever may record the absence may also tell the affected patients.
   send_patient_notices: ["admin", "location", "reception", "doctor"],
   view_locations: ["admin", "location"],
+  manage_reviews: ["admin", "location"],
 };
 
 function normalizeRole(role: unknown): AccountRole {

@@ -1,3 +1,6 @@
+import { ReviewsModule } from "../../components/reviews/ReviewsModule";
+import { ReviewsNavGroup } from "../../components/reviews/ReviewsNavGroup";
+import { canPerform as canPerformStaffAction } from "../../lib/staff-permissions";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import bmtLogo from "../../assets/bmt-logo.png";
 
@@ -690,6 +693,7 @@ function DashboardPage() {
     | "appointments"
     | "plans"
     | "whatsapp"
+    | "reviews"
   >("overview");
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isClient, setIsClient] = useState(false);
@@ -704,6 +708,7 @@ function DashboardPage() {
     try {
       const validTabs = [
         "overview",
+        "reviews",
         "calendar",
         "patients",
         "analytics",
@@ -4539,6 +4544,13 @@ function DashboardPage() {
                         </button>
                       );
                     })}
+                  <ReviewsNavGroup
+                    active={activeTab === "reviews"}
+                    onOpen={() => {
+                      setActiveTab("reviews");
+                      setIsMobileMenuOpen(false);
+                    }}
+                  />
                 </nav>
               </div>
               {/* Sidebar Footer */}
@@ -4612,6 +4624,13 @@ function DashboardPage() {
                   </button>
                 );
               })}
+            <ReviewsNavGroup
+              active={activeTab === "reviews"}
+              onOpen={() => {
+                setActiveTab("reviews");
+                setIsMobileMenuOpen(false);
+              }}
+            />
           </nav>
         </div>
 
@@ -7031,6 +7050,11 @@ function DashboardPage() {
                 {/* ──────────────────────────────────────────────
                 TAB: SETTINGS
                 ────────────────────────────────────────────── */}
+                {activeTab === "reviews" && (
+                  <ReviewsModule
+                    canManage={canPerformStaffAction(user?.role ?? "admin", "manage_reviews")}
+                  />
+                )}
                 {activeTab === "settings" && (
                   <motion.div
                     key="settings"

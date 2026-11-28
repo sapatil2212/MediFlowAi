@@ -18,6 +18,9 @@
 // from the pure `deriveRestaurantNavigation`, so this route agrees by construction
 // with Properties 27 and 29 asserted in `restaurant-availability.test.ts`.
 // ─────────────────────────────────────────────────────────────────────────────
+import { ReviewsModule } from "../../components/reviews/ReviewsModule";
+import { ReviewsNavGroup } from "../../components/reviews/ReviewsNavGroup";
+import { canPerform as canPerformStaffAction } from "../../lib/staff-permissions";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -4609,7 +4612,13 @@ function RestaurantDashboardPage() {
 
   const navEntries = navigation.tabs;
 
+  const showingReviews = activeTab === "Reviews";
   const renderTab = () => {
+    if (showingReviews) {
+      return (
+        <ReviewsModule canManage={canPerformStaffAction(user.role ?? "admin", "manage_reviews")} />
+      );
+    }
     switch (effectiveTab) {
       case "Calendar":
         return <CalendarPanel />;
@@ -4705,7 +4714,7 @@ function RestaurantDashboardPage() {
 
   const navButton = (tab: string, onNavigate: () => void) => {
     const Icon = NAV_ICONS[tab] ?? LayoutDashboard;
-    const on = effectiveTab === tab;
+    const on = !showingReviews && effectiveTab === tab;
     return (
       <button
         key={tab}
@@ -4780,6 +4789,13 @@ function RestaurantDashboardPage() {
                       setIsMobileMenuOpen(false);
                     }),
                   )}
+                  <ReviewsNavGroup
+                    active={showingReviews}
+                    onOpen={() => {
+                      setActiveTab("Reviews");
+                      setIsMobileMenuOpen(false);
+                    }}
+                  />
                 </nav>
               </div>
 
@@ -4818,6 +4834,7 @@ function RestaurantDashboardPage() {
           {/* Navigation Links */}
           <nav className="space-y-1">
             {navEntries.map((tab) => navButton(tab, () => setActiveTab(tab)))}
+            <ReviewsNavGroup active={showingReviews} onOpen={() => setActiveTab("Reviews")} />
           </nav>
         </div>
 
