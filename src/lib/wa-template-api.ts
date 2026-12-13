@@ -261,6 +261,10 @@ export const notifyAdminApi = {
     () => ({}),
     async () => (await import("./notify-admin")).notifyCatalogPlan(),
   ),
+  catalogRefresh: adminOnly(
+    (raw) => ({ force: asObject(raw).force === true }),
+    async (input, actor) => (await import("./notify-admin")).notifyCatalogRefresh(input, actor.id),
+  ),
   catalogSubmit: adminOnly(
     (raw) => {
       const o = asObject(raw);

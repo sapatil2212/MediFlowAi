@@ -641,6 +641,29 @@ describe("dispatch policy and failure handling", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("holds and retries a template bound to a previously connected WABA", async () => {
+    const t = tenant("clinic");
+    const b = booking("appt-other-waba", t.tenantId);
+    tenants.set(t.tenantId, t);
+    bookings.set(b.appointmentId, b);
+    const templateId = await approveRoute("clinic", "booked", "appointment_booked");
+    await templateRepo.applyMetaState(templateId, { messagingAccountId: "waba-previous" });
+    invalidateMappingCache();
+
+    const id = await insertEvent({
+      tenantId: t.tenantId,
+      category: "clinic",
+      appointmentId: b.appointmentId,
+      kind: "booked",
+    });
+    expect(await dispatchEventNow(id)).toMatchObject({
+      status: "retry",
+      reason: "template_not_ready:account_mismatch",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await notifyRepo.getEvent(id)).toMatchObject({ status: "retry" });
+  });
+
   it("honours tenant opt-out, platform STOP and the tenant master switch", async () => {
     const t = tenant("clinic");
     tenants.set(t.tenantId, t);

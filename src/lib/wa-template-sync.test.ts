@@ -385,9 +385,60 @@ describe("runFullSync", () => {
     expect(runs[0].status).toBe("error");
   });
 
-  it("skips a META row bound to a different Messaging account (DP-15)", async () => {
+  it("moves a same-name row from a previously connected WABA onto the connected one (DP-15)", async () => {
     const row = await repo.createDraft({
       name: "a_tpl",
+      language: "en_US",
+      category: "UTILITY",
+      parameterFormat: "POSITIONAL",
+      headerType: "NONE",
+      bodyText: "Old wording",
+      buttons: [],
+      variableMappings: {},
+      sampleValues: {},
+      source: "META",
+      actorId: "sync",
+    });
+    await repo.applyMetaState(row.id, {
+      metaTemplateId: "old-1",
+      metaStatus: "REJECTED",
+      rejectionDetail: "old account reason",
+      messagingAccountId: "999",
+      localState: "SUBMITTED",
+    });
+    listMessageTemplatesMock.mockResolvedValue({
+      ok: true,
+      data: {
+        data: [
+          {
+            id: "500",
+            name: "a_tpl",
+            language: "en_US",
+            status: "APPROVED",
+            category: "UTILITY",
+            components: [{ type: "BODY", text: "New wording" }],
+          },
+        ],
+        paging: {},
+      },
+    });
+    const res = await runFullSync("manual");
+    expect(res.updated).toBe(1);
+    const after = await repo.getById(row.id);
+    expect(after).toMatchObject({
+      metaTemplateId: "500",
+      metaStatus: "APPROVED",
+      messagingAccountId: "222",
+      bodyText: "New wording",
+      source: "META",
+      localState: "SUBMITTED",
+    });
+    expect(after?.rejectionDetail ?? null).toBeNull();
+  });
+
+  it("leaves a row from a previous WABA alone when the connected one lacks it", async () => {
+    const row = await repo.createDraft({
+      name: "b_tpl",
       language: "en_US",
       category: "UTILITY",
       parameterFormat: "POSITIONAL",
@@ -399,17 +450,18 @@ describe("runFullSync", () => {
       source: "META",
       actorId: "sync",
     });
-    await repo.applyMetaState(row.id, { messagingAccountId: "999", localState: "SUBMITTED" });
-    listMessageTemplatesMock.mockResolvedValue({
-      ok: true,
-      data: {
-        data: [{ id: "500", name: "a_tpl", language: "en_US", status: "APPROVED" }],
-        paging: {},
-      },
+    await repo.applyMetaState(row.id, {
+      metaTemplateId: "old-2",
+      metaStatus: "APPROVED",
+      messagingAccountId: "999",
+      localState: "SUBMITTED",
     });
-    const res = await runFullSync("manual");
-    expect(res.skipped).toBe(1);
-    expect(res.updated).toBe(0);
+    listMessageTemplatesMock.mockResolvedValue({ ok: true, data: { data: [], paging: {} } });
+    await runFullSync("manual");
+    expect(await repo.getById(row.id)).toMatchObject({
+      metaTemplateId: "old-2",
+      messagingAccountId: "999",
+    });
   });
 
   it("skips templates whose name exceeds 128 chars", async () => {

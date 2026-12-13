@@ -474,6 +474,24 @@ export async function notifyCatalogPlan() {
   return { ok: true as const, ...(await planCatalog()) };
 }
 
+/**
+ * Auto-fetch for the catalog view: syncs from the connected WABA when stale
+ * (or when forced), pre-creates drafts for catalog templates Meta does not
+ * have, and returns the fresh plan with what happened.
+ */
+export async function notifyCatalogRefresh(input: { force?: boolean }, actorId: string | null) {
+  const { planCatalog, refreshCatalogFromMeta } = await import("./notify-template-catalog");
+  const refresh = await refreshCatalogFromMeta({ force: input.force === true, actorId });
+  if (refresh.sync.status === "synced") {
+    try {
+      await getNotifyRepo().resolveAlert("templates:sync_failed", Date.now());
+    } catch {
+      /* best-effort */
+    }
+  }
+  return { ok: true as const, ...(await planCatalog()), ...refresh };
+}
+
 export async function notifyCatalogSubmit(
   input: { names?: string[] | null; confirm?: boolean },
   actorId: string | null,
@@ -481,7 +499,29 @@ export async function notifyCatalogSubmit(
   if (input.confirm !== true) {
     return { ok: false as const, error: "Confirm the submission to Meta first." };
   }
-  const { submitCatalogTemplates } = await import("./notify-template-catalog");
+  const { refreshCatalogFromMeta, submitCatalogTemplates } =
+    await import("./notify-template-catalog");
+  // Read the connected WABA first, so a template that already exists there is
+  // adopted by the sync instead of being created a second time.
+  const pre = await refreshCatalogFromMeta({ actorId, maxAgeMs: 2 * 60_000 });
+  if (pre.sync.status === "not_configured") {
+    return {
+      ok: false as const,
+      error: "Connect a WhatsApp Business Account in Credentials first. Nothing was submitted.",
+    };
+  }
+  if (pre.sync.status === "busy") {
+    return {
+      ok: false as const,
+      error: "A template sync is running. Try again in a moment. Nothing was submitted.",
+    };
+  }
+  if (pre.sync.status === "failed") {
+    return {
+      ok: false as const,
+      error: `Could not read the templates on the connected WABA (${pre.sync.error}). Nothing was submitted.`,
+    };
+  }
   const { results } = await submitCatalogTemplates({ names: input.names ?? null, actorId });
   return { ok: true as const, results };
 }

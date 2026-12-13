@@ -135,7 +135,7 @@ export interface ActivityRow {
 
 export interface SyncRunRow {
   id: string;
-  trigger: "manual" | "scheduled" | "single";
+  trigger: "manual" | "scheduled" | "single" | "auto";
   status: "running" | "ok" | "error";
   scanned: number;
   updated: number;
@@ -209,6 +209,15 @@ export interface TemplateRepo {
       source: TemplateSource;
     }>,
   ): Promise<void>;
+
+  /**
+   * Turns a row that belongs to another (previously connected) WABA back into
+   * an unsubmitted LOCAL draft, so it can be created on the connected one.
+   * Only applies when the row is not bound to currentAccountId; returns false
+   * (and changes nothing) otherwise. One row per name+language (DP-15) means
+   * the local record follows the connected account.
+   */
+  releaseFromAccount(id: string, currentAccountId: string): Promise<boolean>;
 
   // Atomic submission claim (DP-17)
   claimOp(id: string, kind: ClaimKind, actorId: string | null): Promise<boolean>;
@@ -635,6 +644,22 @@ class SqlTemplateRepo implements TemplateRepo {
     sets.push("status=LEFT(COALESCE(metaStatus, localState, status, 'DRAFT'),16)");
     params.push(id);
     await execute(`UPDATE WaCloudTemplate SET ${sets.join(", ")} WHERE id=?`, params);
+  }
+
+  async releaseFromAccount(id: string, currentAccountId: string): Promise<boolean> {
+    const res = await execute(
+      `UPDATE WaCloudTemplate SET
+         metaTemplateId=NULL, metaStatus=NULL, metaCategory=NULL, qualityScore=NULL,
+         rejectionDetail=NULL, rejectionReason=NULL, messagingAccountId=NULL,
+         lastSyncedAt=NULL, metaUpdatedAt=NULL, lastSubmittedAt=NULL,
+         opState=NULL, opKind=NULL, opClaimedAt=NULL,
+         source='LOCAL', localState='DRAFT', status='DRAFT'
+       WHERE id=? AND metaTemplateId IS NOT NULL
+         AND (messagingAccountId IS NULL OR messagingAccountId <> ?)
+         AND (opState IS NULL OR opState <> 'IN_FLIGHT')`,
+      [id, currentAccountId],
+    );
+    return res.affectedRows === 1;
   }
 
   async claimOp(id: string, kind: ClaimKind, actorId: string | null): Promise<boolean> {

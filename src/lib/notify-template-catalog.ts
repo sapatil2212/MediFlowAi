@@ -9,8 +9,15 @@
 //   submitCatalogTemplates()  creates a local draft from the catalog entry and
 //                             submits it through waSubmitTemplate (atomic claim,
 //                             UNCERTAIN on ambiguous transport errors — never a
-//                             blind resubmit). Existing names are never
-//                             recreated, overwritten or deleted.
+//                             blind resubmit). A name already on the
+//                             connected WABA is never recreated, overwritten or
+//                             deleted. A row left from a previously connected
+//                             WABA is released and created on the new one.
+//   prepareCatalogDrafts()    pre-creates a catalog-managed local draft for
+//                             every new catalog template not yet on the WABA,
+//                             so it is ready to submit. Never calls Meta.
+//   refreshCatalogFromMeta()  syncs from the connected WABA when the last sync
+//                             is stale (or on demand), then prepares drafts.
 //   activateCatalogRoutes()   maps every APPROVED + UTILITY catalog template
 //                             whose approved wording still matches the catalog to
 //                             its (category, event) route, and narrows legacy
@@ -40,6 +47,7 @@ export type CatalogState =
   | "disabled"
   | "reclassified"
   | "content_mismatch"
+  | "other_account"
   | "draft"
   | "uncertain"
   | "missing"
@@ -83,6 +91,8 @@ export interface CatalogPlan {
   rows: CatalogPlanRow[];
   excluded: ReadonlyArray<{ name: string; reason: string }>;
   summary: Record<CatalogState, number> & { total: number; submittable: number };
+  /** The WABA the plan is evaluated against (null when not configured). */
+  account: { configured: boolean; wabaIdLast4: string | null; lastSyncOkAt: string | null };
 }
 
 export function currentCatalog(): CatalogTemplate[] {
@@ -104,12 +114,17 @@ export function contentMatches(entry: CatalogTemplate, row: TemplateRow): boolea
   );
 }
 
-export function catalogState(entry: CatalogTemplate, row: TemplateRow | null): CatalogState {
+export function catalogState(
+  entry: CatalogTemplate,
+  row: TemplateRow | null,
+  wabaId?: string | null,
+): CatalogState {
   if (!row) return "missing";
   if (!row.metaTemplateId) {
     if (row.opState === "UNCERTAIN") return "uncertain";
     return "draft";
   }
+  if (wabaId && !onAccount(row, wabaId)) return "other_account";
   const status = normalizeStatus(row.metaStatus).normalized;
   const category = String(row.metaCategory || "").toUpperCase();
   // Only an imported/synced row has Meta's real components to compare.
@@ -132,6 +147,22 @@ export function catalogState(entry: CatalogTemplate, row: TemplateRow | null): C
   }
 }
 
+/**
+ * True when a submitted row belongs to the connected WABA. A row from a
+ * previously connected WABA (or never bound to one) cannot be sent from it:
+ * the sender refuses it as account_mismatch, so it must be submitted again.
+ */
+export function onAccount(row: TemplateRow, wabaId: string): boolean {
+  return !row.metaTemplateId || row.messagingAccountId === wabaId;
+}
+
+/** States a Super Admin can submit to the connected WABA. */
+export const SUBMITTABLE_STATES: ReadonlySet<CatalogState> = new Set([
+  "missing",
+  "draft",
+  "other_account",
+]);
+
 function iso(d: Date | null | undefined): string | null {
   return d instanceof Date && !Number.isNaN(d.getTime()) ? d.toISOString() : null;
 }
@@ -140,6 +171,7 @@ function iso(d: Date | null | undefined): string | null {
 export async function planCatalog(): Promise<CatalogPlan> {
   const repo = getTemplateRepo();
   const catalog = currentCatalog();
+  const cfg = await connectedAccount();
   const mappings = await repo.listMappings();
   const rowsById = new Map<string, TemplateRow>();
   const rows: CatalogPlanRow[] = [];
@@ -147,7 +179,7 @@ export async function planCatalog(): Promise<CatalogPlan> {
   for (const entry of catalog) {
     const row = await repo.getByNameLanguage(entry.name, entry.language);
     if (row) rowsById.set(row.id, row);
-    const state = catalogState(entry, row);
+    const state = catalogState(entry, row, cfg.wabaId);
     const validation = validateDraft(catalogEntryToDraft(entry), entry.kinds[0] ?? null);
     const routes: CatalogRouteState[] = [];
     for (const businessCategory of entry.appliesTo) {
@@ -202,10 +234,7 @@ export async function planCatalog(): Promise<CatalogPlan> {
   const summary = {
     total: rows.length,
     submittable: rows.filter(
-      (r) =>
-        r.origin === "catalog_new" &&
-        (r.state === "missing" || r.state === "draft") &&
-        r.validationErrors.length === 0,
+      (r) => SUBMITTABLE_STATES.has(r.state) && r.validationErrors.length === 0,
     ).length,
   } as CatalogPlan["summary"];
   for (const s of [
@@ -216,6 +245,7 @@ export async function planCatalog(): Promise<CatalogPlan> {
     "disabled",
     "reclassified",
     "content_mismatch",
+    "other_account",
     "draft",
     "uncertain",
     "missing",
@@ -223,7 +253,193 @@ export async function planCatalog(): Promise<CatalogPlan> {
   ] as CatalogState[]) {
     summary[s] = rows.filter((r) => r.state === s).length;
   }
-  return { rows, excluded: EXCLUDED_CANDIDATES, summary };
+  let lastSyncOkAt: string | null = null;
+  try {
+    lastSyncOkAt = iso((await repo.dashboard()).lastSyncOkAt);
+  } catch {
+    lastSyncOkAt = null;
+  }
+  return {
+    rows,
+    excluded: EXCLUDED_CANDIDATES,
+    summary,
+    account: {
+      configured: cfg.configured,
+      wabaIdLast4: cfg.wabaId ? cfg.wabaId.slice(-4) : null,
+      lastSyncOkAt,
+    },
+  };
+}
+
+/** The connected WABA, as far as the saved credentials say. Never throws. */
+async function connectedAccount(): Promise<{ configured: boolean; wabaId: string | null }> {
+  try {
+    const { resolveCloudConfig } = await import("./whatsapp-cloud");
+    const cfg = await resolveCloudConfig();
+    const wabaId = cfg?.wabaId ? String(cfg.wabaId) : null;
+    return { configured: !!wabaId && !!cfg?.accessToken, wabaId };
+  } catch {
+    return { configured: false, wabaId: null };
+  }
+}
+
+/** The local draft payload a catalog entry is created and refreshed from. */
+function catalogDraftPayload(entry: CatalogTemplate) {
+  return {
+    name: entry.name,
+    language: entry.language,
+    parameterFormat: "POSITIONAL" as const,
+    headerType: entry.headerType ?? "NONE",
+    headerText: null,
+    bodyText: entry.bodyText,
+    footerText: entry.footerText,
+    buttons: entry.buttons,
+    sampleValues: entry.sampleValues,
+    variableMappings: entry.variableMappings,
+    displayTitle: entry.name.replace(/_/g, " "),
+    description: entry.purpose,
+    purpose: entry.appliesTo.join(","),
+    notifyKind: entry.kinds[0] ?? null,
+  };
+}
+
+/**
+ * True for an unsubmitted row this catalog created itself, so it may be
+ * refreshed. An operator-authored row that shares the name is never touched.
+ */
+function isCatalogManaged(entry: CatalogTemplate, row: TemplateRow): boolean {
+  return (
+    row.source !== "META" &&
+    row.description === entry.purpose &&
+    row.purpose === entry.appliesTo.join(",")
+  );
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a ?? {}) === JSON.stringify(b ?? {});
+}
+
+export const CATALOG_PREP_ACTOR = "system:catalog-prepare";
+
+export interface PrepareResult {
+  created: string[];
+  refreshed: string[];
+  failed: Array<{ name: string; detail: string }>;
+}
+
+/**
+ * Pre-creates a local, catalog-managed draft for every catalog template that
+ * has no local row yet, and refreshes such drafts when the catalog
+ * wording changed. Drafts stay local: nothing is sent to Meta until a Super
+ * Admin confirms the submission. Idempotent.
+ */
+export async function prepareCatalogDrafts(
+  input: { actorId?: string | null } = {},
+): Promise<PrepareResult> {
+  const { waCreateDraft, waUpdateDraft } = await import("./wa-templates");
+  const repo = getTemplateRepo();
+  const actor = input.actorId ?? CATALOG_PREP_ACTOR;
+  const result: PrepareResult = { created: [], refreshed: [], failed: [] };
+
+  for (const entry of currentCatalog()) {
+    if (!validateDraft(catalogEntryToDraft(entry), entry.kinds[0] ?? null).ok) continue;
+    const payload = catalogDraftPayload(entry);
+    const row = await repo.getByNameLanguage(entry.name, entry.language);
+    if (!row) {
+      const created = await waCreateDraft(payload, actor);
+      if (created.ok) result.created.push(entry.name);
+      else
+        result.failed.push({
+          name: entry.name,
+          detail: [created.error, ...(created.fieldErrors ?? [])].join(" "),
+        });
+      continue;
+    }
+    if (row.metaTemplateId || row.opState === "UNCERTAIN" || !isCatalogManaged(entry, row)) {
+      continue;
+    }
+    const upToDate =
+      contentMatches(entry, row) &&
+      sameJson(row.sampleValues, entry.sampleValues) &&
+      sameJson(row.variableMappings, entry.variableMappings);
+    if (upToDate) continue;
+    const refreshed = await waUpdateDraft({ ...payload, id: row.id }, actor);
+    if (refreshed.ok) result.refreshed.push(entry.name);
+    else
+      result.failed.push({
+        name: entry.name,
+        detail: [refreshed.error, ...(refreshed.fieldErrors ?? [])].join(" "),
+      });
+  }
+  return result;
+}
+
+/** How old the last successful sync may be before the catalog view re-syncs. */
+export const CATALOG_SYNC_MAX_AGE_MS = 10 * 60_000;
+
+export interface CatalogRefresh {
+  sync: {
+    status: "synced" | "fresh" | "busy" | "failed" | "not_configured";
+    scanned?: number;
+    created?: number;
+    updated?: number;
+    error?: string;
+  };
+  prepared: PrepareResult | null;
+}
+
+/**
+ * Brings the catalog in line with the connected WABA: runs a full template
+ * sync when forced, when the last good sync is older than maxAgeMs, or when it
+ * read a different WABA (or none since this process started), then
+ * pre-creates drafts for catalog templates Meta does not have. Drafts are only
+ * prepared against a known-fresh view of the WABA, so an existing Meta
+ * template is imported by the sync instead of being shadowed by a draft.
+ */
+export async function refreshCatalogFromMeta(
+  input: { force?: boolean; actorId?: string | null; maxAgeMs?: number } = {},
+): Promise<CatalogRefresh> {
+  const account = await connectedAccount();
+  if (!account.configured) return { sync: { status: "not_configured" }, prepared: null };
+
+  const repo = getTemplateRepo();
+  let sync: CatalogRefresh["sync"];
+  let lastOk: Date | null = null;
+  try {
+    lastOk = (await repo.dashboard()).lastSyncOkAt;
+  } catch {
+    lastOk = null;
+  }
+  const { lastFullSyncAccount, runFullSync } = await import("./wa-template-sync");
+  const maxAge = input.maxAgeMs ?? CATALOG_SYNC_MAX_AGE_MS;
+  // Fresh only for the account now connected: a recent sync of a previous
+  // WABA says nothing about the new one.
+  const fresh =
+    !!lastOk && Date.now() - lastOk.getTime() < maxAge && lastFullSyncAccount() === account.wabaId;
+  if (fresh && !input.force) {
+    sync = { status: "fresh" };
+  } else {
+    const r = await runFullSync("auto");
+    if (r.ok) {
+      sync = { status: "synced", scanned: r.scanned, created: r.created, updated: r.updated };
+      try {
+        const { invalidateMappingCache } = await import("./wa-template-notify");
+        invalidateMappingCache();
+      } catch {
+        /* cache refresh is best-effort */
+      }
+    } else if (!r.runId && r.error === "A sync is already running.") {
+      sync = { status: "busy", error: r.error };
+    } else {
+      sync = { status: "failed", error: r.error || "Sync failed" };
+    }
+  }
+
+  const prepared =
+    sync.status === "synced" || sync.status === "fresh"
+      ? await prepareCatalogDrafts({ actorId: input.actorId })
+      : null;
+  return { sync, prepared };
 }
 
 export interface SubmitOutcome {
@@ -256,8 +472,10 @@ export async function submitCatalogTemplates(input: {
   actorId: string | null;
   pauseMs?: number;
 }): Promise<{ results: SubmitOutcome[] }> {
-  const { waCreateDraft, waSubmitTemplate, waUpdateDraft } = await import("./wa-templates");
+  const { rowToDraft, waCreateDraft, waSubmitTemplate, waUpdateDraft } =
+    await import("./wa-templates");
   const repo = getTemplateRepo();
+  const { wabaId } = await connectedAccount();
   const wanted = input.names && input.names.length > 0 ? new Set(input.names) : null;
   const results: SubmitOutcome[] = [];
   let stopped: string | null = null;
@@ -269,36 +487,45 @@ export async function submitCatalogTemplates(input: {
       results.push({ ...base, outcome: "stopped", detail: stopped });
       continue;
     }
-    if (entry.origin !== "catalog_new") {
-      results.push({
-        ...base,
-        outcome: "skipped_not_new",
-        detail: "Already approved on the WABA; reused.",
-      });
-      continue;
-    }
     const validation = validateDraft(catalogEntryToDraft(entry), entry.kinds[0] ?? null);
     if (!validation.ok) {
       results.push({ ...base, outcome: "invalid", detail: validation.errors.join(" ") });
       continue;
     }
-    const draftPayload = {
-      name: entry.name,
-      language: entry.language,
-      parameterFormat: "POSITIONAL" as const,
-      headerType: entry.headerType ?? "NONE",
-      headerText: null,
-      bodyText: entry.bodyText,
-      footerText: entry.footerText,
-      buttons: entry.buttons,
-      sampleValues: entry.sampleValues,
-      variableMappings: entry.variableMappings,
-      displayTitle: entry.name.replace(/_/g, " "),
-      description: entry.purpose,
-      purpose: entry.appliesTo.join(","),
-      notifyKind: entry.kinds[0] ?? null,
-    };
+    const draftPayload = catalogDraftPayload(entry);
     let row = await repo.getByNameLanguage(entry.name, entry.language);
+    let released = false;
+    if (row && wabaId && !onAccount(row, wabaId)) {
+      // Left from a previously connected WABA: keep its old state in the
+      // revision history, then turn it back into a draft for the new WABA. The
+      // template on the old WABA itself is not touched.
+      const previous = {
+        messagingAccountId: row.messagingAccountId,
+        metaTemplateId: row.metaTemplateId,
+        metaStatus: row.metaStatus,
+      };
+      await repo.addRevision(row.id, rowToDraft(row), null, row.metaStatus, input.actorId);
+      if (!(await repo.releaseFromAccount(row.id, wabaId))) {
+        results.push({
+          ...base,
+          outcome: "failed",
+          detail: "Another operation on this template is in progress. Try again shortly.",
+        });
+        continue;
+      }
+      await repo.addActivity(row.id, "RELEASED_FROM_ACCOUNT", { from: previous }, input.actorId);
+      const refreshed = await waUpdateDraft({ ...draftPayload, id: row.id }, input.actorId);
+      if (!refreshed.ok) {
+        results.push({
+          ...base,
+          outcome: "failed",
+          detail: [refreshed.error, ...(refreshed.fieldErrors ?? [])].join(" "),
+        });
+        continue;
+      }
+      row = await repo.getById(row.id);
+      released = true;
+    }
     if (row?.metaTemplateId) {
       results.push({
         ...base,
@@ -317,16 +544,14 @@ export async function submitCatalogTemplates(input: {
       });
       continue;
     }
-    if (row) {
+    if (released) {
+      // Already refreshed from the catalog above.
+    } else if (row) {
       // A catalog submission that Meta rejected remains a LOCAL draft. Refresh
       // only drafts provably created by this catalog before retrying, so a
       // later compliant catalog correction is used without overwriting an
       // operator-authored row that happens to share the reserved name.
-      const catalogManaged =
-        row.source !== "META" &&
-        row.description === entry.purpose &&
-        row.purpose === entry.appliesTo.join(",");
-      if (!catalogManaged) {
+      if (!isCatalogManaged(entry, row)) {
         results.push({
           ...base,
           outcome: "failed",

@@ -41,6 +41,8 @@ import {
   catalogState,
   contentMatches,
   planCatalog,
+  prepareCatalogDrafts,
+  refreshCatalogFromMeta,
   submitCatalogTemplates,
 } from "./notify-template-catalog";
 import { __setTemplateRepoForTests } from "./wa-template-repo";
@@ -341,5 +343,151 @@ describe("catalog activation", () => {
         expect.objectContaining({ action: "mapped", businessCategory: "salon" }),
       ]),
     );
+  });
+});
+
+describe("catalog draft preparation", () => {
+  it("pre-creates local drafts for every catalog template, without calling Meta", async () => {
+    const first = await prepareCatalogDrafts();
+    expect(createMessageTemplateMock).not.toHaveBeenCalled();
+    expect(first.failed).toEqual([]);
+    expect(first.created.length).toBeGreaterThan(0);
+
+    const plan = await planCatalog();
+    const newRows = plan.rows.filter((r) => r.validationErrors.length === 0);
+    expect(newRows.every((r) => r.state === "draft")).toBe(true);
+    expect(plan.summary.submittable).toBe(newRows.length);
+
+    // Idempotent: a second pass neither creates nor rewrites anything.
+    const second = await prepareCatalogDrafts();
+    expect(second).toEqual({ created: [], refreshed: [], failed: [] });
+  });
+
+  it("never shadows a template that is already on the WABA", async () => {
+    const onMeta = entry("salon_booking_confirmed");
+    const seeded = await seed(onMeta, { status: "PENDING" });
+    const result = await prepareCatalogDrafts();
+    expect(result.created).not.toContain(onMeta.name);
+    const row = await repo.getByNameLanguage(onMeta.name, onMeta.language);
+    expect(row?.id).toBe(seeded!.id);
+    expect(row?.metaStatus).toBe("PENDING");
+  });
+
+  it("refreshes a catalog-managed draft whose wording is out of date", async () => {
+    const target = entry("booking_confirmed");
+    await prepareCatalogDrafts();
+    const row = await repo.getByNameLanguage(target.name, target.language);
+    await repo.updateDraft(row!.id, {
+      ...catalogEntryToDraft(target),
+      bodyText: "Old wording {{1}}",
+      sampleValues: { "body.1": "x" },
+      variableMappings: { "body.1": "name" } as any,
+      displayTitle: row!.displayTitle,
+      description: target.purpose,
+      purpose: target.appliesTo.join(","),
+      notifyKind: target.kinds[0] ?? null,
+      actorId: "test",
+    } as any);
+    const result = await prepareCatalogDrafts();
+    expect(result.refreshed).toEqual([target.name]);
+    const after = await repo.getByNameLanguage(target.name, target.language);
+    expect(after?.bodyText).toBe(target.bodyText);
+  });
+});
+
+describe("catalog auto-refresh", () => {
+  it("syncs when never synced, then prepares drafts", async () => {
+    const r = await refreshCatalogFromMeta();
+    expect(r.sync.status).toBe("synced");
+    expect(r.prepared?.created.length).toBeGreaterThan(0);
+  });
+
+  it("skips the Meta call while the last sync is fresh, unless forced", async () => {
+    await repo.markSyncOk();
+    expect((await refreshCatalogFromMeta()).sync.status).toBe("fresh");
+    expect((await refreshCatalogFromMeta({ force: true })).sync.status).toBe("synced");
+  });
+
+  it("marks templates bound to a previously connected WABA as not usable", async () => {
+    const e = entry("appointment_booked");
+    const row = await seed(e, { status: "APPROVED" });
+    await repo.applyMetaState(row!.id, { messagingAccountId: "waba-old" });
+    const plan = await planCatalog();
+    expect(plan.rows.find((r) => r.name === e.name)?.state).toBe("other_account");
+    expect(plan.account.wabaIdLast4).toBe("test");
+  });
+});
+
+describe("switching to a new WABA", () => {
+  async function seedOnOldWaba(e: CatalogTemplate) {
+    const row = await seed(e, { status: "APPROVED" });
+    await repo.applyMetaState(row!.id, { messagingAccountId: "waba-old" });
+    return row!;
+  }
+
+  it("lists every template left on the old WABA as ready to submit, reused ones included", async () => {
+    const reused = entry("appointment_booked");
+    const catalogOne = entry("salon_booking_confirmed");
+    expect(reused.origin).toBe("approved_existing");
+    await seedOnOldWaba(reused);
+    await seedOnOldWaba(catalogOne);
+    const plan = await planCatalog();
+    for (const name of [reused.name, catalogOne.name]) {
+      expect(plan.rows.find((r) => r.name === name)?.state).toBe("other_account");
+    }
+    expect(plan.summary.submittable).toBe(
+      plan.rows.filter((r) => r.validationErrors.length === 0).length,
+    );
+  });
+
+  it("re-creates an old-WABA template on the connected WABA, keeping its id and routes", async () => {
+    const reused = entry("appointment_booked");
+    const old = await seedOnOldWaba(reused);
+    await repo.upsertMapping({
+      notifyKind: "booked",
+      templateId: old.id,
+      businessCategory: "clinic",
+      language: reused.language,
+      actorId: "test",
+    });
+    createMessageTemplateMock.mockResolvedValue({
+      ok: true,
+      data: { id: "new-meta-1", status: "PENDING", category: "UTILITY" },
+    });
+
+    const { results } = await submitCatalogTemplates({
+      names: [reused.name],
+      actorId: "test",
+      pauseMs: 0,
+    });
+    expect(results).toEqual([
+      expect.objectContaining({
+        name: reused.name,
+        outcome: "submitted",
+        metaTemplateId: "new-meta-1",
+      }),
+    ]);
+    expect(createMessageTemplateMock).toHaveBeenCalledTimes(1);
+    const after = await repo.getById(old.id);
+    expect(after).toMatchObject({
+      metaTemplateId: "new-meta-1",
+      messagingAccountId: "waba-catalog-test",
+      metaStatus: "PENDING",
+    });
+    const mappings = await repo.listMappings();
+    expect(mappings.find((m) => m.notifyKind === "booked")?.templateId).toBe(old.id);
+    expect((await planCatalog()).rows.find((r) => r.name === reused.name)?.state).toBe("pending");
+  });
+
+  it("never re-creates a template that is already on the connected WABA", async () => {
+    const e = entry("appointment_booked");
+    await seed(e, { status: "APPROVED" });
+    const { results } = await submitCatalogTemplates({
+      names: [e.name],
+      actorId: "test",
+      pauseMs: 0,
+    });
+    expect(results[0].outcome).toBe("already_exists");
+    expect(createMessageTemplateMock).not.toHaveBeenCalled();
   });
 });

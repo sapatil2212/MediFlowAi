@@ -237,6 +237,33 @@ export class InMemoryTemplateRepo implements TemplateRepo {
     r.updatedAt = new Date(this.now());
   }
 
+  async releaseFromAccount(id: string, currentAccountId: string): Promise<boolean> {
+    const r = this.templates.get(id);
+    if (!r || !r.metaTemplateId) return false;
+    if (r.messagingAccountId && r.messagingAccountId === currentAccountId) return false;
+    if (r.opState === "IN_FLIGHT") return false;
+    Object.assign(r, {
+      metaTemplateId: null,
+      metaStatus: null,
+      metaCategory: null,
+      qualityScore: null,
+      rejectionDetail: null,
+      rejectionReason: null,
+      messagingAccountId: null,
+      lastSyncedAt: null,
+      metaUpdatedAt: null,
+      lastSubmittedAt: null,
+      opState: null,
+      opKind: null,
+      opClaimedAt: null,
+      source: "LOCAL",
+      localState: "DRAFT",
+    });
+    r.status = mirrorStatus(r);
+    r.updatedAt = new Date(this.now());
+    return true;
+  }
+
   async claimOp(id: string, kind: ClaimKind, actorId: string | null): Promise<boolean> {
     const r = this.templates.get(id);
     if (!r) return false;

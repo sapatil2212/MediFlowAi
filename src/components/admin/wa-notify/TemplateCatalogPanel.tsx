@@ -7,6 +7,10 @@
 // sync from Meta, submit missing templates for review (confirmed), activate
 // approved routes, test-send an approved template to a number you enter, and
 // view rejection details. Approval is Meta's decision — the UI never implies it.
+//
+// On open the panel shows the cached plan at once, then auto-fetches from the
+// connected WABA (when the last sync is stale) and pre-creates local drafts
+// for catalog templates Meta does not have yet, ready to submit.
 // ─────────────────────────────────────────────────────────────────────────────
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Loader2, PlayCircle, RefreshCw, Send, Upload } from "lucide-react";
@@ -14,9 +18,9 @@ import { toast } from "sonner";
 import {
   notifyCatalogActivateServerFn,
   notifyCatalogPlanServerFn,
+  notifyCatalogRefreshServerFn,
   notifyCatalogSubmitServerFn,
   notifyTestSendServerFn,
-  waSyncAllServerFn,
 } from "../../../lib/admin";
 import { BUSINESS_CATEGORY_LABELS } from "../../../lib/notify-catalog";
 import { NOTIFY_KIND_LABELS } from "../../../lib/wa-template-model";
@@ -30,11 +34,16 @@ const STATE_TONE: Record<string, string> = {
   disabled: "bg-red-100 text-red-700",
   reclassified: "bg-orange-100 text-orange-700",
   content_mismatch: "bg-orange-100 text-orange-700",
-  draft: "bg-zinc-100 text-zinc-700",
+  other_account: "bg-sky-100 text-sky-700",
+  draft: "bg-sky-100 text-sky-700",
   uncertain: "bg-orange-100 text-orange-700",
   missing: "bg-zinc-100 text-zinc-500",
   unknown: "bg-zinc-100 text-zinc-500",
 };
+
+/** States the Super Admin can submit to the connected WABA. */
+const SUBMITTABLE = new Set(["missing", "draft", "other_account"]);
+const canSubmit = (r: any) => SUBMITTABLE.has(r.state) && r.validationErrors.length === 0;
 
 const STATE_LABEL: Record<string, string> = {
   approved: "Approved",
@@ -44,7 +53,8 @@ const STATE_LABEL: Record<string, string> = {
   disabled: "Disabled",
   reclassified: "Reclassified (not Utility)",
   content_mismatch: "Wording differs from catalog",
-  draft: "Local draft",
+  other_account: "Not on this WABA — ready to submit",
+  draft: "Draft ready to submit",
   uncertain: "Submission uncertain",
   missing: "Not on WABA",
   unknown: "Unknown",
@@ -64,6 +74,10 @@ export function TemplateCatalogPanel() {
   const [results, setResults] = useState<any[] | null>(null);
   const [testFor, setTestFor] = useState<any | null>(null);
   const [testPhone, setTestPhone] = useState("");
+  const [syncState, setSyncState] = useState<{
+    status: "running" | "synced" | "fresh" | "busy" | "failed" | "not_configured";
+    error?: string;
+  } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -78,30 +92,54 @@ export function TemplateCatalogPanel() {
     }
   }, []);
 
+  /**
+   * Fetches templates from the connected WABA (always when forced, otherwise
+   * only when the last sync is stale) and pre-creates missing catalog drafts.
+   */
+  const refresh = useCallback(async (force: boolean) => {
+    setSyncState({ status: "running" });
+    try {
+      const res: any = await notifyCatalogRefreshServerFn({ data: { force } });
+      if (!res?.ok) throw new Error(res?.error || "Could not fetch templates from Meta.");
+      setPlan(res);
+      setSyncState({ status: res.sync.status, error: res.sync.error });
+      const created: string[] = res.prepared?.created ?? [];
+      if (created.length > 0) {
+        toast.success(
+          `Prepared ${created.length} draft${created.length === 1 ? "" : "s"} ready for Meta submission.`,
+        );
+      }
+      if (force) {
+        if (res.sync.status === "synced")
+          toast.success(`Synced ${res.sync.scanned ?? 0} templates from Meta.`);
+        else if (res.sync.status === "not_configured")
+          toast.error("Connect a WhatsApp Business Account in Credentials first.");
+        else toast.error(res.sync.error || "Sync failed.");
+      }
+      return res;
+    } catch (e: any) {
+      setSyncState({ status: "failed", error: e?.message });
+      if (force) toast.error(e?.message || "Sync failed.");
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
-    void load();
-  }, [load]);
+    void (async () => {
+      await load();
+      await refresh(false);
+    })();
+  }, [load, refresh]);
 
   const submittable = useMemo(
-    () =>
-      (plan?.rows ?? [])
-        .filter(
-          (r: any) =>
-            r.origin === "catalog_new" &&
-            (r.state === "missing" || r.state === "draft") &&
-            r.validationErrors.length === 0,
-        )
-        .map((r: any) => r.name as string),
+    () => (plan?.rows ?? []).filter(canSubmit).map((r: any) => r.name as string),
     [plan],
   );
 
   const sync = async () => {
     setBusy("sync");
     try {
-      const res: any = await waSyncAllServerFn({ data: {} });
-      if (res?.ok) toast.success(`Synced ${res.scanned ?? 0} templates from Meta.`);
-      else toast.error(res?.error || "Sync failed.");
-      await load();
+      await refresh(true);
     } finally {
       setBusy(null);
     }
@@ -176,10 +214,10 @@ export function TemplateCatalogPanel() {
         <button
           type="button"
           onClick={sync}
-          disabled={!!busy}
+          disabled={!!busy || syncState?.status === "running"}
           className="inline-flex items-center gap-2 rounded-lg border border-zinc-300 px-3 py-1.5 text-sm disabled:opacity-50 cursor-pointer"
         >
-          {busy === "sync" ? (
+          {busy === "sync" || syncState?.status === "running" ? (
             <Loader2 className="h-4 w-4 animate-spin" />
           ) : (
             <RefreshCw className="h-4 w-4" />
@@ -189,7 +227,7 @@ export function TemplateCatalogPanel() {
         <button
           type="button"
           onClick={() => setConfirmSubmit(submittable)}
-          disabled={!!busy || submittable.length === 0}
+          disabled={!!busy || submittable.length === 0 || syncState?.status === "running"}
           className="inline-flex items-center gap-2 rounded-lg bg-[#0059C6] px-3 py-1.5 text-sm font-semibold text-white disabled:opacity-50 cursor-pointer"
         >
           {busy === "submit" ? (
@@ -197,7 +235,7 @@ export function TemplateCatalogPanel() {
           ) : (
             <Upload className="h-4 w-4" />
           )}
-          Submit {submittable.length} missing template{submittable.length === 1 ? "" : "s"}
+          Submit {submittable.length} template{submittable.length === 1 ? "" : "s"} to Meta
         </button>
         <button
           type="button"
@@ -214,9 +252,12 @@ export function TemplateCatalogPanel() {
         </button>
         <span className="text-xs text-zinc-500">
           {s.total} in catalog · {s.approved} approved · {s.pending} pending · {s.rejected} rejected
-          · {s.missing} not submitted
+          · {submittable.length} ready to submit
+          {s.other_account > 0 ? ` (${s.other_account} not on this WABA yet)` : ""}
         </span>
       </div>
+
+      <SyncStatusLine account={plan.account} syncState={syncState} />
 
       {results && (
         <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-sm">
@@ -312,7 +353,9 @@ export function TemplateCatalogPanel() {
                       {rt.businessCategory}/{rt.kind}:{" "}
                       {rt.usesCatalogTemplate
                         ? rt.enabled
-                          ? "active"
+                          ? r.state === "approved"
+                            ? "active"
+                            : "on, waiting for approval"
                           : "mapped (off)"
                         : rt.mappedTemplateName
                           ? `uses ${rt.mappedTemplateName}`
@@ -321,18 +364,16 @@ export function TemplateCatalogPanel() {
                   ))}
                 </td>
                 <td className="px-3 py-2 space-y-1">
-                  {r.origin === "catalog_new" &&
-                    (r.state === "missing" || r.state === "draft") &&
-                    r.validationErrors.length === 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmSubmit([r.name])}
-                        disabled={!!busy}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#0059C6] hover:underline disabled:opacity-50 cursor-pointer"
-                      >
-                        <Upload className="h-3 w-3" /> Submit
-                      </button>
-                    )}
+                  {canSubmit(r) && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmSubmit([r.name])}
+                      disabled={!!busy}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#0059C6] hover:underline disabled:opacity-50 cursor-pointer"
+                    >
+                      <Upload className="h-3 w-3" /> Submit
+                    </button>
+                  )}
                   {r.state === "approved" && r.localTemplateId && (
                     <button
                       type="button"
@@ -370,8 +411,13 @@ export function TemplateCatalogPanel() {
           <div className="space-y-2 text-sm">
             <p>
               Each template is created on the connected WhatsApp Business Account as category
-              UTILITY and becomes PENDING until Meta reviews it. Existing templates are never
-              recreated or changed. Meta may approve, reject or reclassify them.
+              UTILITY and becomes PENDING until Meta reviews it. Templates already on this WABA are
+              never recreated or changed, and nothing is changed on a previously connected WABA.
+              Meta may approve, reject or reclassify them.
+            </p>
+            <p>
+              Event routes stay on and start sending each template once Meta approves it. This can
+              take a minute for many templates.
             </p>
             <p className="font-mono text-xs">{confirmSubmit?.join(", ")}</p>
           </div>
@@ -429,6 +475,46 @@ export function TemplateCatalogPanel() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function SyncStatusLine({
+  account,
+  syncState,
+}: {
+  account?: { configured: boolean; wabaIdLast4: string | null; lastSyncOkAt: string | null };
+  syncState: { status: string; error?: string } | null;
+}) {
+  if (account && !account.configured) {
+    return (
+      <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+        No WhatsApp Business Account is connected. Add the WABA ID and access token in Credentials;
+        templates are fetched from it automatically and missing ones are prepared as drafts.
+      </div>
+    );
+  }
+  const waba = account?.wabaIdLast4 ? `WABA …${account.wabaIdLast4}` : "the connected WABA";
+  let text: string;
+  let tone = "text-zinc-500";
+  switch (syncState?.status) {
+    case "running":
+      text = `Fetching templates from ${waba}…`;
+      break;
+    case "failed":
+      text = `Could not fetch from ${waba}: ${syncState.error || "sync failed"}. Showing the last synced state.`;
+      tone = "text-red-600";
+      break;
+    case "busy":
+      text = `A sync of ${waba} is already running. Showing the last synced state.`;
+      break;
+    default:
+      text = `Templates from ${waba} · last synced ${fmt(account?.lastSyncOkAt)}`;
+  }
+  return (
+    <div className={`flex items-center gap-2 text-xs ${tone}`} data-testid="catalog-sync-status">
+      {syncState?.status === "running" && <Loader2 className="h-3 w-3 animate-spin" />}
+      {text}
     </div>
   );
 }

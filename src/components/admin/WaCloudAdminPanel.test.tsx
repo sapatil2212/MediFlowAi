@@ -67,6 +67,7 @@ vi.mock("../../lib/admin", () => {
     notifyRoutesServerFn: ok({ rows: [] }),
     notifyRouteSetServerFn: ok(),
     notifyCatalogPlanServerFn: (...args: any[]) => notifyCatalogPlanServerFn(...args),
+    notifyCatalogRefreshServerFn: (...args: any[]) => notifyCatalogPlanServerFn(...args),
     notifyCatalogSubmitServerFn: ok({ results: [] }),
     notifyCatalogActivateServerFn: ok({ changes: [] }),
     notifyTestSendServerFn: ok({ messageId: "wamid.X" }),
@@ -172,6 +173,9 @@ beforeEach(() => {
     rows: [],
     excluded: [],
     summary: { total: 0, approved: 0, pending: 0, rejected: 0, missing: 0, submittable: 0 },
+    account: { configured: true, wabaIdLast4: "1234", lastSyncOkAt: null },
+    sync: { status: "fresh" },
+    prepared: { created: [], refreshed: [], failed: [] },
   });
 });
 

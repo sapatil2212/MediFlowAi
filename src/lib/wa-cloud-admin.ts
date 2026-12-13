@@ -314,6 +314,16 @@ export async function saveWaCloudConfig(
       ],
     );
   }
+
+  // A different WABA or token means a different set of templates: fetch them
+  // and prepare the missing catalog drafts in the background. Never blocks or
+  // fails the save; the sync lease prevents overlapping runs.
+  const wabaChanged = (wabaId ?? null) !== (row?.wabaId ?? null);
+  if (wabaChanged || hasNewToken) {
+    void import("./notify-template-catalog")
+      .then((m) => m.refreshCatalogFromMeta({ force: true }))
+      .catch(() => {});
+  }
   return { ok: true, verified };
 }
 

@@ -97,6 +97,12 @@ export interface DispatcherDeps {
     kind: AptNotifyKind,
   ) => Promise<void>;
   onTemplateIssue: (templateId: string | null) => void;
+  /**
+   * The mapped template belongs to a different WABA than the connected one
+   * (the WABA was switched). Kicks a throttled background sync so same-name
+   * templates on the connected WABA take over; the event is retried.
+   */
+  onAccountMismatch?: () => void;
   raiseAlert: (input: {
     alertKey: string;
     severity: "info" | "warning" | "critical";
@@ -224,6 +230,11 @@ function defaultDeps(): DispatcherDeps {
           .then((m) => m.backgroundSyncOne(templateId))
           .catch(() => {});
       }
+    },
+    onAccountMismatch: () => {
+      // A test-mode process never writes shared template state.
+      if (testRecipientAllowList()) return;
+      void import("./wa-template-sync").then((m) => m.kickAccountResync()).catch(() => {});
     },
     raiseAlert: async (input) => {
       await getNotifyRepo().upsertAlert({ ...input, nowMs: Date.now() });
@@ -533,6 +544,26 @@ export async function processEvent(
           errorClass: "configuration",
           nextAttemptAtMs:
             nowMs + Math.max(5 * MINUTE, backoffDelayMs(ev.attempts, { random: d.random })),
+          recipient,
+        });
+      }
+      if (resolution.reason === "account_mismatch" && ev.attempts < ev.maxAttempts) {
+        // The WABA was switched and templates are not re-synced yet: hold and
+        // retry instead of dropping the message, and start the re-sync now.
+        d.onAccountMismatch?.();
+        await d.raiseAlert({
+          alertKey: "templates:account_mismatch",
+          severity: "warning",
+          title: "Templates are not synced with the connected WhatsApp account",
+          detail:
+            "Notifications are held and retried while templates are re-synced. If this persists, use Sync from Meta in Super Admin → WhatsApp → Templates.",
+        });
+        return finish(d, ev, {
+          status: "retry",
+          statusReason: reason,
+          errorClass: "template",
+          nextAttemptAtMs:
+            nowMs + Math.max(2 * MINUTE, backoffDelayMs(ev.attempts, { random: d.random })),
           recipient,
         });
       }

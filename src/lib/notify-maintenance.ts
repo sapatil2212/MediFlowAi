@@ -397,6 +397,17 @@ export async function runNotificationMaintenance(nowMs: number = Date.now()): Pr
     await step("template sync", async () => {
       synced = await maybeSyncTemplates(platform, nowMs);
     });
+    if (synced) {
+      await step("catalog drafts", async () => {
+        const { prepareCatalogDrafts } = await import("./notify-template-catalog");
+        const r = await prepareCatalogDrafts();
+        if (r.created.length || r.refreshed.length) {
+          console.log(
+            `[NotifyMaintenance] catalog drafts: ${r.created.length} created, ${r.refreshed.length} refreshed.`,
+          );
+        }
+      });
+    }
     if (platform.autoActivateCatalog && (synced || nowMs - s.lastActivationAt > HOUR)) {
       await step("catalog activation", async () => {
         s.lastActivationAt = nowMs;

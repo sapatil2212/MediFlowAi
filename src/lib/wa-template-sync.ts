@@ -21,7 +21,7 @@ import {
 } from "./wa-template-model";
 import { findPublishedTemplateSpec } from "./wa-template-presets";
 import type { PublishedTemplateSpec } from "./wa-template-presets";
-import type { SyncRunRow } from "./wa-template-repo";
+import type { SyncRunRow, TemplateRepo, TemplateRow } from "./wa-template-repo";
 
 /** Local name cap (MV-03 / §5 item 5): Meta allows 512, we cap at 128. */
 const NAME_MAX = 128;
@@ -157,13 +157,20 @@ async function applyNode(
     (await repo.getByNameLanguage(name, language));
 
   if (row) {
-    // Rows bound to another Messaging account are read-only and skipped (DP-15).
     if (
       row.messagingAccountId &&
       messagingAccountId &&
       row.messagingAccountId !== messagingAccountId
     ) {
-      return "skipped";
+      // The same Meta template id can only belong to its own account.
+      const matchedById = node?.id != null && row.metaTemplateId === String(node.id);
+      if (matchedById) return "skipped";
+      // DP-15 keeps one row per name+language for one central account, so when
+      // the connected WABA changes, a same-name template on the new WABA takes
+      // over the local row (its routes keep working once Meta approves it).
+      return (await rebindToAccount(row, node, metadata, patch, messagingAccountId))
+        ? "updated"
+        : "skipped";
     }
 
     // Meta-imported rows were historically created without mappings. Repair
@@ -218,6 +225,61 @@ async function applyNode(
   return "created";
 }
 
+/**
+ * Moves a row from a previously connected WABA onto the connected one: takes
+ * the new account's wording, clears every trace of the old account's Meta
+ * state, then applies the new node's state. Skips a row with an op in flight.
+ */
+async function rebindToAccount(
+  row: TemplateRow,
+  node: any,
+  metadata: PublishedNodeMetadata | null,
+  patch: Parameters<TemplateRepo["applyMetaState"]>[1],
+  messagingAccountId: string,
+): Promise<boolean> {
+  const repo = getTemplateRepo();
+  const previous = {
+    messagingAccountId: row.messagingAccountId,
+    metaTemplateId: row.metaTemplateId,
+  };
+  if (!(await repo.releaseFromAccount(row.id, messagingAccountId))) return false;
+  await repo.updateDraft(row.id, {
+    name: row.name,
+    language: row.language,
+    category: row.category,
+    parameterFormat: metadata?.spec.parameterFormat ?? row.parameterFormat,
+    headerType: metadata?.spec.headerType ?? row.headerType ?? "NONE",
+    headerText: row.headerText,
+    bodyText: metadata?.bodyText ?? extractBody(node),
+    footerText: metadata?.footerText ?? extractFooter(node),
+    buttons: row.buttons ?? [],
+    variableMappings: metadata
+      ? { ...metadata.spec.variableMappings }
+      : (row.variableMappings ?? {}),
+    sampleValues: metadata ? { ...metadata.spec.sampleValues } : (row.sampleValues ?? {}),
+    displayTitle: row.displayTitle,
+    description: row.description,
+    purpose: row.purpose,
+    notifyKind: metadata?.spec.notifyKind ?? row.notifyKind,
+    actorId: "sync",
+  });
+  await repo.applyMetaState(row.id, { ...patch, localState: "SUBMITTED", source: row.source });
+  await repo.addActivity(
+    row.id,
+    "REBOUND_TO_ACCOUNT",
+    { from: previous, to: { messagingAccountId, metaTemplateId: patch.metaTemplateId ?? null } },
+    "sync",
+  );
+  return true;
+}
+
+function extractFooter(node: any): string | null {
+  for (const c of node?.components ?? []) {
+    if (String(c?.type).toUpperCase() === "FOOTER") return String(c?.text ?? "") || null;
+  }
+  return null;
+}
+
 function extractBody(node: any): string {
   for (const c of node?.components ?? []) {
     if (String(c?.type).toUpperCase() === "BODY") return String(c?.text ?? "");
@@ -229,7 +291,13 @@ function extractBody(node: any): string {
  * Full sync: pages the unfiltered Meta list under the lease lock, reconciling
  * each node. Records a WaTemplateSyncRun. Trigger is 'manual' or 'scheduled'.
  */
-export async function runFullSync(trigger: "manual" | "scheduled"): Promise<SyncResult> {
+/** The WABA the last successful full sync in this process read (null = none yet). */
+let lastFullSyncAccountId: string | null = null;
+export function lastFullSyncAccount(): string | null {
+  return lastFullSyncAccountId;
+}
+
+export async function runFullSync(trigger: "manual" | "scheduled" | "auto"): Promise<SyncResult> {
   const repo = getTemplateRepo();
   const holder = crypto.randomUUID();
   const gotLease = await repo.acquireSyncLease(holder);
@@ -273,6 +341,7 @@ export async function runFullSync(trigger: "manual" | "scheduled"): Promise<Sync
 
     await repo.finishSyncRun(run.id, { status: "ok", scanned, updated, created, skipped });
     await repo.markSyncOk();
+    lastFullSyncAccountId = messagingAccountId;
     return { ok: true, runId: run.id, scanned, updated, created, skipped };
   } catch (e: any) {
     if (run) {
@@ -321,6 +390,29 @@ export async function waSyncOne(id: string): Promise<SyncResult> {
   } catch (e: any) {
     return { ok: false, error: e?.message || "Could not sync the template." };
   }
+}
+
+const ACCOUNT_RESYNC_MIN_GAP_MS = 5 * 60_000;
+let lastAccountResyncAt = 0;
+
+/**
+ * Fire-and-forget full sync after the sender found templates bound to a
+ * different WABA than the connected one. Throttled per process; the sync lease
+ * keeps it from overlapping any other run. Never throws.
+ */
+export function kickAccountResync(nowMs: number = Date.now()): boolean {
+  if (lastAccountResyncAt > 0 && nowMs - lastAccountResyncAt < ACCOUNT_RESYNC_MIN_GAP_MS) {
+    return false;
+  }
+  lastAccountResyncAt = nowMs;
+  void runFullSync("auto")
+    .then(async (r) => {
+      if (!r.ok) return;
+      const { invalidateMappingCache } = await import("./wa-template-notify");
+      invalidateMappingCache();
+    })
+    .catch(() => {});
+  return true;
 }
 
 /** Fire-and-forget background single refresh (webhook REINSTATED/UNARCHIVED). */

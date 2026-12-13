@@ -1439,6 +1439,13 @@ export const notifyCatalogPlanServerFn = createServerFn({ method: "GET" })
     return (await notifyAdminApi.catalogPlan(data)) as WaApiResult;
   });
 
+export const notifyCatalogRefreshServerFn = createServerFn({ method: "POST" })
+  .validator((data?: unknown) => (data ?? {}) as WaApiResult)
+  .handler(async ({ data }): Promise<WaApiResult> => {
+    const { notifyAdminApi } = await import("./wa-template-api");
+    return (await notifyAdminApi.catalogRefresh(data)) as WaApiResult;
+  });
+
 export const notifyCatalogSubmitServerFn = createServerFn({ method: "POST" })
   .validator((data?: unknown) => (data ?? {}) as WaApiResult)
   .handler(async ({ data }): Promise<WaApiResult> => {
