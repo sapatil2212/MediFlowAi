@@ -680,7 +680,7 @@ export function LiveQueuePanel({
             return (
               <section key={part} className="space-y-2">
                 <h3 className="text-xs font-bold uppercase tracking-wide text-zinc-400">{title}</h3>
-                <div className="grid gap-2">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
                   {cells.map((cell) => {
                     const actions = actionsFor(cell.state);
                     const end = formatHHMM(cell.endMinutes);
@@ -698,34 +698,37 @@ export function LiveQueuePanel({
                     return (
                       <article
                         key={`${cell.time}-${cell.token}`}
-                        className={`grid items-center gap-3 rounded-2xl border border-zinc-200 bg-white px-3 py-3 md:grid-cols-[auto_1fr_auto] ${cell.past && cell.state === "vacant" ? "opacity-60" : ""}`}
+                        className={`flex min-h-[8.5rem] flex-col rounded-2xl border border-zinc-200 bg-white p-3 ${cell.past && cell.state === "vacant" ? "opacity-60" : ""}`}
                       >
-                        <div className="flex items-center gap-3">
-                          <span className="w-12 text-center text-2xl font-black text-zinc-950">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="text-2xl font-black leading-none text-zinc-950">
                             {cell.token}
                           </span>
-                          <div>
-                            <p className="text-sm font-semibold text-zinc-800">
-                              {cell.time}–{end}
-                              {cell.extra ? " · off schedule" : ""}
-                            </p>
-                            <p className="text-xs text-zinc-500">
-                              {cell.appointment?.name || (cell.past ? "Passed" : "Free")}
-                              {expected ? ` · expected ${expected}` : ""}
-                              {cell.cancelled > 0 ? ` · ${cell.cancelled} cancelled` : ""}
-                            </p>
-                          </div>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${stateClass(cell.state)}`}
+                          >
+                            {stateLabel(cell.state)}
+                          </span>
                         </div>
-                        <span
-                          className={`w-fit rounded-full px-2 py-0.5 text-[11px] font-bold ${stateClass(cell.state)}`}
-                        >
-                          {stateLabel(cell.state)}
-                        </span>
-                        <div className="flex flex-wrap justify-end gap-1.5">
+                        <p className="mt-2 text-[11px] font-semibold text-zinc-500">
+                          {cell.time}–{end}
+                          {cell.extra ? " · off schedule" : ""}
+                        </p>
+                        <p className="mt-0.5 truncate text-sm font-semibold text-zinc-800">
+                          {cell.appointment?.name || (cell.past ? "Passed" : "Free")}
+                        </p>
+                        {expected || cell.cancelled > 0 ? (
+                          <p className="truncate text-[11px] text-zinc-500">
+                            {expected ? `expected ${expected}` : ""}
+                            {expected && cell.cancelled > 0 ? " · " : ""}
+                            {cell.cancelled > 0 ? `${cell.cancelled} cancelled` : ""}
+                          </p>
+                        ) : null}
+                        <div className="mt-auto flex flex-wrap gap-1 pt-2">
                           {actions.includes("call_in") && (
                             <button
                               type="button"
-                              className="rounded-full bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white"
+                              className="rounded-full bg-zinc-950 px-2 py-1 text-[10px] font-semibold text-white"
                               onClick={() => act(cell, "call_in")}
                             >
                               Call in
@@ -734,7 +737,7 @@ export function LiveQueuePanel({
                           {actions.includes("done") && (
                             <button
                               type="button"
-                              className="rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-semibold"
+                              className="rounded-full border border-zinc-200 px-2 py-1 text-[10px] font-semibold"
                               onClick={() => act(cell, "done")}
                             >
                               Done
@@ -743,7 +746,7 @@ export function LiveQueuePanel({
                           {actions.includes("no_show") && (
                             <button
                               type="button"
-                              className="rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-semibold"
+                              className="rounded-full border border-zinc-200 px-2 py-1 text-[10px] font-semibold"
                               onClick={() => act(cell, "no_show")}
                             >
                               No-show
@@ -752,7 +755,7 @@ export function LiveQueuePanel({
                           {actions.includes("requeue") && (
                             <button
                               type="button"
-                              className="rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-semibold"
+                              className="rounded-full border border-zinc-200 px-2 py-1 text-[10px] font-semibold"
                               onClick={() => act(cell, "requeue")}
                             >
                               Back to queue
@@ -761,7 +764,7 @@ export function LiveQueuePanel({
                           {cell.state === "waiting" && today && (
                             <button
                               type="button"
-                              className="rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-semibold"
+                              className="rounded-full border border-zinc-200 px-2 py-1 text-[10px] font-semibold"
                               onClick={() => setMoving(cell)}
                             >
                               Move
@@ -773,7 +776,7 @@ export function LiveQueuePanel({
                             payload?.handoff[cell.appointment.id] && (
                               <button
                                 type="button"
-                                className="rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-semibold"
+                                className="rounded-full border border-zinc-200 px-2 py-1 text-[10px] font-semibold"
                                 onClick={() => onOpenVisit(payload.handoff[cell.appointment!.id])}
                               >
                                 Open visit
@@ -782,11 +785,11 @@ export function LiveQueuePanel({
                           {path && (
                             <button
                               type="button"
-                              className="rounded-full border border-zinc-200 p-1.5"
+                              className="rounded-full border border-zinc-200 p-1"
                               title="Copy patient queue link"
                               onClick={() => copy(window.location.origin + path, "patient link")}
                             >
-                              <Copy className="h-3.5 w-3.5" />
+                              <Copy className="h-3 w-3" />
                             </button>
                           )}
                         </div>

@@ -134,23 +134,6 @@ function stopAnnouncements() {
   window.speechSynthesis?.cancel();
 }
 
-function tileClass(kind: string): string {
-  switch (kind) {
-    case "serving":
-      return "bg-emerald-400 text-zinc-950";
-    case "waiting":
-      return "bg-white text-zinc-950";
-    case "done":
-      return "bg-zinc-700 text-zinc-300";
-    case "no_show":
-      return "bg-amber-500 text-zinc-950";
-    case "past":
-      return "bg-zinc-800 text-zinc-500";
-    default:
-      return "border border-zinc-800 bg-zinc-900 text-zinc-600";
-  }
-}
-
 function servingSignature(payload: Payload): string {
   return payload.doctors
     .map(
@@ -326,8 +309,10 @@ export function PublicQueueScreen({
   if (!payload) return <div className="min-h-screen bg-zinc-950" />;
 
   return (
-    <div className={`min-h-screen bg-zinc-950 text-white ${cursor ? "" : "cursor-none"}`}>
-      <header className="flex items-center justify-between px-8 py-6">
+    <div
+      className={`flex min-h-screen flex-col bg-zinc-950 text-white ${cursor ? "" : "cursor-none"}`}
+    >
+      <header className="flex items-center justify-between px-8 py-5">
         <div>
           <p className="text-sm uppercase tracking-[0.25em] text-zinc-500">{payload.clinicName}</p>
           <p className="text-lg text-zinc-300">{payload.date}</p>
@@ -349,7 +334,7 @@ export function PublicQueueScreen({
           </div>
         </div>
       </header>
-      <main className="flex gap-4 overflow-x-auto px-6 pb-8">
+      <main className="flex min-h-0 flex-1 flex-col gap-4 px-6 pb-6">
         {payload.doctors.map((doctor) => (
           <DoctorColumn
             key={doctor.doctorId}
@@ -363,7 +348,7 @@ export function PublicQueueScreen({
         )}
       </main>
       {announce && (
-        <div className="fixed inset-x-0 top-24 flex justify-center">
+        <div className="pointer-events-none fixed inset-x-0 top-24 flex justify-center">
           <div className="rounded-3xl bg-white px-10 py-6 text-4xl font-black text-zinc-950 shadow-2xl">
             {announce}
           </div>
@@ -383,54 +368,60 @@ function DoctorColumn({
   board: QueueBoard;
 }) {
   const serving = board.serving[0];
+  const next = board.line.slice(0, 6);
   return (
-    <section className="flex min-w-[20rem] flex-1 flex-col gap-4 rounded-3xl bg-zinc-900/80 p-5">
-      <header>
-        <p className="text-sm uppercase tracking-[0.2em] text-zinc-400">
-          {designation || "Doctor"}
-        </p>
-        <h2 className="text-2xl font-bold">{name}</h2>
-      </header>
-      <div>
-        <p className="text-xs uppercase tracking-widest text-zinc-500">Now serving</p>
-        <p className="text-8xl font-black leading-none">{serving ? serving.token : "—"}</p>
-        <p className="mt-2 text-3xl font-semibold text-white">
-          {serving?.appointment?.name || "—"}
-        </p>
-      </div>
-      <div>
-        <p className="text-xs uppercase tracking-widest text-zinc-500">Up next</p>
-        <div className="mt-2 flex flex-wrap gap-2">
-          {board.line.slice(0, 6).map((cell) => (
-            <div
-              key={`${cell.token}-${cell.time}`}
-              className="min-w-[7.5rem] rounded-2xl bg-zinc-800 px-3 py-2"
-            >
-              <div className="text-3xl font-black leading-none">{cell.token}</div>
-              <div className="mt-1 truncate text-sm font-semibold text-zinc-100">
-                {cell.appointment?.name || "—"}
-              </div>
-            </div>
-          ))}
-          {board.line.length === 0 && <span className="text-zinc-500">No one waiting</span>}
+    <section className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[1.15fr_0.85fr]">
+      <div className="flex flex-col justify-between rounded-[2rem] bg-zinc-900 px-8 py-7">
+        <header>
+          <p className="text-sm uppercase tracking-[0.22em] text-zinc-400">
+            {designation || "Doctor"}
+          </p>
+          <h2 className="text-3xl font-bold">{name}</h2>
+        </header>
+        <div className="py-4">
+          <p className="text-sm font-bold uppercase tracking-[0.28em] text-emerald-300">
+            Now serving
+          </p>
+          <p
+            key={serving ? `${serving.token}-${serving.time}` : "empty"}
+            className="mt-2 font-black leading-none tabular-nums"
+            style={{ fontSize: "clamp(7.5rem, 18vw, 16rem)" }}
+          >
+            {serving ? serving.token : "—"}
+          </p>
+          <p className="mt-3 truncate text-4xl font-semibold text-white">
+            {serving?.appointment?.name || "Waiting for the next patient"}
+          </p>
+          {serving ? (
+            <p className="mt-1 text-xl text-zinc-400">{formatHHMM(serving.minutes)}</p>
+          ) : null}
         </div>
       </div>
-      <div className="grid grid-cols-4 gap-2">
-        {board.cells.map((cell) => {
-          const kind = cell.state === "vacant" ? (cell.past ? "past" : "vacant") : cell.state;
-          return (
-            <div
+      <div className="flex min-h-0 flex-col rounded-[2rem] bg-zinc-900/70 px-6 py-6">
+        <p className="text-sm font-bold uppercase tracking-[0.28em] text-zinc-400">Up next</p>
+        <ol className="mt-4 flex min-h-0 flex-1 flex-col justify-center gap-3">
+          {next.map((cell, index) => (
+            <li
               key={`${cell.token}-${cell.time}`}
-              className={`rounded-xl px-2 py-2 text-center ${tileClass(kind)}`}
+              className="flex items-center gap-4 rounded-2xl bg-zinc-800/90 px-4 py-3"
             >
-              <div className="text-xl font-black">{cell.token}</div>
-              {cell.appointment?.name ? (
-                <div className="truncate text-[11px] font-semibold">{cell.appointment.name}</div>
-              ) : null}
-              <div className="text-[10px]">{formatHHMM(cell.minutes)}</div>
-            </div>
-          );
-        })}
+              <span className="w-8 text-lg font-bold text-zinc-500">{index + 1}</span>
+              <span
+                className="font-black leading-none tabular-nums"
+                style={{ fontSize: "clamp(2.75rem, 5vw, 4.5rem)" }}
+              >
+                {cell.token}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-2xl font-semibold text-white">
+                  {cell.appointment?.name || "Open slot"}
+                </span>
+                <span className="text-base text-zinc-400">{formatHHMM(cell.minutes)}</span>
+              </span>
+            </li>
+          ))}
+          {next.length === 0 ? <li className="text-2xl text-zinc-500">No one waiting</li> : null}
+        </ol>
       </div>
     </section>
   );

@@ -21,6 +21,31 @@ function tileClass(kind: string, you: boolean): string {
   }
 }
 
+function initials(name: string): string {
+  const parts = name
+    .split(/\s+/)
+    .map((part) => part.replace(/[^A-Za-z]/g, ""))
+    .filter(Boolean);
+  if (parts.length === 0) return "•";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function stateWash(state: string): string {
+  switch (state) {
+    case "serving":
+      return "from-emerald-50 to-white ring-emerald-200";
+    case "waiting":
+      return "from-sky-50 to-white ring-sky-200";
+    case "no_show":
+      return "from-amber-50 to-white ring-amber-200";
+    case "cancelled":
+      return "from-rose-50 to-white ring-rose-200";
+    default:
+      return "from-white to-zinc-50 ring-zinc-200";
+  }
+}
+
 export function PatientQueuePage({ queueKey }: { queueKey: string }) {
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState("");
@@ -109,54 +134,123 @@ export function PatientQueuePage({ queueKey }: { queueKey: string }) {
 
   if (error && !view) {
     return (
-      <main className="mx-auto flex min-h-screen max-w-[28rem] flex-col justify-center px-5 text-center">
+      <main className="mx-auto flex min-h-screen max-w-[28rem] flex-col justify-center bg-[#f6f3ee] px-5 text-center">
         <h1 className="text-2xl font-black text-zinc-950">Link not available</h1>
         <p className="mt-2 text-sm text-zinc-500">{error}</p>
       </main>
     );
   }
-  if (!view) return <main className="min-h-screen bg-zinc-50" />;
+  if (!view) return <main className="min-h-screen bg-[#f6f3ee]" />;
+
+  const servingNow = view.you.state === "serving";
 
   return (
-    <main className="mx-auto min-h-screen max-w-[28rem] bg-zinc-50 px-5 py-8 text-zinc-950">
-      <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-400">
-        {view.clinicName}
-      </p>
-      <h1 className="mt-1 text-xl font-bold">{view.doctorName}</h1>
-      {view.specialization && <p className="text-sm text-zinc-500">{view.specialization}</p>}
-      <p className="mt-4 text-sm text-zinc-500">{view.maskedName}</p>
-      <p className="mt-2 text-7xl font-black leading-none">{view.you.token ?? "—"}</p>
-      <p className="mt-2 text-sm text-zinc-600">
-        {view.date} · {view.you.time}
-        {view.you.end ? `–${view.you.end}` : ""}
-      </p>
-      <h2 className="mt-6 text-lg font-semibold">{view.headline}</h2>
-      {view.when === "today" && view.you.state === "waiting" && (
-        <div className="mt-3 space-y-1 text-sm text-zinc-600">
-          {view.ahead != null && (
-            <p>{view.ahead === 0 ? "No one ahead of you." : `${view.ahead} ahead of you.`}</p>
-          )}
-          {view.expectedAt && <p>Expected around {view.expectedAt}.</p>}
-          {view.delayMinutes != null && view.delayMinutes > 0 && (
-            <p>Running about {view.delayMinutes} min late.</p>
-          )}
-        </div>
-      )}
-      <div ref={stripRef} className="mt-8 flex gap-2 overflow-x-auto pb-2">
-        {view.tokens.map((token) => (
-          <div
-            key={`${token.token}-${token.time}`}
-            data-you={token.you ? "true" : "false"}
-            className={`w-16 shrink-0 rounded-2xl px-2 py-3 text-center ${tileClass(token.kind, token.you)}`}
-          >
-            <div className="text-lg font-black">{token.token}</div>
-            <div className="text-[10px]">{token.time}</div>
+    <main className="min-h-screen bg-[#f6f3ee] text-zinc-950">
+      <style>{`
+        @keyframes bmt-rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+        @keyframes bmt-token { 0% { transform: scale(0.94); } 55% { transform: scale(1.04); } 100% { transform: scale(1); } }
+        .bmt-rise { animation: bmt-rise 0.45s ease both; }
+        .bmt-token { animation: bmt-token 0.55s ease both; }
+      `}</style>
+      <div className="mx-auto flex min-h-screen max-w-[28rem] flex-col gap-4 px-4 py-6">
+        <header className="bmt-rise flex items-center justify-between px-1">
+          <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-zinc-400">
+            {view.clinicName}
+          </p>
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-500">
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${live ? "bg-emerald-500" : "animate-pulse bg-amber-400"}`}
+            />
+            {live ? "Live" : "Checking"}
+          </span>
+        </header>
+
+        <section className="bmt-rise rounded-3xl border border-white/80 bg-white p-4 shadow-[0_16px_40px_-28px_rgba(24,24,27,0.45)]">
+          <div className="flex items-center gap-3">
+            <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-zinc-950 text-lg font-black text-white">
+              {initials(view.maskedName)}
+            </div>
+            <div className="min-w-0">
+              <p className="truncate text-lg font-black leading-tight">{view.maskedName}</p>
+              <p className="truncate text-sm font-semibold text-zinc-700">{view.doctorName}</p>
+              {view.specialization ? (
+                <p className="truncate text-xs text-zinc-500">{view.specialization}</p>
+              ) : null}
+            </div>
           </div>
-        ))}
+        </section>
+
+        <section
+          className={`bmt-rise rounded-3xl bg-gradient-to-b p-5 shadow-[0_18px_40px_-30px_rgba(24,24,27,0.5)] ring-1 ${stateWash(view.you.state)} ${servingNow ? "ring-2" : ""}`}
+          style={{ animationDelay: "70ms" }}
+        >
+          <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-zinc-400">
+            Your token
+          </p>
+          <p
+            key={view.you.token ?? "none"}
+            className="bmt-token mt-1 text-8xl font-black leading-none tabular-nums"
+          >
+            {view.you.token ?? "—"}
+          </p>
+          <p className="mt-3 text-sm font-medium text-zinc-600">
+            {view.date} · {view.you.time}
+            {view.you.end ? `–${view.you.end}` : ""}
+          </p>
+          <h2 className="mt-4 text-xl font-black leading-snug">{view.headline}</h2>
+          {view.nowServing != null && view.you.state !== "serving" ? (
+            <p className="mt-1 text-sm text-zinc-500">Now serving {view.nowServing}</p>
+          ) : null}
+          {view.when === "today" && view.you.state === "waiting" ? (
+            <div className="mt-4 flex flex-wrap gap-2">
+              {view.ahead != null ? (
+                <span className="rounded-full bg-white/80 px-3 py-1 text-xs font-semibold text-zinc-700 ring-1 ring-zinc-200">
+                  {view.ahead === 0 ? "No one ahead" : `${view.ahead} ahead`}
+                </span>
+              ) : null}
+              {view.expectedAt ? (
+                <span className="rounded-full bg-white/80 px-3 py-1 text-xs font-semibold text-zinc-700 ring-1 ring-zinc-200">
+                  Around {view.expectedAt}
+                </span>
+              ) : null}
+              {view.delayMinutes != null && view.delayMinutes > 0 ? (
+                <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900">
+                  About {view.delayMinutes} min late
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+
+        <section
+          className="bmt-rise rounded-3xl border border-zinc-200/80 bg-white p-4 shadow-[0_16px_40px_-28px_rgba(24,24,27,0.4)]"
+          style={{ animationDelay: "120ms" }}
+        >
+          <div className="mb-3 flex items-baseline justify-between">
+            <h3 className="text-sm font-bold">Today's tokens</h3>
+            <p className="text-[11px] text-zinc-400">
+              {view.counts.waiting} waiting · {view.counts.done} done
+            </p>
+          </div>
+          <div ref={stripRef} className="flex gap-2 overflow-x-auto pb-1">
+            {view.tokens.map((token, index) => (
+              <div
+                key={`${token.token}-${token.time}`}
+                data-you={token.you ? "true" : "false"}
+                className={`w-[4.25rem] shrink-0 rounded-2xl px-2 py-3 text-center transition-transform ${tileClass(token.kind, token.you)} ${token.you ? "scale-105 shadow-md" : ""}`}
+                style={{ animation: `bmt-rise 0.4s ease ${Math.min(index, 8) * 30}ms both` }}
+              >
+                <div className="text-lg font-black tabular-nums">{token.token}</div>
+                <div className="text-[10px] font-medium opacity-80">{token.time}</div>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        <p className="px-1 pb-2 text-center text-[11px] text-zinc-400">
+          {live ? "This page updates by itself." : "Checking for updates."}
+        </p>
       </div>
-      <p className="mt-6 text-xs text-zinc-400">
-        {live ? "This page updates by itself." : "Checking for updates."}
-      </p>
     </main>
   );
 }
