@@ -165,7 +165,6 @@ import ManagePlansPanel, {
 import WelcomeTrialModal, { canShowWelcomeTrial } from "../../components/WelcomeTrialModal";
 import { RestaurantBranchSettings } from "../../components/restaurant/RestaurantBranchSettings";
 import WhatsAppHub from "../../components/WhatsAppHub";
-import { HelpSupportCard } from "../../components/HelpSupportCard";
 import { cn } from "../../lib/utils";
 import { FloatingMenu } from "@/components/ui/floating-menu";
 import { FloorCallBanner, FloorNoticeTray, RestaurantServiceTab, ServiceToday } from "../../components/restaurant/floor/ServiceFloor";
@@ -4794,7 +4793,7 @@ function RestaurantDashboardPage() {
               animate={{ x: 0 }}
               exit={{ x: "-100%" }}
               transition={{ type: "spring", damping: 25, stiffness: 200 }}
-              className="fixed inset-y-0 left-0 z-[55] flex w-72 flex-col justify-between overflow-y-auto border-r border-zinc-200 bg-white p-5 shadow-2xl md:hidden"
+              className="fixed inset-y-0 left-0 z-[55] flex w-72 flex-col justify-between overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden border-r border-zinc-200 bg-white p-5 shadow-2xl md:hidden"
             >
               <div className="space-y-6">
                 <div className="flex items-center justify-between">
@@ -4853,7 +4852,6 @@ function RestaurantDashboardPage() {
 
               {/* Sidebar Footer */}
               <div className="space-y-3">
-                <HelpSupportCard />
                 {signOutButton(() => setIsMobileMenuOpen(false))}
               </div>
             </motion.aside>
@@ -4864,7 +4862,7 @@ function RestaurantDashboardPage() {
       {/* ──────────────────────────────────────────────
           1. Sidebar Navigation Layout
           ────────────────────────────────────────────── */}
-      <aside className="hidden w-64 shrink-0 flex-col justify-between overflow-y-auto border-r border-zinc-200 bg-white p-4 md:flex">
+      <aside className="hidden w-64 shrink-0 flex-col justify-between overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden border-r border-zinc-200 bg-white p-4 md:flex">
         <div className="space-y-6">
           {/* Brand Logo Header */}
           <div className="flex items-center px-4">
@@ -4901,7 +4899,6 @@ function RestaurantDashboardPage() {
 
         {/* Sidebar Footer */}
         <div className="space-y-3">
-          <HelpSupportCard />
           {signOutButton()}
         </div>
       </aside>

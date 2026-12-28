@@ -149,7 +149,6 @@ import {
   uploadProfilePhotoServerFn,
 } from "../../lib/auth";
 import WhatsAppHub from "../../components/WhatsAppHub";
-import { HelpSupportCard } from "../../components/HelpSupportCard";
 import WelcomeTrialModal, { canShowWelcomeTrial } from "../../components/WelcomeTrialModal";
 import MultiLocationSettings from "../../components/settings/MultiLocationSettings";
 import { DepartmentActions } from "../../components/settings/DepartmentActions";
@@ -4519,7 +4518,7 @@ function MedicalDashboardPage() {
               animate={{ x: 0 }}
               exit={{ x: "-100%" }}
               transition={{ type: "spring", damping: 25, stiffness: 200 }}
-              className="fixed inset-y-0 left-0 w-72 bg-white border-r border-zinc-200 p-5 flex flex-col justify-between overflow-y-auto z-55 md:hidden shadow-2xl"
+              className="fixed inset-y-0 left-0 w-72 bg-white border-r border-zinc-200 p-5 flex flex-col justify-between overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden z-55 md:hidden shadow-2xl"
             >
               <div className="space-y-6">
                 <div className="flex items-center justify-between">
@@ -4589,8 +4588,6 @@ function MedicalDashboardPage() {
               </div>
               {/* Sidebar Footer */}
               <div className="space-y-3">
-                {/* Help & Support */}
-                <HelpSupportCard />
 
                 <button
                   type="button"
@@ -4612,7 +4609,7 @@ function MedicalDashboardPage() {
       {/* ──────────────────────────────────────────────
           1. Sidebar Navigation Layout
           ────────────────────────────────────────────── */}
-      <aside className="hidden w-64 shrink-0 border-r border-zinc-200 bg-white p-4 flex-col justify-between overflow-y-auto md:flex">
+      <aside className="hidden w-64 shrink-0 border-r border-zinc-200 bg-white p-4 flex-col justify-between overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:flex">
         <div className="space-y-6">
           {/* Brand Logo Header */}
           <div className="flex items-center px-4">
@@ -4669,8 +4666,6 @@ function MedicalDashboardPage() {
 
         {/* Sidebar Footer */}
         <div className="space-y-3">
-          {/* Help & Support */}
-          <HelpSupportCard />
 
           <button
             onClick={handleLogout}
