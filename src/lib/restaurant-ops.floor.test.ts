@@ -1,0 +1,134 @@
+import { describe, expect, it } from "vitest";
+import {
+  duplicatePaymentBlock,
+  googleReviewProblem,
+  floorAllows,
+  filterRestaurantDashboardTabs,
+  PUBLIC_ORDER_LIMIT,
+  PUBLIC_REQUEST_LIMIT,
+  categoryOwnershipError,
+  claimQrToken,
+  menuLocationMatches,
+  noticeRecordMissing,
+  takeRateLimit,
+} from "./restaurant-ops";
+
+describe("restaurant floor completion rules", () => {
+  it("blocks a repeated payment reference and only a fast empty-reference double click", () => {
+    expect(duplicatePaymentBlock(null)).toBeNull();
+    expect(duplicatePaymentBlock({ reference: "UPI123", ageMs: 60_000 })).toMatch(/reference/);
+    expect(duplicatePaymentBlock({ reference: "", ageMs: 5_000 })).toMatch(/just recorded/);
+    expect(duplicatePaymentBlock({ reference: "", ageMs: 21_000 })).toBeNull();
+  });
+
+  it("warns when the Google review link is missing or not https", () => {
+    expect(googleReviewProblem("")).toMatch(/QR Settings/);
+    expect(googleReviewProblem("http://maps.google.com")).toMatch(/https/);
+    expect(googleReviewProblem("https://g.page/r/abc")).toBeNull();
+  });
+
+  it("gives floor logins their own account page and keeps it off the admin sidebar", () => {
+    const tabs = ["Overview", "Settings", "My Account", "Floor Team"];
+    expect(filterRestaurantDashboardTabs("admin", tabs)).not.toContain("My Account");
+    expect(filterRestaurantDashboardTabs("resto_manager", tabs)).toContain("My Account");
+    expect(filterRestaurantDashboardTabs("resto_waiter", tabs)).toContain("My Account");
+    expect(filterRestaurantDashboardTabs("resto_floor", tabs)).toContain("My Account");
+    expect(floorAllows("resto_manager", "account.self")).toBe(true);
+    expect(floorAllows("admin", "account.self")).toBe(false);
+    expect(floorAllows("resto_floor", "orders.write")).toBe(false);
+  });
+});
+
+describe("restaurant audit fixes", () => {
+  it("returns the saved QR token when another caller wins the empty write", async () => {
+    let saved: string | null = null;
+    const winner = await claimQrToken({
+      read: () => saved,
+      writeIfEmpty: (proposed) => {
+        if (saved) return false;
+        saved = proposed;
+        return true;
+      },
+      propose: () => "saved-token",
+    });
+    const loser = await claimQrToken({
+      read: () => saved,
+      writeIfEmpty: () => false,
+      propose: () => "unsaved-token",
+    });
+    expect(winner).toBe("saved-token");
+    expect(loser).toBe("saved-token");
+    expect(loser).not.toBe("unsaved-token");
+  });
+
+  it("does not return a token that was never saved", async () => {
+    const result = await claimQrToken({
+      read: () => null,
+      writeIfEmpty: () => false,
+      propose: () => "never-saved",
+    });
+    expect(result).toBeNull();
+  });
+
+  it("allows an empty category and refuses a missing or foreign one", () => {
+    expect(categoryOwnershipError(null, null, "tenant-a")).toBeNull();
+    expect(categoryOwnershipError("cat-1", "tenant-a", "tenant-a")).toBeNull();
+    expect(categoryOwnershipError("cat-1", null, "tenant-a")).toMatch(/not on this menu/);
+    expect(categoryOwnershipError("cat-1", "tenant-b", "tenant-a")).toMatch(/not on this menu/);
+  });
+
+  it("caps guest orders at 6 and guest requests at 20 per table token window", () => {
+    let orders: number[] = [];
+    for (let n = 0; n < PUBLIC_ORDER_LIMIT.max; n += 1) {
+      const decision = takeRateLimit(
+        orders,
+        1_000,
+        PUBLIC_ORDER_LIMIT.max,
+        PUBLIC_ORDER_LIMIT.windowMs,
+      );
+      expect(decision.allowed).toBe(true);
+      orders = decision.hits;
+    }
+    expect(
+      takeRateLimit(orders, 1_000, PUBLIC_ORDER_LIMIT.max, PUBLIC_ORDER_LIMIT.windowMs).allowed,
+    ).toBe(false);
+    expect(
+      takeRateLimit(
+        orders,
+        1_000 + PUBLIC_ORDER_LIMIT.windowMs,
+        PUBLIC_ORDER_LIMIT.max,
+        PUBLIC_ORDER_LIMIT.windowMs,
+      ).allowed,
+    ).toBe(true);
+
+    let requests: number[] = [];
+    for (let n = 0; n < PUBLIC_REQUEST_LIMIT.max; n += 1) {
+      const decision = takeRateLimit(
+        requests,
+        5_000,
+        PUBLIC_REQUEST_LIMIT.max,
+        PUBLIC_REQUEST_LIMIT.windowMs,
+      );
+      expect(decision.allowed).toBe(true);
+      requests = decision.hits;
+    }
+    expect(
+      takeRateLimit(requests, 5_000, PUBLIC_REQUEST_LIMIT.max, PUBLIC_REQUEST_LIMIT.windowMs)
+        .allowed,
+    ).toBe(false);
+  });
+
+  it("keeps a branch order on that branch menu and the primary menu on the primary menu", () => {
+    expect(menuLocationMatches(null, null)).toBe(true);
+    expect(menuLocationMatches("branch-1", "branch-1")).toBe(true);
+    expect(menuLocationMatches(null, "branch-1")).toBe(false);
+    expect(menuLocationMatches("branch-1", null)).toBe(false);
+    expect(menuLocationMatches("branch-1", "branch-2")).toBe(false);
+  });
+
+  it("names the desk when a notice record is gone and stays quiet when it is present", () => {
+    expect(noticeRecordMissing("order", true)).toBeNull();
+    expect(noticeRecordMissing("order", false)).toBe("This order is no longer on this desk");
+    expect(noticeRecordMissing("request", false)).toBe("This request is no longer on this desk");
+  });
+});

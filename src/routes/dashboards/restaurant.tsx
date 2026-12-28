@@ -33,11 +33,14 @@ import {
   ArrowUpDown,
   ArrowUpRight,
   BarChart3,
+  Bell,
+  BellRing,
   Building2,
   CalendarDays,
   Camera,
   Check,
   CheckCircle2,
+  ChefHat,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -60,6 +63,7 @@ import {
   Phone,
   PieChart as PieChartIcon,
   Plus,
+  QrCode,
   RefreshCw,
   Save,
   Search,
@@ -78,6 +82,7 @@ import {
   Users,
   Utensils,
   UtensilsCrossed,
+  Wallet,
   X,
   XCircle,
   type LucideIcon,
@@ -163,6 +168,8 @@ import WhatsAppHub from "../../components/WhatsAppHub";
 import { HelpSupportCard } from "../../components/HelpSupportCard";
 import { cn } from "../../lib/utils";
 import { FloatingMenu } from "@/components/ui/floating-menu";
+import { FloorCallBanner, FloorNoticeTray, RestaurantServiceTab, ServiceToday } from "../../components/restaurant/floor/ServiceFloor";
+import { filterRestaurantDashboardTabs, floorAllows, floorRoleLabel, isFloorRole, OPS_NAV_ENTRIES } from "../../lib/restaurant-ops";
 
 export const Route = createFileRoute("/dashboards/restaurant")({
   head: () => ({
@@ -322,6 +329,19 @@ const NAV_ICONS: Record<string, LucideIcon> = {
   WhatsApp: MessageCircle,
   Settings: SettingsIcon,
   "Manage Plans": CreditCard,
+  "Live Orders": Flame,
+  Kitchen: ChefHat,
+  Requests: Bell,
+  "Floor Tables": Utensils,
+  Menu: UtensilsCrossed,
+  Payments: Wallet,
+  "QR Codes": QrCode,
+  Sales: BarChart3,
+  Feedback: Star,
+  "Floor Team": Users,
+  "Order Alerts": BellRing,
+  "QR Settings": SlidersHorizontal,
+  "My Account": User,
 };
 
 /**
@@ -4410,6 +4430,7 @@ function RestaurantDashboardPage() {
   const navigate = useNavigate();
 
   const [activeTab, setActiveTab] = useState<string>("Overview");
+  const [floorFocus, setFloorFocus] = useState<{ tab: string; ref: string } | null>(null);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isClient, setIsClient] = useState(false);
 
@@ -4537,7 +4558,14 @@ function RestaurantDashboardPage() {
   );
 
   // Req 2.11 — a requested tab that is not visible renders `Overview`.
-  const effectiveTab = navigation.effectiveTab;
+  // Floor logins only keep the pages their job allows, even if a wider tab
+  // was stored in localStorage.
+  const visibleTabs = user
+    ? filterRestaurantDashboardTabs(user.role, navigation.tabs)
+    : navigation.tabs;
+  const effectiveTab = visibleTabs.includes(navigation.effectiveTab)
+    ? navigation.effectiveTab
+    : (visibleTabs[0] ?? "Overview");
 
   const handleLogout = useCallback(async () => {
     try {
@@ -4610,13 +4638,24 @@ function RestaurantDashboardPage() {
   }
   if (guard !== "render" || !user) return null;
 
-  const navEntries = navigation.tabs;
+  const navEntries = visibleTabs;
 
   const showingReviews = activeTab === "Reviews";
   const renderTab = () => {
     if (showingReviews) {
       return (
         <ReviewsModule canManage={canPerformStaffAction(user.role ?? "admin", "manage_reviews")} />
+      );
+    }
+    if ((OPS_NAV_ENTRIES as readonly string[]).includes(effectiveTab)) {
+      return (
+        <RestaurantServiceTab
+          tab={effectiveTab}
+          role={user.role ?? "admin"}
+          onNavigate={setActiveTab}
+          focusRef={floorFocus && floorFocus.tab === effectiveTab ? floorFocus.ref : null}
+          onFocusClear={() => setFloorFocus(null)}
+        />
       );
     }
     switch (effectiveTab) {
@@ -4670,24 +4709,30 @@ function RestaurantDashboardPage() {
         );
       default:
         return (
-          <OverviewPanel
-            onOpenWalkIn={openWalkIn}
-            canOperateBookings={navigation.canWriteBookings}
-            onNavigateTab={(tab) => setActiveTab(tab)}
-          />
+          <div className="space-y-6">
+            {floorAllows(user.role, "overview") ? <ServiceToday onNavigate={setActiveTab} /> : null}
+            {isFloorRole(user.role) ? null : (
+              <OverviewPanel
+                onOpenWalkIn={openWalkIn}
+                canOperateBookings={navigation.canWriteBookings}
+                onNavigateTab={(tab) => setActiveTab(tab)}
+              />
+            )}
+          </div>
         );
     }
   };
 
   // ── Shell chrome, identical in structure to the five category dashboards ────
   const roleLabel =
-    user.role === "admin"
+    floorRoleLabel(user.role) ??
+    (user.role === "admin"
       ? "Restaurant Admin"
       : user.role === "location"
         ? "Branch Account"
         : user.role === "reception"
           ? "Front of House"
-          : "Staff";
+          : "Staff");
 
   const initials = user.name
     ? user.name
@@ -4749,7 +4794,7 @@ function RestaurantDashboardPage() {
               animate={{ x: 0 }}
               exit={{ x: "-100%" }}
               transition={{ type: "spring", damping: 25, stiffness: 200 }}
-              className="fixed inset-y-0 left-0 z-[55] flex w-72 flex-col justify-between border-r border-zinc-200 bg-white p-5 shadow-2xl md:hidden"
+              className="fixed inset-y-0 left-0 z-[55] flex w-72 flex-col justify-between overflow-y-auto border-r border-zinc-200 bg-white p-5 shadow-2xl md:hidden"
             >
               <div className="space-y-6">
                 <div className="flex items-center justify-between">
@@ -4783,12 +4828,19 @@ function RestaurantDashboardPage() {
                 </div>
 
                 <nav className="space-y-1">
-                  {navEntries.map((tab) =>
-                    navButton(tab, () => {
-                      setActiveTab(tab);
-                      setIsMobileMenuOpen(false);
-                    }),
-                  )}
+                  {navEntries.map((tab) => (
+                    <div key={tab}>
+                      {tab === "Live Orders" ? (
+                        <p className="px-4 pb-1 pt-3 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                          Service
+                        </p>
+                      ) : null}
+                      {navButton(tab, () => {
+                        setActiveTab(tab);
+                        setIsMobileMenuOpen(false);
+                      })}
+                    </div>
+                  ))}
                   <ReviewsNavGroup
                     active={showingReviews}
                     onOpen={() => {
@@ -4812,7 +4864,7 @@ function RestaurantDashboardPage() {
       {/* ──────────────────────────────────────────────
           1. Sidebar Navigation Layout
           ────────────────────────────────────────────── */}
-      <aside className="hidden w-64 shrink-0 flex-col justify-between border-r border-zinc-200 bg-white p-4 md:flex">
+      <aside className="hidden w-64 shrink-0 flex-col justify-between overflow-y-auto border-r border-zinc-200 bg-white p-4 md:flex">
         <div className="space-y-6">
           {/* Brand Logo Header */}
           <div className="flex items-center px-4">
@@ -4833,7 +4885,16 @@ function RestaurantDashboardPage() {
 
           {/* Navigation Links */}
           <nav className="space-y-1">
-            {navEntries.map((tab) => navButton(tab, () => setActiveTab(tab)))}
+            {navEntries.map((tab) => (
+              <div key={tab}>
+                {tab === "Live Orders" ? (
+                  <p className="px-4 pb-1 pt-3 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                    Service
+                  </p>
+                ) : null}
+                {navButton(tab, () => setActiveTab(tab))}
+              </div>
+            ))}
             <ReviewsNavGroup active={showingReviews} onOpen={() => setActiveTab("Reviews")} />
           </nav>
         </div>
@@ -4965,6 +5026,17 @@ function RestaurantDashboardPage() {
               {navigation.message ?? MSG_FEATURE_ACCESS_UNRESOLVED}
             </div>
           ) : null}
+
+          {floorAllows(user.role, "overview") ? (
+            <FloorNoticeTray
+              onOpen={(tab, ref) => {
+                setActiveTab(tab);
+                setFloorFocus(ref ? { tab, ref } : null);
+              }}
+            />
+          ) : null}
+
+          {floorAllows(user.role, "requests.read") ? <FloorCallBanner /> : null}
 
           {renderTab()}
         </div>

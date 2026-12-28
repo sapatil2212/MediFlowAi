@@ -24,6 +24,7 @@
 // Morning / Afternoon / Evening windows: pure helpers shared with the clinic
 // schedule (no I/O there either).
 import { parseSessionsColumn, sessionWindows, type DaySessions } from "./day-sessions";
+import { OPS_NAV_ENTRIES } from "./restaurant-ops";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1671,6 +1672,13 @@ export function deriveRestaurantNavigation(input: {
   const tabs: string[] = DASHBOARD_TAB_ORDER.filter(
     (tab) => CORE_NAV_ENTRIES.includes(tab as CoreNavEntry) || isVisible(tab as GatedNavEntry),
   );
+  // Service-floor pages (orders, kitchen, menu, bills). They are not gated
+  // features and they are absent when feature access itself could not be
+  // resolved, which keeps the core-only fallback in Req 2.10.
+  const settingsAt = tabs.indexOf("Settings");
+  const serviceTabs = [...OPS_NAV_ENTRIES];
+  if (settingsAt === -1) tabs.push(...serviceTabs);
+  else tabs.splice(settingsAt, 0, ...serviceTabs);
 
   const configPermission = access[RESTAURANT_CONFIG_FEATURE]?.permission ?? "none";
   const bookingsPermission = access[RESTAURANT_BOOKINGS_FEATURE]?.permission ?? "none";

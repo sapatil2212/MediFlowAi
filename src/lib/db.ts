@@ -610,6 +610,15 @@ if (typeof window === "undefined") {
             );
             console.log("[DB] ✅ Added tokenNotifyPending column to Appointment table");
           }
+          if (!colNames.includes("tokenSlot")) {
+            await conn.query("ALTER TABLE Appointment ADD COLUMN tokenSlot VARCHAR(32) NULL");
+          }
+          if (!colNames.includes("tokenChangedFrom")) {
+            await conn.query("ALTER TABLE Appointment ADD COLUMN tokenChangedFrom INT NULL");
+          }
+          if (!colNames.includes("tokenChangedAt")) {
+            await conn.query("ALTER TABLE Appointment ADD COLUMN tokenChangedAt DATETIME(3) NULL");
+          }
           // Delivery channel of the consultation (in_person | video). This is a
           // separate axis from appointmentType, which holds the clinical category
           // ("First Time", "OPD") and is left untouched. NOT NULL DEFAULT
@@ -1385,6 +1394,318 @@ if (typeof window === "undefined") {
           `);
         } catch (err: any) {
           console.error("[DB] ❌ Failed to create AccountEmailVerification table:", err.message);
+        }
+
+        // Service floor: table QR orders, kitchen, requests, bills. Additive
+        // only. Existing reservation tables and menu rows are not rewritten.
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantOpsSettings (
+              tenantId             VARCHAR(255) PRIMARY KEY,
+              orderingEnabled      TINYINT(1) NOT NULL DEFAULT 1,
+              autoAccept           TINYINT(1) NOT NULL DEFAULT 0,
+              requirePhone         TINYINT(1) NOT NULL DEFAULT 0,
+              welcomeMessage       VARCHAR(500) NOT NULL DEFAULT '',
+              currency             VARCHAR(8) NOT NULL DEFAULT 'INR',
+              taxHundredths        INT NOT NULL DEFAULT 0,
+              serviceHundredths    INT NOT NULL DEFAULT 0,
+              paymentMethods       VARCHAR(80) NOT NULL DEFAULT 'cash,upi,card',
+              upiId                VARCHAR(80) NOT NULL DEFAULT '',
+              upiName              VARCHAR(80) NOT NULL DEFAULT '',
+              wifiEnabled          TINYINT(1) NOT NULL DEFAULT 0,
+              wifiSsid             VARCHAR(32) NOT NULL DEFAULT '',
+              wifiSecurity         VARCHAR(8) NOT NULL DEFAULT 'wpa',
+              wifiPassword         VARCHAR(64) NOT NULL DEFAULT '',
+              feedbackEnabled      TINYINT(1) NOT NULL DEFAULT 1,
+              googleReviewUrl      VARCHAR(500) NOT NULL DEFAULT '',
+              guestNotify          TINYINT(1) NOT NULL DEFAULT 1,
+              staffNotify          TINYINT(1) NOT NULL DEFAULT 0,
+              staffPhones          VARCHAR(500) NOT NULL DEFAULT '',
+              createdAt            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updatedAt            TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantOpsSettings table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantOrderCounter (
+              tenantId VARCHAR(255) PRIMARY KEY,
+              lastNo   INT NOT NULL DEFAULT 0
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantOrderCounter table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantOrder (
+              id              VARCHAR(64) PRIMARY KEY,
+              tenantId        VARCHAR(255) NOT NULL,
+              locationId      VARCHAR(255) NULL,
+              orderNo         INT NOT NULL,
+              trackingToken   VARCHAR(64) NOT NULL,
+              tableId         VARCHAR(255) NULL,
+              tableName       VARCHAR(40) NOT NULL DEFAULT '',
+              source          VARCHAR(8) NOT NULL,
+              service         VARCHAR(16) NOT NULL,
+              guestName       VARCHAR(120) NOT NULL DEFAULT '',
+              guestPhone      VARCHAR(20) NOT NULL DEFAULT '',
+              contactId       VARCHAR(255) NULL,
+              status          VARCHAR(16) NOT NULL,
+              paymentStatus   VARCHAR(16) NOT NULL DEFAULT 'unpaid',
+              subtotalMinor   INT NOT NULL DEFAULT 0,
+              serviceMinor    INT NOT NULL DEFAULT 0,
+              taxMinor        INT NOT NULL DEFAULT 0,
+              discountMinor   INT NOT NULL DEFAULT 0,
+              totalMinor      INT NOT NULL DEFAULT 0,
+              paidMinor       INT NOT NULL DEFAULT 0,
+              kitchenNote     VARCHAR(500) NOT NULL DEFAULT '',
+              cancelReason    VARCHAR(300) NOT NULL DEFAULT '',
+              acceptedAt      DATETIME NULL,
+              readyAt         DATETIME NULL,
+              servedAt        DATETIME NULL,
+              completedAt     DATETIME NULL,
+              cancelledAt     DATETIME NULL,
+              createdAt       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updatedAt       TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              UNIQUE KEY uq_resto_order_no (tenantId, orderNo),
+              UNIQUE KEY uq_resto_order_track (trackingToken),
+              KEY idx_resto_order_status (tenantId, status, createdAt),
+              KEY idx_resto_order_table (tenantId, tableId, status)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantOrder table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantOrderLine (
+              id             VARCHAR(64) PRIMARY KEY,
+              orderId        VARCHAR(64) NOT NULL,
+              tenantId       VARCHAR(255) NOT NULL,
+              itemId         VARCHAR(255) NULL,
+              name           VARCHAR(120) NOT NULL,
+              dietType       VARCHAR(16) NOT NULL DEFAULT 'veg',
+              unitMinor      INT NOT NULL,
+              quantity       INT NOT NULL,
+              note           VARCHAR(300) NOT NULL DEFAULT '',
+              lineTotalMinor INT NOT NULL,
+              KEY idx_resto_line_order (orderId)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantOrderLine table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantOrderPayment (
+              id          VARCHAR(64) PRIMARY KEY,
+              orderId     VARCHAR(64) NOT NULL,
+              tenantId    VARCHAR(255) NOT NULL,
+              method      VARCHAR(16) NOT NULL,
+              amountMinor INT NOT NULL,
+              reference   VARCHAR(80) NOT NULL DEFAULT '',
+              refunded    TINYINT(1) NOT NULL DEFAULT 0,
+              createdAt   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              KEY idx_resto_pay_order (orderId),
+              KEY idx_resto_pay_tenant (tenantId, createdAt)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantOrderPayment table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantStaffRequest (
+              id             VARCHAR(64) PRIMARY KEY,
+              tenantId       VARCHAR(255) NOT NULL,
+              locationId     VARCHAR(255) NULL,
+              tableId        VARCHAR(255) NOT NULL,
+              tableName      VARCHAR(40) NOT NULL DEFAULT '',
+              orderId        VARCHAR(64) NULL,
+              requestType    VARCHAR(16) NOT NULL,
+              note           VARCHAR(300) NOT NULL DEFAULT '',
+              status         VARCHAR(16) NOT NULL DEFAULT 'open',
+              createdAt      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              acknowledgedAt DATETIME NULL,
+              resolvedAt     DATETIME NULL,
+              KEY idx_resto_req_open (tenantId, status, createdAt),
+              KEY idx_resto_req_table (tenantId, tableId, requestType, status)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantStaffRequest table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantOrderFeedback (
+              id           VARCHAR(64) PRIMARY KEY,
+              orderId      VARCHAR(64) NOT NULL,
+              tenantId     VARCHAR(255) NOT NULL,
+              overall      TINYINT NOT NULL,
+              food         TINYINT NULL,
+              service      TINYINT NULL,
+              comment      VARCHAR(1000) NOT NULL DEFAULT '',
+              createdAt    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              UNIQUE KEY uq_resto_feedback_order (orderId),
+              KEY idx_resto_feedback_tenant (tenantId, createdAt)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantOrderFeedback table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantNotifyTemplate (
+              tenantId VARCHAR(255) NOT NULL,
+              event    VARCHAR(32) NOT NULL,
+              enabled  TINYINT(1) NOT NULL DEFAULT 1,
+              body     VARCHAR(1000) NOT NULL,
+              PRIMARY KEY (tenantId, event)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantNotifyTemplate table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantNotifyLog (
+              id        VARCHAR(64) PRIMARY KEY,
+              tenantId  VARCHAR(255) NOT NULL,
+              event     VARCHAR(32) NOT NULL,
+              recipient VARCHAR(20) NOT NULL,
+              status    VARCHAR(16) NOT NULL,
+              error     VARCHAR(300) NOT NULL DEFAULT '',
+              createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              KEY idx_resto_notify_log (tenantId, createdAt)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantNotifyLog table:", err.message);
+        }
+
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantFloorNotice (
+              id        VARCHAR(64) PRIMARY KEY,
+              tenantId  VARCHAR(255) NOT NULL,
+              title     VARCHAR(160) NOT NULL,
+              body      VARCHAR(300) NOT NULL DEFAULT '',
+              tab       VARCHAR(40) NOT NULL DEFAULT 'Live Orders',
+              createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              KEY idx_resto_notice (tenantId, createdAt)
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create RestaurantFloorNotice table:", err.message);
+        }
+
+        try {
+          const noticeCols: any[] = await conn.query("SHOW COLUMNS FROM RestaurantFloorNotice");
+          const noticeNames = noticeCols.map((c: any) => c.Field || c.field || "");
+          if (!noticeNames.includes("readAt")) {
+            await conn.query("ALTER TABLE RestaurantFloorNotice ADD COLUMN readAt DATETIME NULL");
+          }
+        } catch (err: any) {
+          console.error("[DB] ❌ Could not add RestaurantFloorNotice.readAt:", err.message);
+        }
+
+        try {
+          const floorCols: any[] = await conn.query("SHOW COLUMNS FROM RestaurantTable");
+          const floorNames = floorCols.map((c: any) => c.Field || c.field || "");
+          if (!floorNames.includes("qrToken")) {
+            await conn.query("ALTER TABLE RestaurantTable ADD COLUMN qrToken VARCHAR(64) NULL");
+          }
+          if (!floorNames.includes("floorStatus")) {
+            await conn.query(
+              "ALTER TABLE RestaurantTable ADD COLUMN floorStatus VARCHAR(16) NOT NULL DEFAULT 'available'",
+            );
+          }
+          const tokenIndex: any[] = await conn.query(
+            "SHOW INDEX FROM RestaurantTable WHERE Key_name = 'uq_resto_table_qr'",
+          );
+          if (!tokenIndex || tokenIndex.length === 0) {
+            await conn.query(
+              "ALTER TABLE RestaurantTable ADD UNIQUE KEY uq_resto_table_qr (qrToken)",
+            );
+          }
+        } catch (err: any) {
+          console.error("[DB] ❌ Could not extend RestaurantTable for QR orders:", err.message);
+        }
+
+        try {
+          const subRole: any[] = await conn.query("SHOW COLUMNS FROM SubUser LIKE 'role'");
+          const roleType = String(subRole?.[0]?.Type || subRole?.[0]?.type || "");
+          if (roleType && !roleType.includes("resto_manager")) {
+            await conn.query(
+              "ALTER TABLE SubUser MODIFY COLUMN role ENUM('reception','doctor','resto_manager','resto_waiter','resto_floor') NOT NULL DEFAULT 'reception'",
+            );
+          }
+        } catch (err: any) {
+          console.error("[DB] ❌ Could not extend SubUser roles for the floor team:", err.message);
+        }
+
+        try {
+          const catCols: any[] = await conn.query("SHOW COLUMNS FROM RestaurantMenuCategory");
+          const catNames = catCols.map((c: any) => c.Field || c.field || "");
+          if (!catNames.includes("description")) {
+            await conn.query(
+              "ALTER TABLE RestaurantMenuCategory ADD COLUMN description VARCHAR(300) NOT NULL DEFAULT ''",
+            );
+          }
+          if (!catNames.includes("showOnQr")) {
+            await conn.query(
+              "ALTER TABLE RestaurantMenuCategory ADD COLUMN showOnQr TINYINT(1) NOT NULL DEFAULT 1",
+            );
+          }
+          const catName = catCols.find((c: any) => (c.Field || c.field) === "name");
+          if (catName && String(catName.Type || catName.type || "").includes("varchar(40)")) {
+            await conn.query(
+              "ALTER TABLE RestaurantMenuCategory MODIFY COLUMN name VARCHAR(80) NOT NULL",
+            );
+          }
+        } catch (err: any) {
+          console.error("[DB] ❌ Could not extend RestaurantMenuCategory for the QR menu:", err.message);
+        }
+
+        try {
+          const itemCols: any[] = await conn.query("SHOW COLUMNS FROM RestaurantMenuItem");
+          const itemNames = itemCols.map((c: any) => c.Field || c.field || "");
+          const addItem = async (name: string, ddl: string) => {
+            if (!itemNames.includes(name)) await conn.query(ddl);
+          };
+          await addItem("dietType", "ALTER TABLE RestaurantMenuItem ADD COLUMN dietType VARCHAR(16) NOT NULL DEFAULT 'veg'");
+          await addItem("prepMinutes", "ALTER TABLE RestaurantMenuItem ADD COLUMN prepMinutes INT NULL");
+          await addItem("photoUrl", "ALTER TABLE RestaurantMenuItem ADD COLUMN photoUrl MEDIUMTEXT NULL");
+          await addItem("chefsPick", "ALTER TABLE RestaurantMenuItem ADD COLUMN chefsPick TINYINT(1) NOT NULL DEFAULT 0");
+          const itemName = itemCols.find((c: any) => (c.Field || c.field) === "name");
+          if (itemName && String(itemName.Type || itemName.type || "").includes("varchar(80)")) {
+            await conn.query("ALTER TABLE RestaurantMenuItem MODIFY COLUMN name VARCHAR(120) NOT NULL");
+          }
+          const itemDesc = itemCols.find((c: any) => (c.Field || c.field) === "description");
+          if (itemDesc && String(itemDesc.Type || itemDesc.type || "").includes("varchar(300)")) {
+            await conn.query(
+              "ALTER TABLE RestaurantMenuItem MODIFY COLUMN description VARCHAR(1000) NOT NULL DEFAULT ''",
+            );
+          }
+          const itemCat = itemCols.find((c: any) => (c.Field || c.field) === "categoryId");
+          if (itemCat && String(itemCat.Null || itemCat.null || "").toUpperCase() === "NO") {
+            await conn.query(
+              "ALTER TABLE RestaurantMenuItem MODIFY COLUMN categoryId VARCHAR(255) NULL",
+            );
+          }
+        } catch (err: any) {
+          console.error("[DB] ❌ Could not extend RestaurantMenuItem for the QR menu:", err.message);
         }
 
         // Existing tables receive nullable compatibility columns without

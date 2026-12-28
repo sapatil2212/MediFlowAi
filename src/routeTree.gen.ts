@@ -30,6 +30,7 @@ import { Route as ContactRouteImport } from './routes/contact'
 import { Route as AboutRouteImport } from './routes/about'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ReviewTokenRouteImport } from './routes/review.$token'
+import { Route as DineTokenRouteImport } from './routes/dine.$token'
 import { Route as DashboardsRestaurantRouteImport } from './routes/dashboards/restaurant'
 import { Route as DashboardsProfessionalRouteImport } from './routes/dashboards/professional'
 import { Route as DashboardsMedicalRouteImport } from './routes/dashboards/medical'
@@ -40,6 +41,7 @@ import { Route as ConsultTokenRouteImport } from './routes/consult.$token'
 import { Route as BookTenantIdRouteImport } from './routes/book.$tenantId'
 import { Route as AdminLoginRouteImport } from './routes/admin.login'
 import { Route as AdminDashboardRouteImport } from './routes/admin.dashboard'
+import { Route as DineOrderTokenRouteImport } from './routes/dine.order.$token'
 
 const UnlockRoute = UnlockRouteImport.update({
   id: '/unlock',
@@ -146,6 +148,11 @@ const ReviewTokenRoute = ReviewTokenRouteImport.update({
   path: '/review/$token',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DineTokenRoute = DineTokenRouteImport.update({
+  id: '/dine/$token',
+  path: '/dine/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DashboardsRestaurantRoute = DashboardsRestaurantRouteImport.update({
   id: '/dashboards/restaurant',
   path: '/dashboards/restaurant',
@@ -196,6 +203,11 @@ const AdminDashboardRoute = AdminDashboardRouteImport.update({
   path: '/admin/dashboard',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DineOrderTokenRoute = DineOrderTokenRouteImport.update({
+  id: '/dine/order/$token',
+  path: '/dine/order/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -228,7 +240,9 @@ export interface FileRoutesByFullPath {
   '/dashboards/medical': typeof DashboardsMedicalRoute
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
+  '/dine/$token': typeof DineTokenRoute
   '/review/$token': typeof ReviewTokenRoute
+  '/dine/order/$token': typeof DineOrderTokenRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -261,7 +275,9 @@ export interface FileRoutesByTo {
   '/dashboards/medical': typeof DashboardsMedicalRoute
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
+  '/dine/$token': typeof DineTokenRoute
   '/review/$token': typeof ReviewTokenRoute
+  '/dine/order/$token': typeof DineOrderTokenRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -295,7 +311,9 @@ export interface FileRoutesById {
   '/dashboards/medical': typeof DashboardsMedicalRoute
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
+  '/dine/$token': typeof DineTokenRoute
   '/review/$token': typeof ReviewTokenRoute
+  '/dine/order/$token': typeof DineOrderTokenRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -330,7 +348,9 @@ export interface FileRouteTypes {
     | '/dashboards/medical'
     | '/dashboards/professional'
     | '/dashboards/restaurant'
+    | '/dine/$token'
     | '/review/$token'
+    | '/dine/order/$token'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -363,7 +383,9 @@ export interface FileRouteTypes {
     | '/dashboards/medical'
     | '/dashboards/professional'
     | '/dashboards/restaurant'
+    | '/dine/$token'
     | '/review/$token'
+    | '/dine/order/$token'
   id:
     | '__root__'
     | '/'
@@ -396,7 +418,9 @@ export interface FileRouteTypes {
     | '/dashboards/medical'
     | '/dashboards/professional'
     | '/dashboards/restaurant'
+    | '/dine/$token'
     | '/review/$token'
+    | '/dine/order/$token'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -430,7 +454,9 @@ export interface RootRouteChildren {
   DashboardsMedicalRoute: typeof DashboardsMedicalRoute
   DashboardsProfessionalRoute: typeof DashboardsProfessionalRoute
   DashboardsRestaurantRoute: typeof DashboardsRestaurantRoute
+  DineTokenRoute: typeof DineTokenRoute
   ReviewTokenRoute: typeof ReviewTokenRoute
+  DineOrderTokenRoute: typeof DineOrderTokenRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -582,6 +608,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ReviewTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dine/$token': {
+      id: '/dine/$token'
+      path: '/dine/$token'
+      fullPath: '/dine/$token'
+      preLoaderRoute: typeof DineTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dashboards/restaurant': {
       id: '/dashboards/restaurant'
       path: '/dashboards/restaurant'
@@ -652,6 +685,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminDashboardRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/dine/order/$token': {
+      id: '/dine/order/$token'
+      path: '/dine/order/$token'
+      fullPath: '/dine/order/$token'
+      preLoaderRoute: typeof DineOrderTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -686,7 +726,9 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardsMedicalRoute: DashboardsMedicalRoute,
   DashboardsProfessionalRoute: DashboardsProfessionalRoute,
   DashboardsRestaurantRoute: DashboardsRestaurantRoute,
+  DineTokenRoute: DineTokenRoute,
   ReviewTokenRoute: ReviewTokenRoute,
+  DineOrderTokenRoute: DineOrderTokenRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
