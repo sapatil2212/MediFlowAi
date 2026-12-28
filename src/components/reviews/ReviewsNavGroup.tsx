@@ -1,6 +1,6 @@
 // The "Reviews" group in a dashboard sidebar. It expands automatically while
 // the Reviews tab is open, and the user can still collapse it.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronDown, Star } from "lucide-react";
 import {
   REVIEW_SECTIONS,
@@ -20,9 +20,19 @@ export function ReviewsNavGroup({
 }) {
   const section = useReviewSection();
   const [open, setOpen] = useState(active);
+  const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (active) setOpen(true);
   }, [active]);
+  // The group sits at the bottom of the sidebar; bring its options into view
+  // inside the scrolling sidebar when it opens.
+  useEffect(() => {
+    if (!open) return;
+    const frame = requestAnimationFrame(() =>
+      listRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }),
+    );
+    return () => cancelAnimationFrame(frame);
+  }, [open]);
 
   const go = (s: ReviewSection) => {
     setReviewSection(s);
@@ -53,7 +63,7 @@ export function ReviewsNavGroup({
         <ChevronDown className={`h-3.5 w-3.5 transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
       {open && (
-        <div className="mt-1 ml-6 space-y-0.5 border-l border-zinc-200 pl-2">
+        <div ref={listRef} className="mt-1 ml-6 space-y-0.5 border-l border-zinc-200 pl-2">
           {REVIEW_SECTIONS.map((s) => {
             const on = active && section === s.id;
             return (
