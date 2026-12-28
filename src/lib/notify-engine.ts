@@ -521,6 +521,22 @@ export function dispatchSoon(eventId: string | null | undefined): void {
   })().catch(() => {});
 }
 
+/**
+ * Puts a queue-link event that never reached WhatsApp back in the queue.
+ * A delivered message is left alone. Returns true when a send was re-armed.
+ */
+export async function requeueUndelivered(eventId: string): Promise<boolean> {
+  try {
+    const d = await deps();
+    const ev = await d.repo.getEvent(eventId);
+    if (!ev || ev.providerMessageId) return false;
+    if (!["blocked", "dead", "failed", "expired", "ambiguous"].includes(ev.status)) return false;
+    return await d.repo.requeue(ev.id, d.now(), ev.tenantId);
+  } catch {
+    return false;
+  }
+}
+
 /** Hold applied to confirmations whose final values are set after commit. */
 export const POST_COMMIT_HOLD_MS = 30_000;
 

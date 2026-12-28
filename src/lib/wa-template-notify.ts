@@ -212,15 +212,18 @@ async function buildPlan(
     else bodyParams.push(param);
   }
 
-  // URL-button suffix (video join-link kinds). The static prefix is the join
-  // origin + /consult/; the suffix var is the base64url token from ctx.joinLink.
+  // URL-button suffix. Video templates map the button to the consult token.
+  // The live-queue template maps it to the patient's queue key. A missing
+  // suffix fails closed so Meta never receives a button with a blank URL.
   const urlButtons: Array<{ index: number; suffix: string }> = [];
-  (draft.buttons as any[]).forEach((b, idx) => {
-    if (b?.type === "URL" && typeof b.url === "string" && /\{\{\s*[a-z0-9_]+\s*\}\}/i.test(b.url)) {
-      const suffix = extractJoinToken(ctx.joinLink);
-      if (suffix) urlButtons.push({ index: idx, suffix });
-    }
-  });
+  const buttons = (draft.buttons ?? []) as Array<{ type?: string; url?: string }>;
+  for (let idx = 0; idx < buttons.length; idx += 1) {
+    const button = buttons[idx];
+    if (button?.type !== "URL" || typeof button.url !== "string") continue;
+    if (!/\{\{\s*[a-z0-9_]+\s*\}\}/i.test(button.url)) continue;
+    const suffix = await urlButtonSuffix(button.url, idx, mappings, ctx);
+    if (suffix) urlButtons.push({ index: idx, suffix });
+  }
   // A URL button that needs a suffix but has no token fails closed.
   const dynamicUrlButtons = (draft.buttons as any[]).filter(
     (b) =>
@@ -252,4 +255,31 @@ function extractJoinToken(joinLink: string | null | undefined): string | null {
   if (!joinLink) return null;
   const m = /\/consult\/([A-Za-z0-9_-]+)/.exec(joinLink);
   return m ? m[1] : null;
+}
+
+/**
+ * The value Meta appends to a dynamic URL button. Uses the placeholder's
+ * mapped field (`queueKey` or `joinToken`). Falls back by URL shape so an
+ * approved template still sends when the button mapping was not stored.
+ */
+async function urlButtonSuffix(
+  url: string,
+  index: number,
+  mappings: Record<string, CatalogueField>,
+  ctx: AptNotifyContext,
+): Promise<string | null> {
+  const field = mappings[`button.${index}.1`];
+  let value = field ? await resolveField(field, ctx) : null;
+  if (!value && /\/consult\//i.test(url)) value = extractJoinToken(ctx.joinLink);
+  if (!value && /\/queue\/my\//i.test(url)) value = await resolveField("queueKey", ctx);
+  if (!value) return null;
+  const staticPrefix = url.split(/\{\{/)[0];
+  if (staticPrefix && value.startsWith(staticPrefix)) value = value.slice(staticPrefix.length);
+  else if (value.includes("://")) {
+    const slash = value.lastIndexOf("/");
+    if (slash >= 0) value = value.slice(slash + 1);
+  }
+  value = value.trim();
+  if (!value || /[\s/?#]/.test(value)) return null;
+  return value;
 }

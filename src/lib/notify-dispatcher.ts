@@ -579,7 +579,8 @@ export async function processEvent(
       const waitingOnMeta =
         resolution.reason === "template_not_approved" ||
         resolution.reason === "template_missing" ||
-        resolution.reason === "mapping_missing";
+        resolution.reason === "mapping_missing" ||
+        resolution.reason === "variables_unresolved";
       if (
         ev.notifyKind === "queueLink" &&
         waitingOnMeta &&

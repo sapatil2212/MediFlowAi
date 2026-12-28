@@ -129,6 +129,46 @@ async function seedPublishedBookedMapping() {
   return tpl;
 }
 
+async function seedApprovedUrlMapping(input: {
+  kind: "queueLink" | "videoLinkIssued";
+  name: string;
+  url: string;
+  buttonField: "queueKey" | "joinToken";
+  bodyFields: Record<string, string>;
+  bodyText: string;
+}) {
+  const tpl = await repo.createDraft({
+    name: input.name,
+    language: "en_US",
+    category: "UTILITY",
+    parameterFormat: "POSITIONAL",
+    headerType: "NONE",
+    bodyText: input.bodyText,
+    buttons: [{ type: "URL", text: "Open", url: input.url }],
+    variableMappings: {
+      ...input.bodyFields,
+      "button.0.1": input.buttonField,
+    },
+    sampleValues: {},
+    actorId: "admin1",
+  });
+  await repo.applyMetaState(tpl.id, {
+    metaStatus: "APPROVED",
+    metaCategory: "UTILITY",
+    metaTemplateId: `${input.name}-meta`,
+    messagingAccountId: "222",
+    localState: "SUBMITTED",
+  });
+  await repo.upsertMapping({
+    notifyKind: input.kind,
+    templateId: tpl.id,
+    language: "en_US",
+    actorId: "admin1",
+  });
+  await repo.setMappingEnabled(input.kind, true, { version: "v1", actorId: "admin1" });
+  return tpl;
+}
+
 beforeEach(() => {
   repo = createInMemoryTemplateRepo();
   __setTemplateRepoForTests(repo);
@@ -201,6 +241,52 @@ describe("resolveTemplatePlan — gates", () => {
     invalidateMappingCache();
 
     expect(await resolveTemplatePlan("booked", { ...CTX, tokenNo: null })).toBeNull();
+  });
+
+  it("puts the live-queue key on the approved template button, not a video join token", async () => {
+    await seedApprovedUrlMapping({
+      kind: "queueLink",
+      name: "clinic_live_queue",
+      url: "https://bookmytime.tech/queue/my/{{1}}",
+      buttonField: "queueKey",
+      bodyText: "Hello {{1}}, queue {{2}}.",
+      bodyFields: { "body.1": "name", "body.2": "tokenNo" },
+    });
+    invalidateMappingCache();
+    const queueKey = "appt-9.AbCdEfGh1234567890abcd";
+    const plan = await resolveTemplatePlan("queueLink", { ...CTX, queueKey, joinLink: null });
+    expect(plan?.urlButtons).toEqual([{ index: 0, suffix: queueKey }]);
+    expect(plan?.bodyParams.map((param) => param.text)).toEqual(["Asha Patel", "7"]);
+  });
+
+  it("still puts the consult token on a video join button", async () => {
+    await seedApprovedUrlMapping({
+      kind: "videoLinkIssued",
+      name: "clinic_video_consultation_link",
+      url: "https://bookmytime.tech/consult/{{1}}",
+      buttonField: "joinToken",
+      bodyText: "Hello {{1}}.",
+      bodyFields: { "body.1": "name" },
+    });
+    invalidateMappingCache();
+    const plan = await resolveTemplatePlan("videoLinkIssued", {
+      ...CTX,
+      joinLink: "https://bookmytime.tech/consult/AbCdEf123456",
+    });
+    expect(plan?.urlButtons).toEqual([{ index: 0, suffix: "AbCdEf123456" }]);
+  });
+
+  it("does not send a live-queue button when the queue key is missing", async () => {
+    await seedApprovedUrlMapping({
+      kind: "queueLink",
+      name: "clinic_live_queue_missing",
+      url: "https://bookmytime.tech/queue/my/{{1}}",
+      buttonField: "queueKey",
+      bodyText: "Hello {{1}}.",
+      bodyFields: { "body.1": "name" },
+    });
+    invalidateMappingCache();
+    expect(await resolveTemplatePlan("queueLink", { ...CTX, queueKey: null })).toBeNull();
   });
 
   it("returns null when Cloud is unavailable", async () => {

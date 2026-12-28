@@ -260,12 +260,17 @@ export async function emitLiveQueueLink(tenantId: string, appointmentId: string)
       source: "booking",
       skipReminders: true,
     });
-    if (result.ok && result.inserted) {
-      await execute(
-        "UPDATE Appointment SET queueLinkSent = 1 WHERE id COLLATE utf8mb4_unicode_ci = ? AND tenantId COLLATE utf8mb4_unicode_ci = ?",
-        [appointmentId, tenantId],
-      );
-      dispatchSoon(result.eventId);
+    if (result.ok && result.eventId) {
+      if (result.inserted) {
+        await execute(
+          "UPDATE Appointment SET queueLinkSent = 1 WHERE id COLLATE utf8mb4_unicode_ci = ? AND tenantId COLLATE utf8mb4_unicode_ci = ?",
+          [appointmentId, tenantId],
+        );
+        dispatchSoon(result.eventId);
+      } else {
+        const { requeueUndelivered } = await import("./notify-engine");
+        if (await requeueUndelivered(result.eventId)) dispatchSoon(result.eventId);
+      }
     }
   } catch (err) {
     console.error("[Live queue] link event failed", (err as Error).message);
@@ -1831,8 +1836,7 @@ async function sendDueQueueLinks(tenantId: string): Promise<void> {
        FROM Appointment a
        LEFT JOIN QueueVisit v ON v.appointmentId COLLATE utf8mb4_unicode_ci = a.id COLLATE utf8mb4_unicode_ci
       WHERE a.tenantId COLLATE utf8mb4_unicode_ci = ? AND a.status IN ('Pending', 'Confirmed')
-        AND a.createdAt >= DATE_SUB(NOW(), INTERVAL 48 HOUR)
-        AND (a.queueLinkSent IS NULL OR a.queueLinkSent = 0)`,
+        AND a.createdAt >= DATE_SUB(NOW(), INTERVAL 48 HOUR)`,
     [tenantId],
   );
   for (const row of rows) {
@@ -1851,6 +1855,13 @@ async function sendDueQueueLinks(tenantId: string): Promise<void> {
         confirmation = false;
       }
       const bookedAtMs = Date.parse(String(row.createdAt).replace(" ", "T"));
+      if (Number(row.queueLinkSent) === 1) {
+        // The flag is set when the event is recorded, not when WhatsApp accepts
+        // it. A blocked event (for example the button URL could not be filled)
+        // is re-armed here once the template can send.
+        await emitLiveQueueLink(tenantId, String(row.id));
+        continue;
+      }
       const due = queueLinkDue({
         status: "scheduled",
         consultationStarted: row.visitStatus === "in_progress" || row.visitStatus === "completed",
