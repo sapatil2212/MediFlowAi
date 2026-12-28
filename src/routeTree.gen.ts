@@ -30,6 +30,7 @@ import { Route as ContactRouteImport } from './routes/contact'
 import { Route as AboutRouteImport } from './routes/about'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ReviewTokenRouteImport } from './routes/review.$token'
+import { Route as QueueKeyRouteImport } from './routes/queue.$key'
 import { Route as DineTokenRouteImport } from './routes/dine.$token'
 import { Route as DashboardsRestaurantRouteImport } from './routes/dashboards/restaurant'
 import { Route as DashboardsProfessionalRouteImport } from './routes/dashboards/professional'
@@ -41,6 +42,8 @@ import { Route as ConsultTokenRouteImport } from './routes/consult.$token'
 import { Route as BookTenantIdRouteImport } from './routes/book.$tenantId'
 import { Route as AdminLoginRouteImport } from './routes/admin.login'
 import { Route as AdminDashboardRouteImport } from './routes/admin.dashboard'
+import { Route as ClinicSlugWaitingRoomRouteImport } from './routes/$clinicSlug.waiting-room'
+import { Route as QueueMyKeyRouteImport } from './routes/queue.my.$key'
 import { Route as DineOrderTokenRouteImport } from './routes/dine.order.$token'
 
 const UnlockRoute = UnlockRouteImport.update({
@@ -148,6 +151,11 @@ const ReviewTokenRoute = ReviewTokenRouteImport.update({
   path: '/review/$token',
   getParentRoute: () => rootRouteImport,
 } as any)
+const QueueKeyRoute = QueueKeyRouteImport.update({
+  id: '/queue/$key',
+  path: '/queue/$key',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DineTokenRoute = DineTokenRouteImport.update({
   id: '/dine/$token',
   path: '/dine/$token',
@@ -203,6 +211,16 @@ const AdminDashboardRoute = AdminDashboardRouteImport.update({
   path: '/admin/dashboard',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ClinicSlugWaitingRoomRoute = ClinicSlugWaitingRoomRouteImport.update({
+  id: '/$clinicSlug/waiting-room',
+  path: '/$clinicSlug/waiting-room',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const QueueMyKeyRoute = QueueMyKeyRouteImport.update({
+  id: '/queue/my/$key',
+  path: '/queue/my/$key',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DineOrderTokenRoute = DineOrderTokenRouteImport.update({
   id: '/dine/order/$token',
   path: '/dine/order/$token',
@@ -230,6 +248,7 @@ export interface FileRoutesByFullPath {
   '/solutions': typeof SolutionsRoute
   '/terms': typeof TermsRoute
   '/unlock': typeof UnlockRoute
+  '/$clinicSlug/waiting-room': typeof ClinicSlugWaitingRoomRoute
   '/admin/dashboard': typeof AdminDashboardRoute
   '/admin/login': typeof AdminLoginRoute
   '/book/$tenantId': typeof BookTenantIdRoute
@@ -241,8 +260,10 @@ export interface FileRoutesByFullPath {
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
   '/dine/$token': typeof DineTokenRoute
+  '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
+  '/queue/my/$key': typeof QueueMyKeyRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -265,6 +286,7 @@ export interface FileRoutesByTo {
   '/solutions': typeof SolutionsRoute
   '/terms': typeof TermsRoute
   '/unlock': typeof UnlockRoute
+  '/$clinicSlug/waiting-room': typeof ClinicSlugWaitingRoomRoute
   '/admin/dashboard': typeof AdminDashboardRoute
   '/admin/login': typeof AdminLoginRoute
   '/book/$tenantId': typeof BookTenantIdRoute
@@ -276,8 +298,10 @@ export interface FileRoutesByTo {
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
   '/dine/$token': typeof DineTokenRoute
+  '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
+  '/queue/my/$key': typeof QueueMyKeyRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -301,6 +325,7 @@ export interface FileRoutesById {
   '/solutions': typeof SolutionsRoute
   '/terms': typeof TermsRoute
   '/unlock': typeof UnlockRoute
+  '/$clinicSlug/waiting-room': typeof ClinicSlugWaitingRoomRoute
   '/admin/dashboard': typeof AdminDashboardRoute
   '/admin/login': typeof AdminLoginRoute
   '/book/$tenantId': typeof BookTenantIdRoute
@@ -312,8 +337,10 @@ export interface FileRoutesById {
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
   '/dine/$token': typeof DineTokenRoute
+  '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
+  '/queue/my/$key': typeof QueueMyKeyRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -338,6 +365,7 @@ export interface FileRouteTypes {
     | '/solutions'
     | '/terms'
     | '/unlock'
+    | '/$clinicSlug/waiting-room'
     | '/admin/dashboard'
     | '/admin/login'
     | '/book/$tenantId'
@@ -349,8 +377,10 @@ export interface FileRouteTypes {
     | '/dashboards/professional'
     | '/dashboards/restaurant'
     | '/dine/$token'
+    | '/queue/$key'
     | '/review/$token'
     | '/dine/order/$token'
+    | '/queue/my/$key'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -373,6 +403,7 @@ export interface FileRouteTypes {
     | '/solutions'
     | '/terms'
     | '/unlock'
+    | '/$clinicSlug/waiting-room'
     | '/admin/dashboard'
     | '/admin/login'
     | '/book/$tenantId'
@@ -384,8 +415,10 @@ export interface FileRouteTypes {
     | '/dashboards/professional'
     | '/dashboards/restaurant'
     | '/dine/$token'
+    | '/queue/$key'
     | '/review/$token'
     | '/dine/order/$token'
+    | '/queue/my/$key'
   id:
     | '__root__'
     | '/'
@@ -408,6 +441,7 @@ export interface FileRouteTypes {
     | '/solutions'
     | '/terms'
     | '/unlock'
+    | '/$clinicSlug/waiting-room'
     | '/admin/dashboard'
     | '/admin/login'
     | '/book/$tenantId'
@@ -419,8 +453,10 @@ export interface FileRouteTypes {
     | '/dashboards/professional'
     | '/dashboards/restaurant'
     | '/dine/$token'
+    | '/queue/$key'
     | '/review/$token'
     | '/dine/order/$token'
+    | '/queue/my/$key'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -444,6 +480,7 @@ export interface RootRouteChildren {
   SolutionsRoute: typeof SolutionsRoute
   TermsRoute: typeof TermsRoute
   UnlockRoute: typeof UnlockRoute
+  ClinicSlugWaitingRoomRoute: typeof ClinicSlugWaitingRoomRoute
   AdminDashboardRoute: typeof AdminDashboardRoute
   AdminLoginRoute: typeof AdminLoginRoute
   BookTenantIdRoute: typeof BookTenantIdRoute
@@ -455,8 +492,10 @@ export interface RootRouteChildren {
   DashboardsProfessionalRoute: typeof DashboardsProfessionalRoute
   DashboardsRestaurantRoute: typeof DashboardsRestaurantRoute
   DineTokenRoute: typeof DineTokenRoute
+  QueueKeyRoute: typeof QueueKeyRoute
   ReviewTokenRoute: typeof ReviewTokenRoute
   DineOrderTokenRoute: typeof DineOrderTokenRoute
+  QueueMyKeyRoute: typeof QueueMyKeyRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -608,6 +647,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ReviewTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/queue/$key': {
+      id: '/queue/$key'
+      path: '/queue/$key'
+      fullPath: '/queue/$key'
+      preLoaderRoute: typeof QueueKeyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dine/$token': {
       id: '/dine/$token'
       path: '/dine/$token'
@@ -685,6 +731,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminDashboardRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/$clinicSlug/waiting-room': {
+      id: '/$clinicSlug/waiting-room'
+      path: '/$clinicSlug/waiting-room'
+      fullPath: '/$clinicSlug/waiting-room'
+      preLoaderRoute: typeof ClinicSlugWaitingRoomRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/queue/my/$key': {
+      id: '/queue/my/$key'
+      path: '/queue/my/$key'
+      fullPath: '/queue/my/$key'
+      preLoaderRoute: typeof QueueMyKeyRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dine/order/$token': {
       id: '/dine/order/$token'
       path: '/dine/order/$token'
@@ -716,6 +776,7 @@ const rootRouteChildren: RootRouteChildren = {
   SolutionsRoute: SolutionsRoute,
   TermsRoute: TermsRoute,
   UnlockRoute: UnlockRoute,
+  ClinicSlugWaitingRoomRoute: ClinicSlugWaitingRoomRoute,
   AdminDashboardRoute: AdminDashboardRoute,
   AdminLoginRoute: AdminLoginRoute,
   BookTenantIdRoute: BookTenantIdRoute,
@@ -727,8 +788,10 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardsProfessionalRoute: DashboardsProfessionalRoute,
   DashboardsRestaurantRoute: DashboardsRestaurantRoute,
   DineTokenRoute: DineTokenRoute,
+  QueueKeyRoute: QueueKeyRoute,
   ReviewTokenRoute: ReviewTokenRoute,
   DineOrderTokenRoute: DineOrderTokenRoute,
+  QueueMyKeyRoute: QueueMyKeyRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

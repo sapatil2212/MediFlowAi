@@ -77,6 +77,12 @@ vi.mock("./token.server", () => ({
   renumberDailyTokens: renumberDailyTokensMock,
 }));
 
+// The live-queue link is sent fire-and-forget after booking; keep it out of
+// these outbox assertions.
+vi.mock("./live-queue.server", () => ({
+  emitLiveQueueLink: vi.fn(async () => undefined),
+}));
+
 vi.mock("./video-consultation", () => ({
   normalizeConsultationMode: () => ({ ok: true, mode: "in_person" }),
 }));

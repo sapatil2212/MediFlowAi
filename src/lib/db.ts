@@ -547,6 +547,66 @@ if (typeof window === "undefined") {
           console.error("[DB] ❌ Failed to create DoctorLeave table:", err.message);
         }
 
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS QueueVisit (
+              appointmentId VARCHAR(255) PRIMARY KEY,
+              tenantId VARCHAR(255) NOT NULL,
+              status VARCHAR(32) NOT NULL,
+              startedAt DATETIME(3) NULL,
+              completedAt DATETIME(3) NULL,
+              durationMin INT NULL,
+              completedBy VARCHAR(255) NULL,
+              updatedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              KEY idx_qv_tenant (tenantId, status)
+            )
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create QueueVisit table:", err.message);
+        }
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS QueueMessageClaim (
+              idempotencyKey VARCHAR(191) PRIMARY KEY,
+              tenantId VARCHAR(255) NOT NULL,
+              appointmentId VARCHAR(255) NOT NULL,
+              outcome VARCHAR(32) NOT NULL DEFAULT 'pending',
+              createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create QueueMessageClaim table:", err.message);
+        }
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS QueueDisplay (
+              tenantId VARCHAR(255) PRIMARY KEY,
+              version INT NOT NULL DEFAULT 0,
+              missedMessage TINYINT(1) NOT NULL DEFAULT 1,
+              updatedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            )
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create QueueDisplay table:", err.message);
+        }
+        try {
+          await conn.query("ALTER TABLE QueueDisplay ADD COLUMN linkSecret VARCHAR(128) NULL");
+        } catch {
+          /* column already exists */
+        }
+        try {
+          await conn.query("ALTER TABLE QueueDisplay ADD COLUMN waitingSlug VARCHAR(64) NULL");
+        } catch {
+          /* column already exists */
+        }
+        try {
+          await conn.query(
+            "ALTER TABLE QueueDisplay ADD UNIQUE KEY uq_queue_waiting_slug (waitingSlug)",
+          );
+        } catch {
+          /* index already exists */
+        }
+
         // Check and add columns to Appointment
         try {
           const apptCols: any[] = await conn.query("SHOW COLUMNS FROM Appointment");
@@ -618,6 +678,24 @@ if (typeof window === "undefined") {
           }
           if (!colNames.includes("tokenChangedAt")) {
             await conn.query("ALTER TABLE Appointment ADD COLUMN tokenChangedAt DATETIME(3) NULL");
+          }
+          if (!colNames.includes("queueLinkSent")) {
+            await conn.query(
+              "ALTER TABLE Appointment ADD COLUMN queueLinkSent TINYINT(1) NOT NULL DEFAULT 0",
+            );
+          }
+          if (!colNames.includes("queueNoShowTold")) {
+            await conn.query(
+              "ALTER TABLE Appointment ADD COLUMN queueNoShowTold TINYINT(1) NOT NULL DEFAULT 0",
+            );
+          }
+          if (!colNames.includes("queueThanksSent")) {
+            await conn.query(
+              "ALTER TABLE Appointment ADD COLUMN queueThanksSent TINYINT(1) NOT NULL DEFAULT 0",
+            );
+          }
+          if (!colNames.includes("updatedAt")) {
+            await conn.query("ALTER TABLE Appointment ADD COLUMN updatedAt DATETIME(3) NULL");
           }
           // Delivery channel of the consultation (in_person | video). This is a
           // separate axis from appointmentType, which holds the clinical category

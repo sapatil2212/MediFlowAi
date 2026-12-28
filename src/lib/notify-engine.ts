@@ -122,6 +122,8 @@ export function kindForEvent(
       return "restaurantTableChanged";
     case "queue.updated":
       return "tokenUpdated";
+    case "queue.link":
+      return category === "clinic" ? "queueLink" : null;
     case "video.link_issued":
       return payload?.reissued === true ? "videoLinkReissued" : "videoLinkIssued";
     case "booking.reminder_due":
@@ -196,6 +198,8 @@ async function eventKeyFor(
       return `${base}:${booking.tableName ?? "?"}`;
     case "queue.updated":
       return `${base}:${booking.wallClock.slice(0, 10)}:${booking.tokenNo ?? "?"}`;
+    case "queue.link":
+      return base;
     case "video.link_issued":
       return `${base}:${input.dedupeKey ?? d.now()}`;
     case "prescription.issued":

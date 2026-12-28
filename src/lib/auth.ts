@@ -1301,6 +1301,10 @@ export const createAppointmentServerFn = createServerFn({ method: "POST" })
       const { dispatchSoon } = await import("./notify-engine");
       dispatchSoon(notifyEventId);
     }
+    if (typeof window === "undefined") {
+      const { emitLiveQueueLink } = await import("./live-queue.server");
+      void emitLiveQueueLink(data.tenantId, id);
+    }
 
     // Create the video room + join link when booked as a video consultation (Req 3.3).
     let joinLink: string | null = null;
@@ -1572,6 +1576,10 @@ export const createSubLocationBookingServerFn = createServerFn({ method: "POST" 
     if (typeof window === "undefined" && notifyEventId) {
       const { dispatchSoon } = await import("./notify-engine");
       dispatchSoon(notifyEventId);
+    }
+    if (typeof window === "undefined" && user.tenantId) {
+      const { emitLiveQueueLink } = await import("./live-queue.server");
+      void emitLiveQueueLink(String(user.tenantId), id);
     }
 
     return { success: true, id, tokenNo };
@@ -2232,6 +2240,9 @@ export const saveClinicHoursServerFn = createServerFn({ method: "POST" })
         ],
       );
     }
+    void import("./live-queue.server")
+      .then((mod) => mod.kickQueueSync(String(user.tenantId), null))
+      .catch(() => undefined);
     return { success: true };
   });
 
@@ -2784,6 +2795,9 @@ export const saveDoctorScheduleServerFn = createServerFn({ method: "POST" })
           );
         }
       });
+      void import("./live-queue.server")
+        .then((mod) => mod.kickQueueSync(String(user.tenantId), String(data.doctorId)))
+        .catch(() => undefined);
       return { success: true };
     }
 
@@ -2807,6 +2821,9 @@ export const saveDoctorScheduleServerFn = createServerFn({ method: "POST" })
         );
       }
     });
+    void import("./live-queue.server")
+      .then((mod) => mod.kickQueueSync(String(user.tenantId), String(data.doctorId)))
+      .catch(() => undefined);
     return { success: true };
   });
 
@@ -2865,6 +2882,9 @@ export const addDoctorLeaveServerFn = createServerFn({ method: "POST" })
         data.isHoliday ? 1 : 0,
       ],
     );
+    void import("./live-queue.server")
+      .then((mod) => mod.kickQueueSync(String(user.tenantId), String(data.doctorId)))
+      .catch(() => undefined);
     return { success: true };
   });
 
@@ -2904,6 +2924,9 @@ export const addDoctorLeavesBulkServerFn = createServerFn({ method: "POST" })
       );
       count++;
     }
+    void import("./live-queue.server")
+      .then((mod) => mod.kickQueueSync(String(user.tenantId), String(data.doctorId)))
+      .catch(() => undefined);
     return { success: true, count };
   });
 
@@ -2925,6 +2948,9 @@ export const deleteDoctorLeaveServerFn = createServerFn({ method: "POST" })
              (SELECT id COLLATE utf8mb4_unicode_ci FROM Doctor WHERE tenantId = ?)`,
       [id, user.tenantId],
     );
+    void import("./live-queue.server")
+      .then((mod) => mod.kickQueueSync(String(user.tenantId), null))
+      .catch(() => undefined);
     return { success: true };
   });
 
@@ -2948,6 +2974,9 @@ export const deleteDoctorLeavesBulkServerFn = createServerFn({ method: "POST" })
       [...ids, user.tenantId],
     );
     const affected = Number(res?.affectedRows ?? ids.length);
+    void import("./live-queue.server")
+      .then((mod) => mod.kickQueueSync(String(user.tenantId), null))
+      .catch(() => undefined);
     return { success: true, count: affected };
   });
 

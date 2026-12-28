@@ -932,6 +932,9 @@ export async function startCustomAmountSubscription(params: {
 
   const expiry = new Date();
   expiry.setFullYear(expiry.getFullYear() + 5);
+  // Refundable ₹1 authorization (cashfree.ts default) + first plan charge at
+  // the earliest date Cashfree allows. The plan amount must not be used as the
+  // authorization amount: Cashfree refunds the authorization automatically.
   const tomorrow = new Date();
   tomorrow.setDate(tomorrow.getDate() + 1);
 
@@ -942,7 +945,6 @@ export async function startCustomAmountSubscription(params: {
     customer: { name: params.name, email: params.email, phone: params.phone || "9999999999" },
     returnUrl,
     expiryTimeIso: expiry.toISOString(),
-    authorizationAmount: params.amount,
     note: `Custom AutoPay`,
     firstChargeTimeIso: tomorrow.toISOString(),
   });

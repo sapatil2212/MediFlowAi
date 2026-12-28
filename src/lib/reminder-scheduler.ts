@@ -41,6 +41,13 @@ async function runReminderCycle(): Promise<void> {
   globalForScheduler.reminderSchedulerRunning = true;
 
   try {
+    try {
+      const { sweepLiveQueue } = await import("./live-queue.server");
+      await sweepLiveQueue();
+    } catch (queueErr: any) {
+      console.error("[Reminder Scheduler] live queue sweep error:", queueErr?.message);
+    }
+
     // Notification engine upkeep: queue-number corrections, reminder jobs for
     // upcoming bookings, template sync + catalog activation, alerts, retention.
     try {

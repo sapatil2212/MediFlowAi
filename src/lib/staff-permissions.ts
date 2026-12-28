@@ -34,6 +34,12 @@ export type StaffAction =
   /** Any WhatsApp action that sends, configures or (re)connects. */
   | "whatsapp_operate"
   /**
+   * Call the next patient, move queue numbers, and open the waiting-room screen.
+   * Reception has it by default. A doctor can operate only their own queue;
+   * the server enforces that scope.
+   */
+  | "live_queue"
+  /**
    * Send operational patient notices tied to a doctor's availability (urgent
    * absence, leave cancelled / reinstated) through the clinic's connected
    * WhatsApp session. Deliberately narrower than whatsapp_operate: it can't
@@ -52,6 +58,7 @@ const ROLE_SETS: Partial<Record<StaffAction, readonly AccountRole[]>> = {
   manage_doctor_availability: ["admin", "location", "reception", "doctor"],
   // Whoever may record the absence may also tell the affected patients.
   send_patient_notices: ["admin", "location", "reception", "doctor"],
+  live_queue: ["admin", "location", "reception", "doctor"],
   view_locations: ["admin", "location"],
   manage_reviews: ["admin", "location"],
 };

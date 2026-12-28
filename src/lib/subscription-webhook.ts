@@ -62,6 +62,7 @@ interface LocalSubscription {
   intervals: number;
   status: string;
   currentPeriodEnd: string | null;
+  nextChargeAt: string | null;
   customerEmail: string | null;
   customerName: string | null;
 }
@@ -205,44 +206,67 @@ export async function recordSubscriptionCharge(
   const local = await getLocalSubscriptionByRef(ref);
   if (!local) return;
 
-  // Idempotency: skip if this cfPaymentId is already recorded.
-  if (charge.cfPaymentId) {
-    const existing = await queryOne<any>(
-      "SELECT id FROM SubscriptionPayment WHERE cfPaymentId = ? LIMIT 1",
-      [charge.cfPaymentId],
-    );
-    if (existing) return;
-  }
+  // The ledger row may already exist: the payment sync (dashboard load, return
+  // verify, admin sync) can record it before this webhook arrives. Update it
+  // rather than skipping, so the access-window / grace-period side-effects
+  // below still run. Each webhook event is processed once (WebhookEvent
+  // de-duplication), so this does not repeat notifications on retries.
+  const existing = charge.cfPaymentId
+    ? await queryOne<any>("SELECT id FROM SubscriptionPayment WHERE cfPaymentId = ? LIMIT 1", [
+        charge.cfPaymentId,
+      ])
+    : null;
 
-  await execute(
-    `INSERT INTO SubscriptionPayment
+  if (existing) {
+    await execute(
+      `UPDATE SubscriptionPayment
+         SET status = ?, amount = ?, paymentMethod = COALESCE(?, paymentMethod),
+             failureReason = ?, paidAt = COALESCE(?, paidAt), scheduledAt = COALESCE(?, scheduledAt)
+       WHERE id = ?`,
+      [
+        charge.status,
+        charge.amount,
+        charge.paymentMethod || null,
+        charge.failureReason || null,
+        charge.paidAt ? toMysqlDateTime(charge.paidAt) : null,
+        charge.scheduledAt ? toMysqlDateTime(charge.scheduledAt) : null,
+        existing.id,
+      ],
+    );
+  } else {
+    await execute(
+      `INSERT INTO SubscriptionPayment
        (id, subscriptionRef, cfSubscriptionId, userId, tenantId, cfPaymentId, amount, currency, status, paymentMethod, failureReason, scheduledAt, paidAt, createdAt)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-    [
-      generateId(),
-      ref,
-      local.cfSubscriptionId,
-      local.userId,
-      local.tenantId,
-      charge.cfPaymentId || null,
-      charge.amount,
-      local.currency,
-      charge.status,
-      charge.paymentMethod || null,
-      charge.failureReason || null,
-      charge.scheduledAt ? toMysqlDateTime(charge.scheduledAt) : null,
-      charge.paidAt ? toMysqlDateTime(charge.paidAt) : null,
-    ],
-  );
+      [
+        generateId(),
+        ref,
+        local.cfSubscriptionId,
+        local.userId,
+        local.tenantId,
+        charge.cfPaymentId || null,
+        charge.amount,
+        local.currency,
+        charge.status,
+        charge.paymentMethod || null,
+        charge.failureReason || null,
+        charge.scheduledAt ? toMysqlDateTime(charge.scheduledAt) : null,
+        charge.paidAt ? toMysqlDateTime(charge.paidAt) : null,
+      ],
+    );
+  }
 
   const tier = normalizePlan(local.planTier);
 
   if (charge.status === "SUCCESS") {
-    const from =
-      local.currentPeriodEnd && new Date(local.currentPeriodEnd) > new Date()
-        ? new Date(local.currentPeriodEnd)
-        : new Date();
-    const nextEnd = addInterval(from, local.intervalType, local.intervals);
+    // Access runs until the next scheduled debit (+2 day buffer), mirroring
+    // reconcileSubscriptionFromCashfree. Adding an interval on top of the
+    // already-reconciled period end would grant an extra free month.
+    const nextCharge = local.nextChargeAt ? new Date(local.nextChargeAt) : null;
+    const nextEnd =
+      nextCharge && !Number.isNaN(nextCharge.getTime()) && nextCharge > new Date()
+        ? new Date(nextCharge.getTime() + 2 * 24 * 60 * 60 * 1000)
+        : addInterval(new Date(), local.intervalType, local.intervals);
     await execute(
       `UPDATE Subscription SET status = 'ACTIVE', currentPeriodStart = NOW(), currentPeriodEnd = ?, gracePeriodEnds = NULL, updatedAt = NOW() WHERE subscriptionRef = ?`,
       [toMysqlDateTime(nextEnd), ref],
@@ -455,7 +479,15 @@ export async function handleCashfreeWebhookRequest(request: Request): Promise<Re
   const eventType = String(payload?.type || payload?.event || "UNKNOWN");
   const data = payload?.data || {};
   const subDetails = data?.subscription_details || data?.subscription || {};
-  const payDetails = data?.payment_details || data?.subscription_payment || data?.payment || null;
+  // Cashfree's SUBSCRIPTION_PAYMENT_* webhooks put the payment directly on
+  // `data` (data.payment_status, data.payment_type, data.cf_payment_id, …),
+  // with the subscription nested under data.subscription_details. The nested
+  // keys are kept as fallbacks for older/alternate payload shapes.
+  const payDetails =
+    data?.payment_details ||
+    data?.subscription_payment ||
+    data?.payment ||
+    (data?.payment_status || data?.cf_payment_id || data?.payment_id ? data : null);
   const orderDetails = data?.order || null;
   const subscriptionRef =
     subDetails?.subscription_id || data?.subscription_id || payDetails?.subscription_id || null;
@@ -496,8 +528,17 @@ export async function handleCashfreeWebhookRequest(request: Request): Promise<Re
     );
   } catch (err: any) {
     // Duplicate (replay/retry) — acknowledge without reprocessing.
-    return new Response(JSON.stringify({ ok: true, duplicate: true }), {
-      status: 200,
+    if (err?.code === "ER_DUP_ENTRY" || err?.errno === 1062) {
+      return new Response(JSON.stringify({ ok: true, duplicate: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    // Any other failure (DB down, schema drift) must not be acknowledged as a
+    // duplicate, or the event is lost for good. A 5xx makes Cashfree retry.
+    console.error("[Webhook] Could not persist Cashfree webhook event:", err?.message);
+    return new Response(JSON.stringify({ ok: false, error: "temporary failure" }), {
+      status: 503,
       headers: { "content-type": "application/json" },
     });
   }
@@ -574,7 +615,9 @@ export async function handleCashfreeWebhookRequest(request: Request): Promise<Re
               : null,
             paidAt: payDetails?.payment_completion_time
               ? new Date(payDetails.payment_completion_time)
-              : null,
+              : payDetails?.payment_initiated_date
+                ? new Date(payDetails.payment_initiated_date)
+                : null,
           });
         }
       }

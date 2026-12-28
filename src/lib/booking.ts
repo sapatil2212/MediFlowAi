@@ -353,6 +353,10 @@ export const createAppointmentPublicServerFn = createServerFn({ method: "POST" }
       const { dispatchSoon } = await import("./notify-engine");
       dispatchSoon(notifyEventId);
     }
+    if (typeof window === "undefined") {
+      const { emitLiveQueueLink } = await import("./live-queue.server");
+      void emitLiveQueueLink(data.tenantId, id);
+    }
 
     // Create the video room + patient join link when booked as a video visit.
     let joinLink: string | null = null;

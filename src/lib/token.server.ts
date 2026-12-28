@@ -8,7 +8,7 @@
  */
 import { query, queryOne, execute } from "./db";
 import { isRestaurantProfession } from "./restaurant-availability";
-import { clipSlotsToHours, parseSlotLabel, resolveDoctorDaySlots } from "./day-sessions";
+import { clipSlotsToHours, formatClock, parseSlotLabel, resolveDoctorDaySlots } from "./day-sessions";
 import { resolveScheduleSource } from "./doctor-location-schedule";
 import { assignDailyTokens, queueKey, type TokenAppointment } from "./token-order";
 
@@ -136,15 +136,48 @@ export async function renumberDailyTokens(
   }
 
   const newTokens = assignDailyTokens(appts, slotStarts);
+  let withDoctor = new Set<string>();
+  try {
+    const visits = await query<any>(
+      "SELECT appointmentId FROM QueueVisit WHERE tenantId = ? AND status = 'in_progress'",
+      [tenantId],
+    );
+    withDoctor = new Set(visits.map((visit: any) => String(visit.appointmentId)));
+  } catch {
+    withDoctor = new Set();
+  }
+  const stampOf = (row: any) => {
+    const dt = toDate(row.dateTime);
+    const day = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    const fromLabel = parseSlotLabel(row.timeSlot);
+    const minutes = fromLabel ?? dt.getHours() * 60 + dt.getMinutes();
+    return `${day} ${formatClock(minutes)}`;
+  };
   for (const row of before) {
     const id = String(row.id);
+    if (withDoctor.has(id)) continue;
     const next = newTokens.get(id);
-    if (next !== undefined && next !== (row.tokenNo == null ? null : Number(row.tokenNo))) {
+    const previous = row.tokenNo == null ? null : Number(row.tokenNo);
+    if (next !== undefined && next !== previous) {
       await execute("UPDATE Appointment SET tokenNo = ? WHERE id = ? AND tenantId = ?", [
         next,
         id,
         tenantId,
       ]);
+      const status = String(row.status || "");
+      const live = status !== "Cancelled" && status !== "Completed" && status !== "No Show";
+      if (live && previous != null && id !== opts.skipNotifyId) {
+        try {
+          await execute(
+            `UPDATE Appointment
+                SET tokenSlot = ?, tokenChangedFrom = ?, tokenChangedAt = NOW(3)
+              WHERE id = ? AND tenantId = ?`,
+            [stampOf(row), previous, id, tenantId],
+          );
+        } catch {
+          /* queue columns are added on startup; a booking must still keep its number */
+        }
+      }
     }
   }
 
@@ -157,7 +190,8 @@ export async function renumberDailyTokens(
     if (id === opts.skipNotifyId) continue;
     if (row.tokenNo === null || row.tokenNo === undefined) continue;
     const status = String(row.status || "");
-    if (status === "Cancelled" || status === "Completed") continue;
+    if (status === "Cancelled" || status === "Completed" || status === "No Show") continue;
+    if (withDoctor.has(id)) continue;
     const next = newTokens.get(id);
     if (next !== undefined && next !== Number(row.tokenNo)) changedIds.push(id);
   }

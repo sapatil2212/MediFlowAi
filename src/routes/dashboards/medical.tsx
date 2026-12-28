@@ -77,6 +77,7 @@ import {
   FileDown,
   Camera,
   Video,
+  ListOrdered,
   Upload,
   MessageCircle,
   FileSpreadsheet,
@@ -169,6 +170,8 @@ import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import AccountDangerZone from "../../components/settings/AccountDangerZone";
 import { DoctorVideoConsultPanel } from "../../components/video/DoctorVideoConsultPanel";
 import { DoctorDirectoryPanel } from "../../components/medical/DoctorDirectoryPanel";
+import { LiveQueuePanel, QueueConsultStrip } from "../../components/medical/LiveQueuePanel";
+import { getQueueRoomFn } from "@/lib/live-queue.functions";
 import { OverviewAnalytics } from "../../components/medical/OverviewAnalytics";
 import { resolveFeatureAccess, type FeatureId } from "@/lib/feature-access";
 import { canPerform, roleLabel } from "@/lib/staff-permissions";
@@ -1259,6 +1262,7 @@ function MedicalDashboardPage() {
     | "video"
     | "doctors"
     | "reviews"
+    | "liveQueue"
   >("overview");
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isClient, setIsClient] = useState(false);
@@ -1285,6 +1289,7 @@ function MedicalDashboardPage() {
         "subLocationBookings",
         "video",
         "doctors",
+        "liveQueue",
       ];
       const params = new URLSearchParams(window.location.search);
       const fromUrl = params.get("tab");
@@ -1980,6 +1985,8 @@ function MedicalDashboardPage() {
         case "patients":
         case "settings":
           return true;
+        case "liveQueue":
+          return canPerform(user?.role, "live_queue");
         default:
           return false;
       }
@@ -2769,6 +2776,40 @@ function MedicalDashboardPage() {
   const fetchAppointments = async () => {
     await Promise.all([fetchAptList(), fetchAllAppointments()]);
   };
+
+  const refreshAppointmentsRef = useRef(fetchAppointments);
+  refreshAppointmentsRef.current = fetchAppointments;
+
+  // Public bookings and queue changes should show up without a manual refresh.
+  useEffect(() => {
+    if (!user?.tenantId) return;
+    let stop = false;
+    let socket: EventSource | null = null;
+    const refresh = () => {
+      if (document.visibilityState === "hidden") return;
+      void refreshAppointmentsRef.current();
+    };
+    getQueueRoomFn()
+      .then((res) => {
+        if (stop || !res?.room) return;
+        socket = new EventSource(`/api/public/queue/events?room=${encodeURIComponent(res.room)}`);
+        socket.addEventListener("queue:changed", () => {
+          window.setTimeout(refresh, 200);
+        });
+      })
+      .catch(() => undefined);
+    const poll = window.setInterval(refresh, 4000);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      stop = true;
+      socket?.close();
+      window.clearInterval(poll);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [user?.tenantId]);
 
   const fetchSubLocationBookings = async () => {
     setLoadingSubLocBookings(true);
@@ -5975,6 +6016,7 @@ function MedicalDashboardPage() {
                     { id: "scribe", label: "Consultation", icon: ClipboardCheck },
                     { id: "calendar", label: "Calendar", icon: Calendar },
                     { id: "appointments", label: "Appointments List", icon: ClipboardList },
+                    { id: "liveQueue", label: "Live Queue", icon: ListOrdered },
                     { id: "doctors", label: "Doctor Directory", icon: Stethoscope },
                     { id: "video", label: "Video Consult", icon: Video },
                     { id: "subLocationBookings", label: "Sub Dep. Bookings", icon: MapPin },
@@ -5985,6 +6027,7 @@ function MedicalDashboardPage() {
                     .filter((tab) => {
                       const fa = featureAccess[tab.id as FeatureId];
                       if (fa && !fa.visible) return false;
+                      if (tab.id === "liveQueue" && !canPerform(user?.role, "live_queue")) return false;
                       if (
                         tab.id === "subLocationBookings" &&
                         !(user?.role === "admin" && subLocations.length > 0)
@@ -6064,6 +6107,7 @@ function MedicalDashboardPage() {
               { id: "scribe", label: "Consultation", icon: ClipboardCheck },
               { id: "calendar", label: "Calendar", icon: Calendar },
               { id: "appointments", label: "Appointments List", icon: ClipboardList },
+                    { id: "liveQueue", label: "Live Queue", icon: ListOrdered },
               { id: "doctors", label: "Doctor Directory", icon: Stethoscope },
               { id: "video", label: "Video Consult", icon: Video },
               { id: "subLocationBookings", label: "Sub Dep. Bookings", icon: MapPin },
@@ -6074,6 +6118,7 @@ function MedicalDashboardPage() {
               .filter((tab) => {
                 const fa = featureAccess[tab.id as FeatureId];
                 if (fa && !fa.visible) return false;
+                if (tab.id === "liveQueue" && !canPerform(user?.role, "live_queue")) return false;
                 if (
                   tab.id === "subLocationBookings" &&
                   !(user?.role === "admin" && subLocations.length > 0)
@@ -7107,6 +7152,51 @@ function MedicalDashboardPage() {
                   </motion.div>
                 )}
 
+                {/* Live patient queue */}
+                {activeTab === "liveQueue" && isTabAllowed("liveQueue") && (
+                  <div className="space-y-4">
+                    <div className="mb-4">
+                      <h1 className="text-lg font-black text-zinc-950">Live queue</h1>
+                      <p className="text-xs text-zinc-500">
+                        One number per slot. The board, the waiting-room screen and the patient's phone stay in step.
+                      </p>
+                    </div>
+                    <LiveQueuePanel
+                      canOpenVisit={isTabAllowed("scribe")}
+                      onOpenVisit={(apt) => {
+                        setSelectedAptForConsultation(apt);
+                        const pid = resolvePatientForApt(apt);
+                        setScribePatientId(pid);
+                        setLiveTranscript(apt.reason || "");
+                        setConsultationChiefComplaint(apt.reason || "");
+                        setConsultationDiagnosis("");
+                        setConsultationAdvice("");
+                        setPrescriptionMedications([]);
+                        setConsultationLabTests([]);
+                        setConsultationReferrals([]);
+                        setConsultationFollowUpDate("");
+                        setConsultationFollowUpNotes("");
+                        setConsultationFee(1500);
+                        setConsultationPrivateNotes("");
+                        setVitalBP("120/80");
+                        setVitalPulse("72");
+                        setVitalTemp("98.6");
+                        setVitalWeight("70");
+                        setVitalHeight("170");
+                        setVitalSpO2("98");
+                        setVitalRespRate("16");
+                        setPatientChartData(null);
+                        if (pid) {
+                          getPatientChartServerFn({ data: { patientId: pid } })
+                            .then((res) => setPatientChartData(res))
+                            .catch((err) => console.error(err));
+                        }
+                        setActiveTab("scribe");
+                      }}
+                    />
+                  </div>
+                )}
+
                 {/* ──────────────────────────────────────────────
                 TAB: SCRIBE WORKSPACE (Consultation Workspace)
                 ────────────────────────────────────────────── */}
@@ -7118,6 +7208,9 @@ function MedicalDashboardPage() {
                     exit={{ opacity: 0, y: -8 }}
                     className="space-y-6"
                   >
+                    {isTabAllowed("liveQueue") && (
+                      <QueueConsultStrip onOpenBoard={() => setActiveTab("liveQueue")} />
+                    )}
                     {selectedAptForConsultation ? (
                       <motion.div
                         key="active-consultation-form"

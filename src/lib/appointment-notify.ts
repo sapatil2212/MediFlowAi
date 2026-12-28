@@ -30,7 +30,8 @@ export type AptNotifyKind =
   | "reinstated"
   | "restaurantBooked"
   | "restaurantTableChanged"
-  | "prescriptionIssued";
+  | "prescriptionIssued"
+  | "queueLink";
 
 export interface AptNotifyContext {
   name: string;
@@ -44,6 +45,8 @@ export interface AptNotifyContext {
   tableName?: string | null;
   /** Absolute patient join link for video consultations (Req 13). */
   joinLink?: string | null;
+  /** Signed live-queue key (`appointmentId.signature`) for the button URL only. */
+  queueKey?: string | null;
   /**
    * The appointment id, threaded through for the template notification gate.
    * Used to derive the patient-visible bookingCode (DP-08: first 8 chars,
@@ -174,6 +177,7 @@ export const TEMPLATE_VAR_SPEC: Record<
     "tokenNo",
   ],
   prescriptionIssued: ["name", "clinicName", "date", "doctorName"],
+  queueLink: ["name", "clinicName", "doctorName", "date", "time", "tokenNo"],
 };
 
 /** Number of positional body variables an approved template for `kind` must carry. */
@@ -244,6 +248,7 @@ export function resolveTemplateField(
     | "tableName"
     | "serviceName"
     | "joinToken"
+    | "queueKey"
     | "absenceReason",
   ctx: AptNotifyContext,
 ): string | null {
@@ -301,6 +306,8 @@ export function resolveTemplateField(
       const m = ctx.joinLink ? /\/consult\/([A-Za-z0-9_-]+)/.exec(ctx.joinLink) : null;
       return m ? m[1] : null;
     }
+    case "queueKey":
+      return text(ctx.queueKey);
     case "absenceReason":
       return text(ctx.absenceReason);
     default:
@@ -340,6 +347,9 @@ export function buildAppointmentMessage(kind: AptNotifyKind, ctx: AptNotifyConte
 
     case "tokenUpdated":
       return `Hello *${ctx.name}*,\n\nYour token number for the appointment at *${clinic}*${docText} on *${dateStr}* at *${timeStr}* has been updated.${tokenText}\n\nYour appointment date and time have *not* changed — only the token number. Please quote this new number at the reception.${footer}`;
+
+    case "queueLink":
+      return `Hello *${ctx.name}*,\n\nYour appointment at *${clinic}*${docText} is on *${dateStr}* at *${timeStr}*.\n\n*Clinic queue no. ${ctx.tokenNo ?? "—"}*\n\nUse the button in this message to see your place in the live queue.${footer}`;
 
     case "reminderDayBefore":
       return `Hello *${ctx.name}*,\n\n⏰ *Reminder:* You have an appointment at *${clinic}*${docText} *tomorrow*, *${dateStr}* at *${timeStr}*.${tokenText}${linkText}\n\n${ctx.joinLink ? "You can join online at your appointment time." : "Please arrive 10 minutes early."} See you soon!${footer}`;

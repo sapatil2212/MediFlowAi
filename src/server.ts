@@ -80,6 +80,42 @@ export default {
         return await handleWaWebhook(request);
       }
 
+      if (request.method === "GET" && url.pathname === "/api/public/queue/events") {
+        const room = url.searchParams.get("room") || "";
+        if (!/^qd:[a-f0-9]{40}$/.test(room)) {
+          return new Response("Not found", { status: 404 });
+        }
+        const { subscribeQueueRoom } = await import("./lib/live-queue-bus");
+        let unsubscribe = () => {};
+        let ping: ReturnType<typeof setInterval> | undefined;
+        const stream = new ReadableStream({
+          start(controller) {
+            const encoder = new TextEncoder();
+            const send = (chunk: string) => {
+              try {
+                controller.enqueue(encoder.encode(chunk));
+              } catch {
+                /* client gone */
+              }
+            };
+            send(`event: queue:changed\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`);
+            unsubscribe = subscribeQueueRoom(room, send);
+            ping = setInterval(() => send(`: ping\n\n`), 25000);
+          },
+          cancel() {
+            if (ping) clearInterval(ping);
+            unsubscribe();
+          },
+        });
+        return new Response(stream, {
+          headers: {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache, no-transform",
+            connection: "keep-alive",
+          },
+        });
+      }
+
       const handler = await getServerEntry();
       const response = await handler.fetch(request, env, ctx);
       return await normalizeCatastrophicSsrResponse(response);

@@ -144,6 +144,11 @@ export interface CreateSubscriptionInput {
   customer: { name: string; email: string; phone: string };
   returnUrl: string;
   expiryTimeIso: string;
+  /**
+   * Mandate-validation amount (default ₹1). It is ALWAYS refunded to the
+   * customer (authorization_amount_refund: true), so never pass the plan
+   * amount here expecting it to count as the first payment.
+   */
   authorizationAmount?: number;
   note?: string;
   /**

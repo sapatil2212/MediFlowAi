@@ -129,12 +129,13 @@ export const createSubscriptionServerFn = createServerFn({ method: "POST" })
     const expiry = new Date();
     expiry.setFullYear(expiry.getFullYear() + 5);
 
-    // Set first charge to tomorrow (minimum allowed by Cashfree). Since the
-    // authorizationAmount is the full plan amount (₹999/₹1499), the user pays
-    // that amount immediately during mandate setup. The "First Charge Date"
-    // shown on Cashfree's UI will be tomorrow, which signals to users that
-    // they're paying now (not waiting a month). This first charge will be
-    // automatically refunded/skipped since the auth amount already covered it.
+    // The mandate is authorized with a refundable ₹1 (cashfree.ts default) and
+    // the first plan charge is requested for tomorrow. Cashfree keeps that date
+    // or moves it to the nearest allowed debit day (UPI/card: T+1, or T+2 when
+    // authorized after 9 PM IST; eNACH: T+4) and then debits every cycle
+    // automatically. Do NOT pass the plan amount as the authorization amount:
+    // the authorization is refunded (authorization_amount_refund), so the
+    // "first month" collected that way was being handed straight back.
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
 
@@ -145,10 +146,8 @@ export const createSubscriptionServerFn = createServerFn({ method: "POST" })
       customer: { name: user.name, email: user.email, phone: (user as any).phone || "9999999999" },
       returnUrl,
       expiryTimeIso: expiry.toISOString(),
-      authorizationAmount: amount, // Charge full plan amount immediately as authorization
       note: `${tier} AutoPay`,
-      // First charge tomorrow (closest to "today" that Cashfree allows). The
-      // authorizationAmount above collects the first month now.
+      // First plan charge at the earliest date Cashfree allows.
       firstChargeTimeIso: tomorrow.toISOString(),
     });
 
@@ -259,8 +258,8 @@ export const createRenewalSubscriptionServerFn = createServerFn({ method: "POST"
     const expiry = new Date();
     expiry.setFullYear(expiry.getFullYear() + 5);
 
-    // Set first charge to tomorrow (minimum allowed by Cashfree). Since the
-    // authorizationAmount is the full plan amount, the user pays immediately.
+    // Refundable ₹1 authorization + first plan charge tomorrow — see
+    // createSubscriptionServerFn for why the plan amount is not authorized.
     const tomorrow = new Date();
     tomorrow.setDate(tomorrow.getDate() + 1);
 
@@ -271,9 +270,8 @@ export const createRenewalSubscriptionServerFn = createServerFn({ method: "POST"
       customer: { name: user.name, email: user.email, phone: user.phone || "9999999999" },
       returnUrl,
       expiryTimeIso: expiry.toISOString(),
-      authorizationAmount: amount, // Charge full plan amount immediately as authorization
       note: `${tier} AutoPay`,
-      // First charge tomorrow (closest to "today" that Cashfree allows).
+      // First plan charge at the earliest date Cashfree allows.
       firstChargeTimeIso: tomorrow.toISOString(),
     });
 
@@ -346,8 +344,8 @@ export const verifyRenewalSubscriptionServerFn = createServerFn({ method: "POST"
         await sendBillingNotificationEmail({
           email: local.customerEmail,
           subject: `AutoPay activated — BookMyTime ${tier} plan`,
-          title: "Payment Received & AutoPay Active",
-          message: `Hi ${local.customerName || "there"}, your BookMyTime ${tier} subscription is active and AutoPay is set up. Your plan will renew automatically every month. Thank you for choosing BookMyTime.`,
+          title: "AutoPay Activated",
+          message: `Hi ${local.customerName || "there"}, your BookMyTime ${tier} subscription is active and AutoPay is set up. Your plan amount will be debited automatically every month, starting with the first charge on the date shown below. Thank you for choosing BookMyTime.`,
           tone: "success",
           details: [
             { label: "Plan", value: tier },
@@ -356,6 +354,12 @@ export const verifyRenewalSubscriptionServerFn = createServerFn({ method: "POST"
               value: `Rs ${Number(local.amount).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/month`,
             },
             { label: "AutoPay", value: "Active" },
+            {
+              label: "First charge",
+              value: cfSub?.next_schedule_date
+                ? new Date(cfSub.next_schedule_date).toLocaleDateString("en-IN")
+                : "Within 1-2 days",
+            },
             { label: "Subscription Ref", value: data.subscriptionRef },
           ],
         });
@@ -418,8 +422,8 @@ export const verifySubscriptionServerFn = createServerFn({ method: "POST" })
         await sendBillingNotificationEmail({
           email: (user as any).email,
           subject: `AutoPay activated — BookMyTime ${tier} plan`,
-          title: "Payment Received & AutoPay Active",
-          message: `Hi ${(user as any).name || "there"}, your BookMyTime ${tier} subscription is active and AutoPay is set up. Your plan will renew automatically every month. Thank you for choosing BookMyTime.`,
+          title: "AutoPay Activated",
+          message: `Hi ${(user as any).name || "there"}, your BookMyTime ${tier} subscription is active and AutoPay is set up. Your plan amount will be debited automatically every month, starting with the first charge on the date shown below. Thank you for choosing BookMyTime.`,
           tone: "success",
           details: [
             { label: "Plan", value: tier },
@@ -428,6 +432,12 @@ export const verifySubscriptionServerFn = createServerFn({ method: "POST" })
               value: `Rs ${Number(local.amount).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/month`,
             },
             { label: "AutoPay", value: "Active" },
+            {
+              label: "First charge",
+              value: cfSub?.next_schedule_date
+                ? new Date(cfSub.next_schedule_date).toLocaleDateString("en-IN")
+                : "Within 1-2 days",
+            },
             { label: "Subscription Ref", value: data.subscriptionRef },
           ],
         });
@@ -696,13 +706,13 @@ export const syncAllSubscriptionsFromCashfreeServerFn = createServerFn({ method:
 );
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Admin: raise an on-demand CHARGE for the plan amount right now
+// Admin: raise a CHARGE for the plan amount at the earliest allowed date
 // ─────────────────────────────────────────────────────────────────────────────
 // Some ACTIVE mandates were created before `subscription_first_charge_time`
 // was wired into subscription creation — Cashfree deferred the real plan
 // charge to the next natural billing cycle, so only the refundable Rs 1 AUTH
 // exists and no revenue has actually been collected yet. This lets an admin
-// trigger that charge immediately instead of waiting for the natural cycle.
+// schedule that charge (T+1, or T+2 after 9 PM IST) instead of waiting a cycle.
 // Safety: only allowed on ACTIVE mandates with a verified authorization, and
 // only when no SUCCESS CHARGE (real revenue) already exists for this ref —
 // prevents accidentally double-charging a customer.
@@ -728,24 +738,59 @@ export const chargeSubscriptionNowServerFn = createServerFn({ method: "POST" })
       );
     }
 
-    // Guard against double-charging: refuse if a real CHARGE already succeeded.
+    // Refresh the ledger first so the double-charge guards below see charges
+    // Cashfree already has (including ones raised by an earlier click).
+    try {
+      await syncSubscriptionPaymentsFromCashfree(data.subscriptionRef);
+    } catch {
+      /* non-fatal — guards fall back to what is already recorded */
+    }
+
+    // Guard against double-charging: refuse if a real CHARGE already succeeded
+    // or is still scheduled/processing.
     const existingCharge = await queryOne<any>(
-      "SELECT id FROM SubscriptionPayment WHERE subscriptionRef = ? AND status = 'SUCCESS' AND COALESCE(paymentType,'') = 'CHARGE' LIMIT 1",
+      `SELECT status FROM SubscriptionPayment
+        WHERE subscriptionRef = ? AND COALESCE(paymentType,'') = 'CHARGE'
+          AND (status = 'SUCCESS'
+               OR (status = 'PENDING' AND (scheduledAt IS NULL OR scheduledAt >= NOW() - INTERVAL 3 DAY)))
+        ORDER BY (status = 'SUCCESS') DESC LIMIT 1`,
       [data.subscriptionRef],
     );
     if (existingCharge) {
       throw new Error(
-        "A successful plan charge already exists for this subscription. Refusing to charge again.",
+        existingCharge.status === "SUCCESS"
+          ? "A successful plan charge already exists for this subscription. Refusing to charge again."
+          : "A plan charge is already scheduled or processing for this subscription. Wait for it to settle.",
+      );
+    }
+
+    // Cashfree debits PERIODIC mandates on its own schedule. If that debit is
+    // only a few days away, raising another charge would bill the customer twice.
+    const nextSchedule = cfSub?.next_schedule_date ? new Date(cfSub.next_schedule_date) : null;
+    if (
+      nextSchedule &&
+      !Number.isNaN(nextSchedule.getTime()) &&
+      nextSchedule.getTime() - Date.now() < 3 * 24 * 60 * 60 * 1000
+    ) {
+      throw new Error(
+        `Cashfree will debit this mandate automatically on ${nextSchedule.toLocaleDateString("en-IN")}. Not raising a second charge.`,
       );
     }
 
     const amount = Number(cfSub?.plan_details?.plan_recurring_amount || local.amount);
     const paymentId = `ondemand_${data.subscriptionRef}_${Date.now()}`;
 
+    // Cashfree rejects a UPI/card charge scheduled for the same day, and for
+    // the next day once it is past 9 PM IST. Schedule for the earliest allowed
+    // date (only the date part is used); Cashfree sends the 24h pre-debit
+    // notification and debits on that date.
+    const scheduleDateIso = earliestChargeDateIst();
+
     const result = await raiseCashfreeSubscriptionCharge({
       subscriptionId: data.subscriptionRef,
       paymentId,
       amount,
+      scheduleDateIso,
       remarks: "Admin-triggered first-cycle plan charge",
     });
 
@@ -765,9 +810,25 @@ export const chargeSubscriptionNowServerFn = createServerFn({ method: "POST" })
       amount,
       status: String(result?.payment_status || "PENDING").toUpperCase(),
       recorded,
-      message: `Charge of ₹${amount} has been raised on Cashfree. It may take a few seconds to settle — refresh to see the final status.`,
+      message: `Charge of ₹${amount} has been scheduled on Cashfree for ${scheduleDateIso.slice(0, 10)}. The customer gets a pre-debit notification first; the payment shows as PENDING until it is debited.`,
     };
   });
+
+/**
+ * Earliest date Cashfree accepts for a raised UPI/card charge, as an ISO
+ * timestamp in IST: tomorrow if it is before 9 PM IST now, otherwise the day
+ * after tomorrow.
+ */
+function earliestChargeDateIst(now: Date = new Date()): string {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const ist = new Date(now.getTime() + IST_OFFSET_MS); // read with getUTC* = IST wall clock
+  const daysAhead = ist.getUTCHours() < 21 ? 1 : 2;
+  ist.setUTCDate(ist.getUTCDate() + daysAhead);
+  const y = ist.getUTCFullYear();
+  const m = String(ist.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(ist.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}T10:00:00+05:30`;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Admin: fetch (and refresh) a subscription's full payment ledger

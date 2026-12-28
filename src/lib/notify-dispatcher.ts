@@ -521,7 +521,16 @@ export async function processEvent(
 
     const absenceReason =
       typeof ev.payload?.absenceReason === "string" ? ev.payload.absenceReason : null;
-    const ctx = buildNotifyContext(booking, tenant, { joinLink, absenceReason });
+    let queueKey: string | null = null;
+    if (ev.notifyKind === "queueLink" && ev.appointmentId) {
+      try {
+        const { patientQueueKey } = await import("./live-queue.server");
+        queueKey = await patientQueueKey(ev.tenantId, ev.appointmentId);
+      } catch (err) {
+        console.error("[Notify] live queue key failed", (err as Error).message);
+      }
+    }
+    const ctx = buildNotifyContext(booking, tenant, { joinLink, absenceReason, queueKey });
     const cloudAvailable = await d.isCloudAvailable();
     const resolution = await d.resolvePlan(
       ev.notifyKind,
@@ -564,6 +573,26 @@ export async function processEvent(
           errorClass: "template",
           nextAttemptAtMs:
             nowMs + Math.max(2 * MINUTE, backoffDelayMs(ev.attempts, { random: d.random })),
+          recipient,
+        });
+      }
+      const waitingOnMeta =
+        resolution.reason === "template_not_approved" ||
+        resolution.reason === "template_missing" ||
+        resolution.reason === "mapping_missing";
+      if (
+        ev.notifyKind === "queueLink" &&
+        waitingOnMeta &&
+        (ev.expiresAtMs == null || nowMs < ev.expiresAtMs)
+      ) {
+        // Meta review can take longer than the normal attempt budget. Hold the
+        // booking's live-queue link and try again until the visit time passes.
+        return finish(d, ev, {
+          status: "retry",
+          statusReason: "template_pending_meta",
+          errorClass: "template",
+          nextAttemptAtMs: nowMs + 15 * MINUTE,
+          attempts: Math.max(0, ev.attempts - 1),
           recipient,
         });
       }

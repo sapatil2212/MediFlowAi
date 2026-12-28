@@ -96,6 +96,7 @@ export type NotificationEventType =
   | "booking.reinstated"
   | "booking.table_changed"
   | "video.link_issued"
+  | "queue.link"
   | "prescription.issued";
 
 export const EVENT_TYPE_LABELS: Record<NotificationEventType, string> = {
@@ -110,6 +111,7 @@ export const EVENT_TYPE_LABELS: Record<NotificationEventType, string> = {
   "booking.reinstated": "Booking reinstated",
   "booking.table_changed": "Table changed",
   "video.link_issued": "Video link issued",
+  "queue.link": "Live queue link",
   "prescription.issued": "Prescription issued",
 };
 
@@ -128,6 +130,7 @@ export const CATEGORY_KINDS: Record<BusinessCategory, readonly AptNotifyKind[]> 
     "reinstated",
     "videoLinkIssued",
     "videoLinkReissued",
+    "queueLink",
     "prescriptionIssued",
   ],
   salon: ["booked", "rescheduled", "cancelled", "completed", "reminderDayBefore", "reminder2h"],
@@ -344,6 +347,21 @@ export function buildTemplateCatalog(
       fields: ["name", "clinicName", "doctorName", "date", "time", "tokenNo"],
       samples: [S.name, S.clinic, S.doctor, S.date, S.time, "14"],
       purpose: "Sent once when the clinic's queue order changes a patient's queue number.",
+    }),
+    entry({
+      name: "clinic_live_queue",
+      language: "en_US",
+      appliesTo: ["clinic"],
+      kinds: ["queueLink"],
+      origin: "catalog_new",
+      bodyText:
+        "Hello {{1}},\n\nYour appointment at {{2}} with {{3}} is on {{4}} at {{5}}. Your clinic queue no. is {{6}}.\n\nTap the button to see your place in the live queue.",
+      fields: ["name", "clinicName", "doctorName", "date", "time", "tokenNo"],
+      samples: [S.name, S.clinic, S.doctor, S.date, S.time, S.token],
+      buttons: [{ type: "URL", text: "View live queue", url: `${origin}/queue/my/{{1}}` }],
+      extraMappings: { "button.0.1": "queueKey" },
+      extraSamples: { "button.0.1": `${origin}/queue/my/Apt12Demo.AbCdEfGh1234567890abcd` },
+      purpose: "Sends the patient their live queue page after a clinic appointment is booked.",
     }),
     entry({
       name: "clinic_doctor_unavailable",
@@ -907,6 +925,7 @@ export const KIND_SWITCH: Record<AptNotifyKind, TenantNotifySwitch> = {
   reminder2h: "reminder2h",
   reminder1h: "reminder2h",
   tokenUpdated: "queueUpdates",
+  queueLink: "confirmations",
   // The prescription is sent after the visit, so it follows "Visit completed messages".
   prescriptionIssued: "completions",
 };
