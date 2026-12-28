@@ -159,7 +159,6 @@ import {
   uploadProfilePhotoServerFn,
 } from "../../lib/auth";
 import WhatsAppHub from "../../components/WhatsAppHub";
-import { HelpSupportCard } from "../../components/HelpSupportCard";
 import WelcomeTrialModal, {
   canShowWelcomeTrial,
   getTrialExpiryMs,
@@ -170,8 +169,12 @@ import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import AccountDangerZone from "../../components/settings/AccountDangerZone";
 import { DoctorVideoConsultPanel } from "../../components/video/DoctorVideoConsultPanel";
 import { DoctorDirectoryPanel } from "../../components/medical/DoctorDirectoryPanel";
-import { LiveQueuePanel, QueueConsultStrip } from "../../components/medical/LiveQueuePanel";
-import { getQueueRoomFn } from "@/lib/live-queue.functions";
+import {
+  ConsultQueueActions,
+  LiveQueuePanel,
+  QueueConsultStrip,
+} from "../../components/medical/LiveQueuePanel";
+import { callNextQueueFn, getQueueRoomFn, setQueueStatusFn } from "@/lib/live-queue.functions";
 import { OverviewAnalytics } from "../../components/medical/OverviewAnalytics";
 import { resolveFeatureAccess, type FeatureId } from "@/lib/feature-access";
 import { canPerform, roleLabel } from "@/lib/staff-permissions";
@@ -4747,8 +4750,20 @@ function MedicalDashboardPage() {
         });
       }
 
-      // 3. Mark appointment as completed
+      // 3. Mark appointment as completed. Close this visit on the live queue
+      // first, while it is still the open visit, so the next patient can be called.
       if (selectedAptForConsultation) {
+        try {
+          await setQueueStatusFn({
+            data: {
+              appointmentId: selectedAptForConsultation.id,
+              status: "completed",
+              notify: false,
+            },
+          });
+        } catch {
+          /* a visit that was never on today's queue stays a normal appointment */
+        }
         const aptDateStr = selectedAptForConsultation.dateTime
           ? typeof selectedAptForConsultation.dateTime === "string"
             ? selectedAptForConsultation.dateTime
@@ -4845,6 +4860,27 @@ function MedicalDashboardPage() {
           "error",
           `Consultation saved, but the follow-up was not created: ${followUpError}`,
         );
+      }
+
+      if (selectedAptForConsultation?.doctorId && isTabAllowed("liveQueue")) {
+        try {
+          const called = await callNextQueueFn({
+            data: {
+              doctorId: selectedAptForConsultation.doctorId,
+              locationId: selectedAptForConsultation.locationId || null,
+              completeCurrent: false,
+              notify: true,
+            },
+          });
+          if (called?.called) {
+            showToast("success", `Called token ${called.called.token}.`);
+          }
+        } catch (queueErr: any) {
+          const queueMessage = String(queueErr?.message || "");
+          if (queueMessage && !/nobody is waiting/i.test(queueMessage)) {
+            showToast("error", queueMessage);
+          }
+        }
       }
 
       // Stay on this prescription: the form keeps its values so the PDF can be
@@ -5990,7 +6026,7 @@ function MedicalDashboardPage() {
               animate={{ x: 0 }}
               exit={{ x: "-100%" }}
               transition={{ type: "spring", damping: 25, stiffness: 200 }}
-              className="fixed inset-y-0 left-0 w-72 bg-white border-r border-zinc-200 p-5 flex flex-col justify-between overflow-y-auto z-55 md:hidden shadow-2xl"
+              className="fixed inset-y-0 left-0 w-72 bg-white border-r border-zinc-200 p-5 flex flex-col justify-between overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden z-55 md:hidden shadow-2xl"
             >
               <div className="space-y-6">
                 <div className="flex items-center justify-between">
@@ -6070,8 +6106,6 @@ function MedicalDashboardPage() {
               </div>
               {/* Sidebar Footer */}
               <div className="space-y-3">
-                {/* Help & Support */}
-                <HelpSupportCard />
 
                 <button
                   type="button"
@@ -6093,7 +6127,7 @@ function MedicalDashboardPage() {
       {/* ──────────────────────────────────────────────
           1. Sidebar Navigation Layout
           ────────────────────────────────────────────── */}
-      <aside className="hidden w-64 shrink-0 border-r border-zinc-200 bg-white p-4 flex-col justify-between overflow-y-auto md:flex">
+      <aside className="hidden w-64 shrink-0 border-r border-zinc-200 bg-white p-4 flex-col justify-between overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:flex">
         <div className="space-y-6">
           {/* Brand Logo Header */}
           <div className="flex items-center px-4">
@@ -6160,8 +6194,6 @@ function MedicalDashboardPage() {
 
         {/* Sidebar Footer */}
         <div className="space-y-3">
-          {/* Help & Support */}
-          <HelpSupportCard />
 
           <button
             onClick={handleLogout}
@@ -7299,6 +7331,12 @@ function MedicalDashboardPage() {
                                 )}
                               </button>
 
+                              <ConsultQueueActions
+                                doctorId={selectedAptForConsultation.doctorId}
+                                locationId={selectedAptForConsultation.locationId}
+                                onOpenVisit={(apt) => startConsultation(apt)}
+                                onNotice={(tone, text) => showToast(tone, text)}
+                              />
                               <button
                                 type="button"
                                 onClick={requestSaveConsultation}

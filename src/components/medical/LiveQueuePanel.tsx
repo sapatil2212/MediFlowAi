@@ -995,3 +995,204 @@ export function QueueConsultStrip({
     </div>
   );
 }
+
+/** Call the next token, or pick another one, from the consultation screen. */
+export function ConsultQueueActions({
+  doctorId,
+  locationId,
+  onOpenVisit,
+  onNotice,
+}: {
+  doctorId?: string | null;
+  locationId?: string | null;
+  onOpenVisit?: (appointment: Payload["handoff"][string]) => void;
+  onNotice?: (tone: "success" | "error", text: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [payload, setPayload] = useState<Payload | null>(null);
+  const [pending, setPending] = useState<QueueCell | null>(null);
+
+  const load = useCallback(async () => {
+    const next = await getLiveQueueFn({
+      data: {
+        doctorId: doctorId || localStorage.getItem("live-queue:doctor"),
+        date: null,
+        locationId: locationId || localStorage.getItem("live-queue:location"),
+      },
+    });
+    setPayload(next);
+    return next;
+  }, [doctorId, locationId]);
+
+  const openCalled = async (queue: Payload, appointmentId: string | null | undefined) => {
+    if (!appointmentId || !onOpenVisit) return;
+    const apt = queue.handoff[appointmentId];
+    if (apt) onOpenVisit(apt);
+  };
+
+  const callNext = async () => {
+    const current = payload ?? (await load().catch(() => null));
+    const doctor = current?.doctorId || doctorId;
+    if (!doctor) {
+      onNotice?.("error", "Choose a doctor on the live queue first.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const serving = current?.board.serving[0];
+      const result = await callNextQueueFn({
+        data: {
+          doctorId: doctor,
+          locationId: current?.locationId || locationId || null,
+          completeCurrent: !!serving,
+          notify: true,
+        },
+      });
+      const queue = await load();
+      if (result.called) {
+        onNotice?.("success", `Called token ${result.called.token}.`);
+        await openCalled(queue, result.called.appointmentId);
+      } else {
+        onNotice?.("success", "The current visit is finished. Nobody else is waiting.");
+      }
+    } catch (err) {
+      onNotice?.("error", err instanceof Error ? err.message : "Could not call the next token.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const callToken = async (cell: QueueCell) => {
+    if (!cell.appointment) return;
+    const serving = payload?.board.serving[0];
+    if (serving?.appointment && serving.appointment.id !== cell.appointment.id) {
+      setPending(cell);
+      return;
+    }
+    setBusy(true);
+    try {
+      await setQueueStatusFn({
+        data: { appointmentId: cell.appointment.id, status: "in_progress", notify: true },
+      });
+      const queue = await load();
+      onNotice?.("success", `Called token ${cell.token}.`);
+      setOpen(false);
+      await openCalled(queue, cell.appointment.id);
+    } catch (err) {
+      onNotice?.("error", err instanceof Error ? err.message : "Could not call that token.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const choices =
+    payload?.board.cells.filter(
+      (cell) => cell.appointment && (cell.state === "waiting" || cell.state === "no_show"),
+    ) ?? [];
+
+  return (
+    <>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => void callNext()}
+        className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs font-extrabold text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+      >
+        {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+        Call next
+      </button>
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => {
+          setOpen(true);
+          void load().catch(() => undefined);
+        }}
+        className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs font-extrabold text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+      >
+        Call a token
+      </button>
+      {open ? (
+        <div className="fixed inset-0 z-[160] flex items-center justify-center bg-zinc-950/40 p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white p-5 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-zinc-950">Call a token</h3>
+                <p className="mt-1 text-sm text-zinc-500">
+                  Pick someone who is waiting. The waiting-room screen updates with them.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="rounded-full p-1 text-zinc-400 hover:bg-zinc-100"
+                onClick={() => {
+                  setOpen(false);
+                  setPending(null);
+                }}
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-4 max-h-80 space-y-2 overflow-y-auto">
+              {choices.length === 0 ? (
+                <p className="text-sm text-zinc-500">Nobody else is waiting.</p>
+              ) : (
+                choices.map((cell) => (
+                  <button
+                    key={`${cell.token}-${cell.time}`}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void callToken(cell)}
+                    className="flex w-full items-center gap-3 rounded-2xl border border-zinc-200 px-3 py-2 text-left hover:bg-zinc-50 disabled:opacity-50"
+                  >
+                    <span className="w-10 text-xl font-black text-zinc-950">{cell.token}</span>
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-semibold text-zinc-800">
+                        {cell.appointment?.name}
+                      </span>
+                      <span className="text-xs text-zinc-500">
+                        {cell.time}–{formatHHMM(cell.endMinutes)}
+                        {cell.state === "no_show" ? " · missed" : ""}
+                      </span>
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+      <ConfirmDialog
+        open={!!pending}
+        title={pending ? `Call token ${pending.token}?` : ""}
+        message={
+          pending
+            ? `Token ${payload?.board.serving[0]?.token ?? ""} is still with the doctor. Calling token ${pending.token} leaves that visit open.`
+            : ""
+        }
+        confirmLabel="Call anyway"
+        onCancel={() => setPending(null)}
+        onConfirm={async () => {
+          const cell = pending;
+          setPending(null);
+          if (!cell?.appointment) return;
+          setBusy(true);
+          try {
+            await setQueueStatusFn({
+              data: { appointmentId: cell.appointment.id, status: "in_progress", notify: true },
+            });
+            const queue = await load();
+            onNotice?.("success", `Called token ${cell.token}.`);
+            setOpen(false);
+            await openCalled(queue, cell.appointment.id);
+          } catch (err) {
+            onNotice?.("error", err instanceof Error ? err.message : "Could not call that token.");
+          } finally {
+            setBusy(false);
+          }
+        }}
+      />
+    </>
+  );
+}
