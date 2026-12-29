@@ -135,7 +135,7 @@ export const MSG_UNAUTHORIZED = "Unauthorized";
  */
 function contextFromSession(user: any): AccountContext {
   return {
-    role: (user?.role ?? "admin") as AccountRole,
+    role: (user?.role === "resto_manager" ? "admin" : (user?.role ?? "admin")) as AccountRole,
     profession: user?.profession,
     subscriptionPlan: user?.subscriptionPlan,
     subscriptionStatus: user?.subscriptionStatus,

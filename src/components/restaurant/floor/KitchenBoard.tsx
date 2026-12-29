@@ -18,6 +18,7 @@ import {
   listFloorOrdersServerFn,
   setOrderDelayServerFn,
   setOrderStatusServerFn,
+  getRestaurantMarkServerFn,
 } from "../../../lib/restaurant-ops.server";
 import {
   ageTone,
@@ -72,6 +73,7 @@ const REJECT_REASONS = ["Item sold out", "Kitchen closed", "Duplicate order"];
 export function KitchenBoard({ role, fullScreen }: { role?: string; fullScreen?: boolean }) {
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [restaurant, setRestaurant] = useState("");
+  const [logo, setLogo] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [lane, setLane] = useState<Lane>("all");
   const [sound, setSoundState] = useState(false);
@@ -85,6 +87,13 @@ export function KitchenBoard({ role, fullScreen }: { role?: string; fullScreen?:
   const canWrite = role ? floorAllows(role, "orders.write") : true;
 
   useEffect(() => setSoundState(soundOn()), []);
+  useEffect(() => {
+    void getRestaurantMarkServerFn()
+      .then((res) => {
+        if (res.ok && res.logo) setLogo(res.logo);
+      })
+      .catch(() => undefined);
+  }, []);
 
   const load = useCallback(async () => {
     const res = await listFloorOrdersServerFn({ data: { view: "active", search: "" } });
@@ -132,14 +141,18 @@ export function KitchenBoard({ role, fullScreen }: { role?: string; fullScreen?:
       )}
     >
       <header className="flex flex-wrap items-center gap-3">
-        <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-brand/10 text-brand">
-          <ChefHat className="h-5 w-5" />
+        <span className="flex h-10 w-10 items-center justify-center overflow-hidden rounded-2xl bg-brand/10 text-brand">
+          {logo ? (
+            <img src={logo} alt="" className="h-full w-full object-contain" />
+          ) : (
+            <ChefHat className="h-5 w-5" />
+          )}
         </span>
         <div className="mr-auto">
           <h1 className="text-base font-bold">{restaurant || "Kitchen"}</h1>
           <p className="flex items-center gap-1.5 text-[11px] text-zinc-500">
-            <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" /> Live kitchen
-            screen
+            <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+            {url ? `Live at ${url}` : "New orders appear here as soon as a guest places them"}
           </p>
         </div>
         {!fullScreen && url ? (

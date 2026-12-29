@@ -270,8 +270,9 @@ export function createRestaurantSettingsBoundary(
 
       const accountId = trimmedString(session.id);
       const tenantId = trimmedString(session.tenantId);
-      const role = session.role;
-      if (!accountId || !tenantId || !isSettingsRole(role)) throwUnauthorized();
+      const rawRole = session.role === "resto_manager" ? "admin" : session.role;
+      if (!accountId || !tenantId || !isSettingsRole(rawRole)) throwUnauthorized();
+      const role = rawRole;
 
       const featureContext: AccountContext = {
         role: role as AccountRole,

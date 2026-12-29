@@ -6,14 +6,12 @@ export const OPS_NAV_ENTRIES = [
   "Live Orders",
   "Kitchen",
   "Requests",
-  "Floor Tables",
   "Menu",
   "Payments",
+  "Billing Setup",
   "QR Codes",
   "Sales",
-  "Feedback",
-  "Floor Team",
-  "Order Alerts",
+  "Staff",
   "QR Settings",
   "My Account",
 ] as const;
@@ -73,6 +71,7 @@ export const FLOOR_ACTIONS = [
   "payments.read",
   "payments.record",
   "payments.refund",
+  "billing",
   "requests.read",
   "requests.resolveOne",
   "requests.resolveAll",
@@ -94,19 +93,20 @@ export type FloorAction = (typeof FLOOR_ACTIONS)[number];
 
 const ADMIN_ONLY: readonly FloorAction[] = ["sales", "team", "alerts", "qrSettings"];
 const WAITER_ACTIONS: readonly FloorAction[] = [
-  "overview",
   "orders.read",
   "orders.write",
-  "payments.record",
   "requests.read",
   "requests.resolveOne",
-  "tables.read",
-  "tables.status",
 ];
 const RECEPTION_ACTIONS: readonly FloorAction[] = [
   ...WAITER_ACTIONS,
+  "overview",
+  "payments.record",
+  "tables.read",
+  "tables.status",
   "kitchen.read",
   "payments.read",
+  "billing",
   "menu.read",
   "qr.read",
   "feedback",
@@ -122,9 +122,8 @@ const FLOOR_ACTIONS_ONLY: readonly FloorAction[] = [
 export function floorAllows(role: string | null | undefined, action: FloorAction): boolean {
   const r = String(role ?? "");
   if (action === "account.self") return isFloorRole(r);
-  if (r === "admin") return true;
+  if (r === "admin" || r === "resto_manager") return true;
   if (r === "location") return !ADMIN_ONLY.includes(action) || action === "sales";
-  if (r === "resto_manager") return !ADMIN_ONLY.includes(action);
   if (r === "resto_waiter") return WAITER_ACTIONS.includes(action);
   if (r === "reception") return RECEPTION_ACTIONS.includes(action);
   if (r === "resto_floor") return FLOOR_ACTIONS_ONLY.includes(action);
@@ -145,33 +144,16 @@ export function filterRestaurantDashboardTabs(
   if (r === "admin") return tabs.filter((tab) => tab !== "My Account");
   if (r === "location") {
     return tabs.filter(
-      (tab) =>
-        tab !== "Floor Team" &&
-        tab !== "Order Alerts" &&
-        tab !== "QR Settings" &&
-        tab !== "My Account",
+      (tab) => tab !== "Staff" && tab !== "QR Settings" && tab !== "My Account",
     );
   }
-  if (r === "resto_manager") {
-    const allow = new Set([
-      "Overview",
-      "Live Orders",
-      "Kitchen",
-      "Requests",
-      "Floor Tables",
-      "Menu",
-      "Payments",
-      "QR Codes",
-      "My Account",
-    ]);
-    return tabs.filter((tab) => allow.has(tab));
-  }
+  if (r === "resto_manager") return [...tabs];
   if (r === "resto_waiter") {
-    const allow = new Set(["Overview", "Live Orders", "Requests", "Floor Tables", "My Account"]);
+    const allow = new Set(["Live Orders", "Requests"]);
     return tabs.filter((tab) => allow.has(tab));
   }
   if (r === "resto_floor") {
-    const allow = new Set(["Overview", "Requests", "Floor Tables", "My Account"]);
+    const allow = new Set(["Overview", "Requests", "My Account"]);
     return tabs.filter((tab) => allow.has(tab));
   }
   if (r === "reception") {
@@ -182,11 +164,10 @@ export function filterRestaurantDashboardTabs(
           "Live Orders",
           "Kitchen",
           "Requests",
-          "Floor Tables",
           "Menu",
           "Payments",
+          "Billing Setup",
           "QR Codes",
-          "Feedback",
         ].includes(tab),
     );
   }
@@ -296,12 +277,68 @@ export function floorRoleLabel(role: string | null | undefined): string | null {
   return null;
 }
 
+/**
+ * A guest call rings this login when the table has no one assigned, or when
+ * it is assigned to this person. Other logins can still see the request.
+ */
+export function hearsTableCall(
+  assigneeId: string | null | undefined,
+  userId: string | null | undefined,
+): boolean {
+  const assignee = String(assigneeId ?? "").trim();
+  if (!assignee) return true;
+  return assignee === String(userId ?? "");
+}
+
+/**
+ * A waiter call rings only the waiter it was assigned to. Other calls keep
+ * `hearsTableCall`, including an unassigned call that anyone on the floor hears.
+ */
+export function hearsStaffRequest(
+  type: string | null | undefined,
+  assigneeId: string | null | undefined,
+  userId: string | null | undefined,
+): boolean {
+  if (String(type ?? "") === "waiter") {
+    const assignee = String(assigneeId ?? "").trim();
+    return assignee !== "" && assignee === String(userId ?? "");
+  }
+  return hearsTableCall(assigneeId, userId);
+}
+
+/**
+ * Who should take a new waiter call. The waiter already covering the table
+ * gets it when they are as free as anyone else. Otherwise the waiter with
+ * the fewest open calls is chosen. No waiter means nobody is alerted.
+ */
+export function pickWaiterForCall(input: {
+  tableWaiterId?: string | null;
+  waiters: readonly { id: string; openCalls: number }[];
+}): string | null {
+  const waiters = input.waiters
+    .map((waiter) => ({
+      id: String(waiter.id ?? "").trim(),
+      openCalls: Math.max(0, Math.trunc(Number(waiter.openCalls)) || 0),
+    }))
+    .filter((waiter) => waiter.id);
+  if (!waiters.length) return null;
+  const ranked = [...waiters].sort(
+    (a, b) => a.openCalls - b.openCalls || a.id.localeCompare(b.id),
+  );
+  const lightest = ranked[0];
+  const covering = waiters.find((waiter) => waiter.id === String(input.tableWaiterId ?? "").trim());
+  if (covering && covering.openCalls <= lightest.openCalls) return covering.id;
+  return lightest.id;
+}
+
 export interface BillInput {
   subtotalMinor: number;
   /** Percent times 100. 5% is 500. 18% is 1800. */
   serviceHundredths: number;
   taxHundredths: number;
   discountMinor: number;
+  /** Named taxes, such as CGST and SGST. When set, they replace `taxHundredths`. */
+  taxes?: readonly { name: string; hundredths: number }[];
 }
 
 export interface BillBreakdown {
@@ -310,6 +347,43 @@ export interface BillBreakdown {
   taxMinor: number;
   discountMinor: number;
   totalMinor: number;
+  taxLines: { name: string; minor: number }[];
+}
+
+export interface GstLine {
+  name: string;
+  hundredths: number;
+}
+
+/** CGST, SGST, IGST, VAT, or any other name, up to eight lines. */
+export function parseGstLines(value: unknown): GstLine[] {
+  let raw = value;
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (!text) return [];
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const lines: GstLine[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const name = String((item as { name?: unknown }).name ?? "")
+      .trim()
+      .slice(0, 24);
+    const hundredths = Math.round(Number((item as { hundredths?: unknown }).hundredths));
+    if (!name || !Number.isFinite(hundredths) || hundredths <= 0 || hundredths > 10_000) continue;
+    lines.push({ name, hundredths });
+    if (lines.length === 8) break;
+  }
+  return lines;
+}
+
+export function gstHundredths(lines: readonly GstLine[]): number {
+  return lines.reduce((sum, line) => sum + line.hundredths, 0);
 }
 
 /** Percent of an integer minor amount. Half-paise rounds to the nearest paise. */
@@ -328,7 +402,18 @@ export function percentOf(baseMinor: number, hundredths: number): number {
 export function computeBill(input: BillInput): BillBreakdown {
   const subtotalMinor = Math.max(0, Math.trunc(input.subtotalMinor));
   const serviceMinor = percentOf(subtotalMinor, input.serviceHundredths);
-  const taxMinor = percentOf(subtotalMinor + serviceMinor, input.taxHundredths);
+  const named = parseGstLines(input.taxes);
+  const source = named.length
+    ? named
+    : input.taxHundredths > 0
+      ? [{ name: "Tax", hundredths: Math.trunc(input.taxHundredths) }]
+      : [];
+  const base = subtotalMinor + serviceMinor;
+  const taxLines = source.map((line) => ({
+    name: line.name,
+    minor: percentOf(base, line.hundredths),
+  }));
+  const taxMinor = taxLines.reduce((sum, line) => sum + line.minor, 0);
   const beforeDiscount = subtotalMinor + serviceMinor + taxMinor;
   const discountMinor = Math.min(beforeDiscount, Math.max(0, Math.trunc(input.discountMinor)));
   return {
@@ -337,6 +422,7 @@ export function computeBill(input: BillInput): BillBreakdown {
     taxMinor,
     discountMinor,
     totalMinor: beforeDiscount - discountMinor,
+    taxLines,
   };
 }
 
@@ -675,7 +761,9 @@ export function billHtml(input: {
 <table style="margin-top:8px" class="rule">
 ${row("Subtotal", input.bill.subtotalMinor)}
 ${row("Service charge", input.bill.serviceMinor)}
-${row("Tax", input.bill.taxMinor)}
+${input.bill.taxLines.length
+  ? input.bill.taxLines.map((line) => row(line.name, line.minor)).join("")
+  : row("Tax", input.bill.taxMinor)}
 ${row("Discount", input.bill.discountMinor)}
 ${row("Total", input.bill.totalMinor)}
 ${row("Paid", input.paidMinor)}

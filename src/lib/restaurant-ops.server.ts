@@ -30,12 +30,15 @@ import {
   duplicatePaymentBlock,
   floorAllows,
   formatMoney,
+  gstHundredths,
   guestEventForMove,
   isOrderStatus,
   majorToMinor,
   normaliseCart,
   normaliseMobile,
+  parseGstLines,
   paymentStatusFrom,
+  pickWaiterForCall,
   renderTemplate,
   soldOutMessage,
   takeRateLimit,
@@ -270,6 +273,7 @@ interface TableRow {
   state: string;
   floorStatus: string;
   qrToken: string | null;
+  assignedStaffId: string | null;
 }
 
 function mapTable(row: any): TableRow {
@@ -283,6 +287,7 @@ function mapTable(row: any): TableRow {
     state: String(row.state || "active"),
     floorStatus: String(row.floorStatus || "available"),
     qrToken: row.qrToken ? String(row.qrToken) : null,
+    assignedStaffId: row.assignedStaffId ? String(row.assignedStaffId) : null,
   };
 }
 
@@ -290,7 +295,7 @@ async function tableByToken(raw: unknown): Promise<TableRow | null> {
   const qr = cleanToken(raw);
   if (!qr) return null;
   const row = await queryOne<any>(
-    `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken
+    `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken, assignedStaffId
      FROM RestaurantTable WHERE qrToken = ? LIMIT 1`,
     [qr],
   );
@@ -397,6 +402,7 @@ async function dinePayload(table: TableRow) {
     menuForLocation(table.tenantId, table.locationId),
   ]);
   const menu = publicMenu(dishes);
+  const letterhead = await letterheadFor(table.tenantId);
   return {
     ok: true as const,
     restaurantName: profile.name,
@@ -423,7 +429,31 @@ async function dinePayload(table: TableRow) {
     })),
     more: menu.more.map(publicDish),
     chefsPicks: menu.chefsPicks.map(publicDish),
+    serverName: await serverForTable(table),
+    logo: letterhead?.logo ?? "",
+    taxes: letterhead?.taxes ?? [],
   };
+}
+
+async function letterheadFor(tenantId: string) {
+  try {
+    return await loadBillProfile(tenantId);
+  } catch {
+    return null;
+  }
+}
+
+async function serverForTable(table: TableRow): Promise<string | null> {
+  if (!table.assignedStaffId) return null;
+  const staff = await queryOne<any>(
+    `SELECT name FROM SubUser
+     WHERE id = ? AND tenantId = ? AND isActive <> 0
+       AND role IN ('resto_manager','resto_waiter','resto_floor')
+     LIMIT 1`,
+    [table.assignedStaffId, table.tenantId],
+  );
+  const name = String(staff?.name || "").trim();
+  return name || null;
 }
 
 export const getDinePageServerFn = createServerFn({ method: "GET" })
@@ -492,6 +522,31 @@ interface OrderView {
   lines: OrderLineView[];
   payments: PaymentView[];
   rated: boolean;
+  taxLines: { name: string; minor: number }[];
+}
+
+function parseTaxDetail(value: unknown): { name: string; minor: number }[] {
+  let raw = value;
+  if (typeof value === "string") {
+    if (!value.trim()) return [];
+    try {
+      raw = JSON.parse(value);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(raw)) return [];
+  const lines: { name: string; minor: number }[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const name = String((item as { name?: unknown }).name ?? "")
+      .trim()
+      .slice(0, 24);
+    const minor = Math.round(Number((item as { minor?: unknown }).minor));
+    if (!name || !Number.isFinite(minor) || minor < 0) continue;
+    lines.push({ name, minor });
+  }
+  return lines;
 }
 
 function mapOrder(
@@ -533,6 +588,7 @@ function mapOrder(
     completedAt: iso(row.completedAt),
     delayMinutes: row.delayMinutes == null ? null : asNumber(row.delayMinutes),
     paymentClaimRef: String(row.paymentClaimRef || ""),
+    taxLines: parseTaxDetail(row.taxDetail),
     paymentClaimedAt: iso(row.paymentClaimedAt),
     lines,
     payments,
@@ -663,7 +719,7 @@ interface PlacedOrder {
   orderNo: number;
   trackingToken: string;
   status: OrderStatus;
-  lines: { quantity: number; name: string }[];
+  lines: { quantity: number; name: string; lineTotalMinor: number }[];
   totalMinor: number;
   tableName: string;
   service: string;
@@ -731,6 +787,16 @@ async function insertOrder(input: {
         ])
       )?.[0],
     );
+    let taxes: ReturnType<typeof parseGstLines> = [];
+    try {
+      const saved = await conn.query(
+        "SELECT taxes FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1",
+        [input.tenantId],
+      );
+      taxes = parseGstLines(saved?.[0]?.taxes);
+    } catch {
+      taxes = [];
+    }
     if (input.source === "qr" && !settings.orderingEnabled) {
       throw new FloorError("Ordering from the table is paused");
     }
@@ -743,6 +809,7 @@ async function insertOrder(input: {
       serviceHundredths: settings.serviceHundredths,
       taxHundredths: settings.taxHundredths,
       discountMinor: 0,
+      taxes,
     });
     await conn.query(
       `INSERT INTO RestaurantOrderCounter (tenantId, lastNo) VALUES (?, 1)
@@ -786,6 +853,14 @@ async function insertOrder(input: {
         input.kitchenNote,
       ],
     );
+    try {
+      await conn.query("UPDATE RestaurantOrder SET taxDetail = ? WHERE id = ?", [
+        JSON.stringify(bill.taxLines),
+        id,
+      ]);
+    } catch {
+      /* The tax breakdown column is added the next time the app starts. */
+    }
     for (const line of priced) {
       await conn.query(
         `INSERT INTO RestaurantOrderLine
@@ -816,7 +891,11 @@ async function insertOrder(input: {
       orderNo,
       trackingToken,
       status,
-      lines: priced.map((line) => ({ quantity: line.quantity, name: line.name })),
+      lines: priced.map((line) => ({
+        quantity: line.quantity,
+        name: line.name,
+        lineTotalMinor: line.unit * line.quantity,
+      })),
       totalMinor: bill.totalMinor,
       tableName: tableDisplay(input.table?.name, input.service),
       service: input.service,
@@ -873,6 +952,23 @@ async function notice(tenantId: string, title: string, tab: string, ref = "") {
   }
 }
 
+function itemisedOrder(order: PlacedOrder, currency: string, link: string): string {
+  const rows = order.lines.map((line) => {
+    const price = Number.isFinite(line.lineTotalMinor)
+      ? ` ${formatMoney(line.lineTotalMinor, currency)}`
+      : "";
+    return `${line.quantity} x ${line.name}${price}`;
+  });
+  return [
+    `Order #${order.orderNo} · ${order.tableName || "your table"}`,
+    ...rows,
+    `Total ${formatMoney(order.totalMinor, currency)}`,
+    `Track this order: ${link}`,
+  ]
+    .join("\n")
+    .slice(0, 3500);
+}
+
 async function sendText(tenantId: string, event: NotifyEvent, phone: string, body: string) {
   const { isOfficialRecipientAllowed, normalizeWaPhone, sendTextMessage } =
     await import("./whatsapp-cloud");
@@ -914,7 +1010,13 @@ async function sendText(tenantId: string, event: NotifyEvent, phone: string, bod
   }
 }
 
-async function notifyOrder(tenantId: string, order: PlacedOrder, event: NotifyEvent, reason = "") {
+async function notifyOrder(
+  tenantId: string,
+  order: PlacedOrder,
+  event: NotifyEvent,
+  reason = "",
+  placed = false,
+) {
   try {
     const [settings, profile, templates] = await Promise.all([
       loadSettings(tenantId),
@@ -939,17 +1041,25 @@ async function notifyOrder(tenantId: string, order: PlacedOrder, event: NotifyEv
       "order_thanks",
       "order_cancelled",
     ];
-    if (
-      guestEvents.includes(event) &&
-      order.guestPhone &&
-      settings.guestNotify &&
-      templates[event].enabled
-    ) {
-      const body = templates[event].body;
-      const skipThanks =
-        event === "order_thanks" && !settings.feedbackEnabled && templateUsesLink(body);
-      if (!skipThanks)
-        await sendText(tenantId, event, order.guestPhone, renderTemplate(body, values));
+    if (order.guestPhone && settings.guestNotify && guestEvents.includes(event)) {
+      if (placed && (event === "order_received" || event === "order_accepted")) {
+        const welcome =
+          settings.welcomeMessage.trim() ||
+          `Welcome to ${profile.name}, ${order.guestName || "Guest"}.`;
+        await sendText(tenantId, event, order.guestPhone, welcome);
+        await sendText(
+          tenantId,
+          event,
+          order.guestPhone,
+          itemisedOrder(order, settings.currency, values.link),
+        );
+      } else if (templates[event].enabled) {
+        const body = templates[event].body;
+        const skipThanks =
+          event === "order_thanks" && !settings.feedbackEnabled && templateUsesLink(body);
+        if (!skipThanks)
+          await sendText(tenantId, event, order.guestPhone, renderTemplate(body, values));
+      }
     }
     if (event === "order_received" || event === "order_accepted") {
       await notice(
@@ -966,6 +1076,134 @@ async function notifyOrder(tenantId: string, order: PlacedOrder, event: NotifyEv
     }
   } catch (err) {
     console.error("[restaurant-ops] notify failed", err instanceof Error ? err.message : err);
+  }
+}
+
+async function sendDocument(
+  tenantId: string,
+  event: NotifyEvent,
+  phone: string,
+  bytes: Uint8Array,
+  filename: string,
+  caption: string,
+) {
+  const { isOfficialRecipientAllowed, normalizeWaPhone, sendDocumentMessage, uploadMessageMedia } =
+    await import("./whatsapp-cloud");
+  const to = normalizeWaPhone(phone);
+  if (!to) return;
+  if (!isOfficialRecipientAllowed(to)) {
+    await logNotify(
+      tenantId,
+      event,
+      to,
+      "failed",
+      "Recipient not in WA_CLOUD_TEST_RECIPIENTS (local test mode)",
+    );
+    return;
+  }
+  if (!(await insideWindow(tenantId, to))) {
+    await logNotify(tenantId, event, to, "failed", WINDOW_ERROR);
+    return;
+  }
+  try {
+    const uploaded = await uploadMessageMedia({
+      bytes,
+      mimeType: "application/pdf",
+      filename,
+    });
+    if (!uploaded.ok) {
+      await logNotify(tenantId, event, to, "failed", uploaded.message || "Bill PDF was not uploaded");
+      await sendText(tenantId, event, phone, caption);
+      return;
+    }
+    const result = await sendDocumentMessage({
+      to,
+      mediaId: uploaded.id,
+      filename,
+      caption,
+    });
+    if (result.ok) {
+      await logNotify(tenantId, event, to, "sent", "");
+      return;
+    }
+    await logNotify(tenantId, event, to, "failed", result.message || WINDOW_ERROR);
+    await sendText(tenantId, event, phone, caption);
+  } catch (err) {
+    await logNotify(tenantId, event, to, "failed", err instanceof Error ? err.message : WINDOW_ERROR);
+    await sendText(tenantId, event, phone, caption);
+  }
+}
+
+async function reviewPageLink(tenantId: string, fallback: string): Promise<string> {
+  try {
+    const row = await queryOne<any>(
+      `SELECT publicToken FROM ReviewBusiness
+       WHERE tenantId = ? AND deletedAt IS NULL AND status <> 'inactive'
+       ORDER BY createdAt DESC LIMIT 1`,
+      [tenantId],
+    );
+    const tokenValue = String(row?.publicToken || "").trim();
+    if (tokenValue) return `${publicOrigin()}/review/${tokenValue}`;
+  } catch {
+    /* reviews are optional for a new restaurant */
+  }
+  return fallback;
+}
+
+/** Bill PDF plus the Reviews page, which drafts the guest's words with AI. */
+async function notifyPaidBill(tenantId: string, orderId: string) {
+  try {
+    const order = await readOrder(tenantId, orderId);
+    if (!order?.guestPhone || order.paymentStatus !== "paid") return;
+    const settings = await loadSettings(tenantId);
+    if (!settings.guestNotify) return;
+    const [profile, restaurant] = await Promise.all([
+      loadBillProfile(tenantId),
+      restaurantProfile(tenantId),
+    ]);
+    const review = await reviewPageLink(
+      tenantId,
+      `${publicOrigin()}/dine/order/${order.trackingToken}`,
+    );
+    const caption = [
+      `Your bill from ${profile.businessName || restaurant.name} for order #${order.orderNo} is attached.`,
+      `Please leave a short review: ${review}`,
+      "We can help you write it.",
+    ].join(" ");
+    const { billPdfBytes } = await import("../components/restaurant/floor/bill-pdf");
+    const bytes = await billPdfBytes(
+      profile,
+      {
+        orderNo: order.orderNo,
+        tableName: order.tableName,
+        guestName: order.guestName,
+        createdAt: order.createdAt,
+        lines: order.lines.map((line) => ({
+          name: line.name,
+          quantity: line.quantity,
+          lineTotalMinor: line.lineTotalMinor,
+        })),
+        subtotalMinor: order.subtotalMinor,
+        serviceMinor: order.serviceMinor,
+        taxMinor: order.taxMinor,
+        taxLines: order.taxLines,
+        discountMinor: order.discountMinor,
+        totalMinor: order.totalMinor,
+        paidMinor: order.paidMinor,
+        paymentClaimRef: order.paymentClaimRef,
+      },
+      settings.currency,
+    );
+    await sendDocument(
+      tenantId,
+      "order_thanks",
+      order.guestPhone,
+      bytes,
+      `bill-${order.orderNo}.pdf`,
+      caption,
+    );
+  } catch (err) {
+    console.error("[restaurant-ops] bill notify failed", err instanceof Error ? err.message : err);
   }
 }
 
@@ -1037,6 +1275,8 @@ export const placeDineOrderServerFn = createServerFn({ method: "POST" })
         table.tenantId,
         placed,
         placed.status === "accepted" ? "order_accepted" : "order_received",
+        "",
+        true,
       );
       return { ok: true as const, orderNo: placed.orderNo, trackingToken: placed.trackingToken };
     } catch (err) {
@@ -1069,14 +1309,14 @@ async function publicOrder(rawToken: unknown) {
       )
     : null;
   const billQr = await queryOne<any>(
-    "SELECT (paymentQr IS NOT NULL) AS hasQr FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1",
+    "SELECT logo, (paymentQr IS NOT NULL) AS hasQr FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1",
     [row.tenantId],
   ).catch(() => null);
   const upiReady =
-    settings.methods.includes("upi") &&
     (settings.upiId.trim().length > 0 || asNumber(billQr?.hasQr) === 1) &&
     order.balanceMinor > 0 &&
-    order.status !== "cancelled";
+    order.status !== "cancelled" &&
+    order.paymentStatus !== "paid";
   return {
     ok: true as const,
     order,
@@ -1085,6 +1325,7 @@ async function publicOrder(rawToken: unknown) {
     rated: !!feedback,
     googleReviewUrl: settings.googleReviewUrl,
     restaurantName: profile.name,
+    logo: String(billQr?.logo || ""),
     whatsappPhone: normaliseMobile(profile.phone) ? `91${normaliseMobile(profile.phone)}` : "",
     upi: upiReady
       ? { vpa: settings.upiId.trim(), name: settings.upiName.trim() || profile.name }
@@ -1102,6 +1343,33 @@ export const getDineOrderServerFn = createServerFn({ method: "GET" })
       return { ok: false as const, error: schemaHint(err) || "The order could not be loaded" };
     }
   });
+
+async function activeWaiters(
+  tenantId: string,
+): Promise<{ id: string; openCalls: number }[]> {
+  try {
+    const rows = await query<any>(
+      `SELECT s.id,
+         (SELECT COUNT(*) FROM RestaurantStaffRequest r
+           WHERE r.tenantId COLLATE utf8mb4_unicode_ci = s.tenantId COLLATE utf8mb4_unicode_ci
+             AND r.assigneeId COLLATE utf8mb4_unicode_ci = s.id COLLATE utf8mb4_unicode_ci
+             AND r.requestType = 'waiter'
+             AND r.status IN ('open','acknowledged')) AS openCalls
+       FROM SubUser s
+       WHERE s.tenantId = ? AND s.isActive <> 0 AND s.role = 'resto_waiter'`,
+      [tenantId],
+    );
+    return rows.map((row) => ({ id: String(row.id), openCalls: asNumber(row.openCalls) }));
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!/unknown column/i.test(message)) throw err;
+    const rows = await query<any>(
+      `SELECT id FROM SubUser WHERE tenantId = ? AND isActive <> 0 AND role = 'resto_waiter'`,
+      [tenantId],
+    );
+    return rows.map((row) => ({ id: String(row.id), openCalls: 0 }));
+  }
+}
 
 export const createDineRequestServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
@@ -1125,7 +1393,7 @@ export const createDineRequestServerFn = createServerFn({ method: "POST" })
         if (order?.tableId) {
           orderId = String(order.id);
           const row = await queryOne<any>(
-            `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken
+            `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken, assignedStaffId
              FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1`,
             [order.tenantId, order.tableId],
           );
@@ -1149,12 +1417,39 @@ export const createDineRequestServerFn = createServerFn({ method: "POST" })
          WHERE tenantId = ? AND tableId = ? AND requestType = ? AND status IN ('open','acknowledged') LIMIT 1`,
         [table.tenantId, table.id, type],
       );
-      if (open) return { ok: true as const, already: true };
+      if (open) return { ok: true as const, already: true, waiterName: "" };
+      let assigneeId: string | null = null;
+      let waiterName = "";
+      if (type === "waiter") {
+        assigneeId = pickWaiterForCall({
+          tableWaiterId: table.assignedStaffId,
+          waiters: await activeWaiters(table.tenantId),
+        });
+      } else {
+        assigneeId = table.assignedStaffId;
+        if (assigneeId) {
+          const onDuty = await queryOne<any>(
+            `SELECT id FROM SubUser
+             WHERE id = ? AND tenantId = ? AND isActive <> 0
+               AND role IN ('resto_manager','resto_waiter','resto_floor')
+             LIMIT 1`,
+            [assigneeId, table.tenantId],
+          );
+          if (!onDuty) assigneeId = null;
+        }
+      }
+      if (assigneeId) {
+        const who = await queryOne<any>(
+          "SELECT name FROM SubUser WHERE id = ? AND tenantId = ? LIMIT 1",
+          [assigneeId, table.tenantId],
+        );
+        waiterName = String(who?.name || "").trim();
+      }
       const requestId = randomUUID();
       await execute(
         `INSERT INTO RestaurantStaffRequest
-          (id, tenantId, locationId, tableId, tableName, orderId, requestType, note, status, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', NOW())`,
+          (id, tenantId, locationId, tableId, tableName, orderId, requestType, note, status, assigneeId, createdAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, NOW())`,
         [
           requestId,
           table.tenantId,
@@ -1164,6 +1459,7 @@ export const createDineRequestServerFn = createServerFn({ method: "POST" })
           orderId,
           type,
           clip(data.note, 300),
+          assigneeId,
         ],
       );
       const label =
@@ -1176,10 +1472,12 @@ export const createDineRequestServerFn = createServerFn({ method: "POST" })
               : type === "cleaning"
                 ? "Clean table"
                 : "Request";
-      await notice(table.tenantId, `${table.name}: ${label}`, "Requests", requestId);
+      if (type !== "waiter") {
+        await notice(table.tenantId, `${table.name}: ${label}`, "Requests", requestId);
+      }
       const settings = await loadSettings(table.tenantId);
       const templates = await loadTemplates(table.tenantId);
-      if (settings.staffNotify && templates.staff_request.enabled) {
+      if (type !== "waiter" && settings.staffNotify && templates.staff_request.enabled) {
         const profile = await restaurantProfile(table.tenantId);
         const text = renderTemplate(templates.staff_request.body, {
           restaurant: profile.name,
@@ -1189,7 +1487,7 @@ export const createDineRequestServerFn = createServerFn({ method: "POST" })
         for (const phone of settings.staffPhones)
           await sendText(table.tenantId, "staff_request", phone, text);
       }
-      return { ok: true as const, already: false };
+      return { ok: true as const, already: false, waiterName };
     } catch (err) {
       return { ok: false as const, error: schemaHint(err) || "The request could not be sent" };
     }
@@ -1459,7 +1757,7 @@ export const createStaffOrderServerFn = createServerFn({ method: "POST" })
       let table: TableRow | null = null;
       if (data.tableId) {
         const row = await queryOne<any>(
-          `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken
+          `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken, assignedStaffId
            FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1`,
           [session.tenantId, String(data.tableId)],
         );
@@ -1490,7 +1788,7 @@ export const createStaffOrderServerFn = createServerFn({ method: "POST" })
         lines,
         acceptNow: true,
       });
-      await notifyOrder(session.tenantId, placed, "order_accepted");
+      await notifyOrder(session.tenantId, placed, "order_accepted", "", true);
       return { ok: true as const, id: placed.id, orderNo: placed.orderNo };
     } catch (err) {
       return fail(err);
@@ -1564,7 +1862,7 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
           );
         }
         const lineRows = await conn.query(
-          "SELECT quantity, name FROM RestaurantOrderLine WHERE orderId = ?",
+          "SELECT quantity, name, lineTotalMinor FROM RestaurantOrderLine WHERE orderId = ?",
           [data.id],
         );
         return {
@@ -1577,6 +1875,7 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
             lines: (lineRows || []).map((line: any) => ({
               quantity: asNumber(line.quantity),
               name: String(line.name),
+              lineTotalMinor: asNumber(line.lineTotalMinor ?? line.quantity),
             })),
             totalMinor: asNumber(row.totalMinor),
             tableName: tableDisplay(row.tableName, row.service),
@@ -1610,6 +1909,7 @@ export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
       const amount = majorToMinor(data.amount);
       if (amount == null || amount <= 0)
         return { ok: false as const, error: "Enter an amount greater than zero" };
+      let becamePaid = false;
       await withTransaction(async (conn) => {
         const rows = await conn.query(
           "SELECT * FROM RestaurantOrder WHERE tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
@@ -1666,7 +1966,9 @@ export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
           "UPDATE RestaurantOrder SET paidMinor = ?, paymentStatus = ? WHERE tenantId = ? AND id = ?",
           [paid, status, session.tenantId, data.id],
         );
+        if (status === "paid") becamePaid = true;
       });
+      if (becamePaid) await notifyPaidBill(session.tenantId, data.id);
       return { ok: true as const };
     } catch (err) {
       return fail(err);
@@ -1763,9 +2065,11 @@ export const listFloorTablesServerFn = createServerFn({ method: "GET" }).handler
     const rows = await query<any>(
       `SELECT t.id, t.name, t.area, t.seatCapacity, t.state, t.floorStatus, t.qrToken, t.locationId,
               (SELECT COUNT(*) FROM RestaurantOrder o
-                WHERE o.tenantId = t.tenantId AND o.tableId = t.id AND o.status IN (${ACTIVE_SQL})) AS activeOrders,
+                WHERE o.tenantId COLLATE utf8mb4_unicode_ci = t.tenantId COLLATE utf8mb4_unicode_ci
+                  AND o.tableId = t.id AND o.status IN (${ACTIVE_SQL})) AS activeOrders,
               (SELECT COALESCE(SUM(GREATEST(o.totalMinor - o.paidMinor, 0)), 0) FROM RestaurantOrder o
-                WHERE o.tenantId = t.tenantId AND o.tableId = t.id AND o.status IN (${ACTIVE_SQL})) AS openMinor
+                WHERE o.tenantId COLLATE utf8mb4_unicode_ci = t.tenantId COLLATE utf8mb4_unicode_ci
+                  AND o.tableId = t.id AND o.status IN (${ACTIVE_SQL})) AS openMinor
        FROM RestaurantTable t
        WHERE t.tenantId = ? ${scope.sql}
        ORDER BY t.displayOrder, t.name`,
@@ -2061,14 +2365,32 @@ export const listStaffRequestsServerFn = createServerFn({ method: "POST" })
       const params: unknown[] = [session.tenantId, ...scope.params];
       if (data.view !== "open") params.push(new Date(Date.now() - 7 * 86400000));
       const rows = await query<any>(
-        `SELECT r.*, o.guestName, o.guestPhone, o.orderNo
+        `SELECT r.*, o.guestName, o.guestPhone, o.orderNo, s.name AS assigneeName
          FROM RestaurantStaffRequest r
-         LEFT JOIN RestaurantOrder o ON o.id = r.orderId AND o.tenantId = r.tenantId
+         LEFT JOIN RestaurantOrder o
+           ON o.id = r.orderId
+          AND o.tenantId COLLATE utf8mb4_unicode_ci = r.tenantId COLLATE utf8mb4_unicode_ci
+         LEFT JOIN SubUser s
+           ON s.id = r.assigneeId
+          AND s.tenantId COLLATE utf8mb4_unicode_ci = r.tenantId COLLATE utf8mb4_unicode_ci
          WHERE r.tenantId = ? ${scope.sql}
          ${data.view === "open" ? "AND r.status IN ('open','acknowledged')" : "AND r.createdAt >= ?"}
          ORDER BY r.createdAt ASC LIMIT 300`,
         params,
-      );
+      ).catch(async (err) => {
+        if (!/unknown column/i.test(err instanceof Error ? err.message : String(err))) throw err;
+        return query<any>(
+          `SELECT r.*, o.guestName, o.guestPhone, o.orderNo
+           FROM RestaurantStaffRequest r
+           LEFT JOIN RestaurantOrder o
+             ON o.id = r.orderId
+            AND o.tenantId COLLATE utf8mb4_unicode_ci = r.tenantId COLLATE utf8mb4_unicode_ci
+           WHERE r.tenantId = ? ${scope.sql}
+           ${data.view === "open" ? "AND r.status IN ('open','acknowledged')" : "AND r.createdAt >= ?"}
+           ORDER BY r.createdAt ASC LIMIT 300`,
+          params,
+        );
+      });
       return {
         ok: true as const,
         requests: rows.map((row) => ({
@@ -2081,6 +2403,8 @@ export const listStaffRequestsServerFn = createServerFn({ method: "POST" })
           guestName: String(row.guestName || ""),
           guestPhone: String(row.guestPhone || ""),
           orderNo: row.orderNo == null ? null : asNumber(row.orderNo),
+          assigneeId: row.assigneeId ? String(row.assigneeId) : "",
+          assigneeName: row.assigneeName ? String(row.assigneeName) : "",
         })),
       };
     } catch (err) {
@@ -2643,20 +2967,36 @@ export const listFeedbackServerFn = createServerFn({ method: "POST" })
 export const listFloorTeamServerFn = createServerFn({ method: "GET" }).handler(async () => {
   try {
     const session = await requireFloor("team");
-    const rows = await query<any>(
-      `SELECT id, name, email, role, isActive FROM SubUser
-       WHERE tenantId = ? AND role IN ('resto_manager','resto_waiter','resto_floor')
-       ORDER BY name`,
-      [session.tenantId],
-    );
+    const [rows, tables] = await Promise.all([
+      query<any>(
+        `SELECT id, name, email, role, isActive FROM SubUser
+         WHERE tenantId = ? AND role IN ('resto_manager','resto_waiter','resto_floor')
+         ORDER BY name`,
+        [session.tenantId],
+      ),
+      query<any>(
+        `SELECT id, name, area, assignedStaffId FROM RestaurantTable
+         WHERE tenantId = ? AND state = 'active'
+         ORDER BY displayOrder, name`,
+        [session.tenantId],
+      ),
+    ]);
+    const picks = tables.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || "Table"),
+      area: String(row.area || ""),
+      staffId: row.assignedStaffId ? String(row.assignedStaffId) : "",
+    }));
     return {
       ok: true as const,
+      tables: picks,
       team: rows.map((row) => ({
         id: String(row.id),
         name: String(row.name),
         email: String(row.email),
         role: String(row.role),
         active: asNumber(row.isActive) !== 0,
+        tableIds: picks.filter((table) => table.staffId === String(row.id)).map((table) => table.id),
       })),
     };
   } catch (err) {
@@ -2681,6 +3021,31 @@ async function emailTaken(email: string, exceptId?: string): Promise<boolean> {
     params,
   );
   return !!location;
+}
+
+function chosenTableIds(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return [
+    ...new Set(
+      value
+        .map((id) => String(id).trim())
+        .filter((id) => id.length > 0 && id.length <= 64),
+    ),
+  ].slice(0, 300);
+}
+
+/** Gives this person the ticked tables and takes away any they no longer cover. */
+async function assignTables(tenantId: string, staffId: string, tableIds: string[]) {
+  await execute(
+    "UPDATE RestaurantTable SET assignedStaffId = NULL WHERE tenantId = ? AND assignedStaffId = ?",
+    [tenantId, staffId],
+  );
+  if (tableIds.length === 0) return;
+  const marks = tableIds.map(() => "?").join(", ");
+  await execute(
+    `UPDATE RestaurantTable SET assignedStaffId = ? WHERE tenantId = ? AND id IN (${marks})`,
+    [staffId, tenantId, ...tableIds],
+  );
 }
 
 export const saveFloorUserServerFn = createServerFn({ method: "POST" })
@@ -2714,6 +3079,8 @@ export const saveFloorUserServerFn = createServerFn({ method: "POST" })
           params,
         );
         if (result.affectedRows === 0) return { ok: false as const, error: "Login not found" };
+        const tables = chosenTableIds(data.tableIds);
+        if (tables) await assignTables(session.tenantId, String(data.id), tables);
         return { ok: true as const };
       }
       const problem = validateFloorPassword(data.password);
@@ -2722,11 +3089,14 @@ export const saveFloorUserServerFn = createServerFn({ method: "POST" })
         return { ok: false as const, error: "That email is already in use" };
       const bcrypt = await import("bcryptjs");
       const hash = await bcrypt.hash(String(data.password), 10);
+      const id = randomUUID();
       await execute(
         `INSERT INTO SubUser (id, tenantId, name, email, phone, role, password, isActive, createdAt)
          VALUES (?, ?, ?, ?, NULL, ?, ?, 1, NOW())`,
-        [randomUUID(), session.tenantId, name, email, role, hash],
+        [id, session.tenantId, name, email, role, hash],
       );
+      const tables = chosenTableIds(data.tableIds);
+      if (tables) await assignTables(session.tenantId, id, tables);
       return { ok: true as const };
     } catch (err) {
       const message = err instanceof Error ? err.message : "";
@@ -2761,6 +3131,10 @@ export const deleteFloorUserServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("team");
+      await execute(
+        "UPDATE RestaurantTable SET assignedStaffId = NULL WHERE tenantId = ? AND assignedStaffId = ?",
+        [session.tenantId, data.id],
+      );
       await execute("DELETE FROM SubUserSession WHERE subUserId = ?", [data.id]);
       const result = await execute(
         `DELETE FROM SubUser WHERE tenantId = ? AND id = ? AND role IN ('resto_manager','resto_waiter','resto_floor')`,
@@ -2906,7 +3280,9 @@ export const listFloorPaymentsServerFn = createServerFn({ method: "POST" })
         `SELECT p.id, p.method, p.amountMinor, p.reference, p.refunded, p.createdAt,
                 o.orderNo, o.tableName, o.service, o.id AS orderId
          FROM RestaurantOrderPayment p
-         JOIN RestaurantOrder o ON o.id = p.orderId AND o.tenantId = p.tenantId
+         JOIN RestaurantOrder o
+           ON o.id = p.orderId
+          AND o.tenantId COLLATE utf8mb4_unicode_ci = p.tenantId COLLATE utf8mb4_unicode_ci
          WHERE p.tenantId = ? ${scope.sql} AND p.createdAt >= ? AND p.createdAt < ?
          ORDER BY p.createdAt DESC LIMIT 200`,
         [session.tenantId, ...scope.params, start, end],
@@ -2940,7 +3316,7 @@ export const listFloorPaymentsServerFn = createServerFn({ method: "POST" })
 
 export const listFloorNoticesServerFn = createServerFn({ method: "GET" }).handler(async () => {
   try {
-    const session = await requireFloor("overview");
+    const session = await requireFloor("requests.read");
     const rows = await query<any>(
       `SELECT id, title, body, tab, readAt, createdAt FROM RestaurantFloorNotice
        WHERE tenantId = ? ORDER BY createdAt DESC LIMIT 40`,
@@ -2966,7 +3342,7 @@ export const markFloorNoticeReadServerFn = createServerFn({ method: "POST" })
   .validator((data: { id?: string }) => ({ id: String(data?.id ?? "") }))
   .handler(async ({ data }) => {
     try {
-      const session = await requireFloor("overview");
+      const session = await requireFloor("requests.read");
       await execute(
         "UPDATE RestaurantFloorNotice SET readAt = NOW() WHERE tenantId = ? AND id = ? AND readAt IS NULL",
         [session.tenantId, data.id],
@@ -2980,7 +3356,7 @@ export const markFloorNoticeReadServerFn = createServerFn({ method: "POST" })
 export const markAllFloorNoticesReadServerFn = createServerFn({ method: "POST" }).handler(
   async () => {
     try {
-      const session = await requireFloor("overview");
+      const session = await requireFloor("requests.read");
       await execute(
         "UPDATE RestaurantFloorNotice SET readAt = NOW() WHERE tenantId = ? AND readAt IS NULL",
         [session.tenantId],
@@ -3091,6 +3467,7 @@ interface BillProfile {
   signature: string;
   stamp: string;
   paymentQr: string;
+  taxes: { name: string; hundredths: number }[];
 }
 
 async function loadBillProfile(tenantId: string): Promise<BillProfile> {
@@ -3108,12 +3485,13 @@ async function loadBillProfile(tenantId: string): Promise<BillProfile> {
     signature: String(row?.signature || ""),
     stamp: String(row?.stamp || ""),
     paymentQr: String(row?.paymentQr || ""),
+    taxes: parseGstLines(row?.taxes),
   };
 }
 
 export const getBillProfileServerFn = createServerFn({ method: "GET" }).handler(async () => {
   try {
-    const session = await requireFloor("payments.record");
+    const session = await requireFloor("billing");
     const [profile, settings] = await Promise.all([
       loadBillProfile(session.tenantId),
       loadSettings(session.tenantId),
@@ -3134,7 +3512,7 @@ export const saveBillProfileServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
   .handler(async ({ data }) => {
     try {
-      const session = await requireFloor("qrSettings");
+      const session = await requireFloor("billing");
       const businessName = clip(data.businessName, 160);
       if (!businessName) return { ok: false as const, error: "Type the business name" };
       const images: (string | null)[] = [];
@@ -3150,14 +3528,16 @@ export const saveBillProfileServerFn = createServerFn({ method: "POST" })
       const upiId = clip(data.upiId, 80);
       if (upiId && !/^[\w.-]{2,}@[A-Za-z]{2,}$/.test(upiId))
         return { ok: false as const, error: "A UPI ID looks like name@bank" };
+      const taxes = parseGstLines(data.taxes);
       await execute(
         `INSERT INTO RestaurantBillProfile
-          (tenantId, businessName, address, contact, taxId, terms, logo, signature, stamp, paymentQr)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (tenantId, businessName, address, contact, taxId, terms, logo, signature, stamp, paymentQr, taxes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE
            businessName = VALUES(businessName), address = VALUES(address), contact = VALUES(contact),
            taxId = VALUES(taxId), terms = VALUES(terms), logo = VALUES(logo),
-           signature = VALUES(signature), stamp = VALUES(stamp), paymentQr = VALUES(paymentQr)`,
+           signature = VALUES(signature), stamp = VALUES(stamp), paymentQr = VALUES(paymentQr),
+           taxes = VALUES(taxes)`,
         [
           session.tenantId,
           businessName,
@@ -3166,14 +3546,56 @@ export const saveBillProfileServerFn = createServerFn({ method: "POST" })
           clip(data.taxId, 40),
           clip(data.terms, 1500),
           ...images,
+          JSON.stringify(taxes),
         ],
       );
       await execute(
-        `INSERT INTO RestaurantOpsSettings (tenantId, upiId, upiName) VALUES (?, ?, ?)
-         ON DUPLICATE KEY UPDATE upiId = VALUES(upiId), upiName = VALUES(upiName)`,
-        [session.tenantId, upiId, clip(data.upiName, 80)],
+        `INSERT INTO RestaurantOpsSettings (tenantId, upiId, upiName, taxHundredths) VALUES (?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE upiId = VALUES(upiId), upiName = VALUES(upiName), taxHundredths = VALUES(taxHundredths)`,
+        [session.tenantId, upiId, clip(data.upiName, 80), gstHundredths(taxes)],
       );
       return { ok: true as const };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+/** The mark shown on the dashboard, the kitchen screen and printed bills. */
+export const getRestaurantMarkServerFn = createServerFn({ method: "GET" }).handler(async () => {
+  try {
+    const session = await requireFloor("overview");
+    const profile = await loadBillProfile(session.tenantId);
+    return { ok: true as const, logo: profile.logo, name: profile.businessName };
+  } catch (err) {
+    return fail(err);
+  }
+});
+
+export const saveRestaurantLogoServerFn = createServerFn({ method: "POST" })
+  .validator((data: { logo?: string }) => ({ logo: String(data?.logo ?? "") }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("billing");
+      const logo = cleanPhoto(data.logo);
+      if (logo === "bad") {
+        return { ok: false as const, error: "Use a PNG, JPEG or WebP logo under 5 MB" };
+      }
+      const current = await loadBillProfile(session.tenantId);
+      await execute(
+        `INSERT INTO RestaurantBillProfile (tenantId, businessName, logo)
+         VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE logo = VALUES(logo)`,
+        [session.tenantId, current.businessName || "Restaurant", logo],
+      );
+      if (logo == null) {
+        const photoTable =
+          session.role === "location" ? "Location" : session.role === "admin" ? "User" : "SubUser";
+        await execute(`UPDATE ${photoTable} SET profilePhoto = NULL WHERE id = ? AND tenantId = ?`, [
+          session.id,
+          session.tenantId,
+        ]);
+      }
+      return { ok: true as const, logo: logo ?? "" };
     } catch (err) {
       return fail(err);
     }
@@ -3234,23 +3656,46 @@ export const claimDinePaymentServerFn = createServerFn({ method: "POST" })
           )
         : null;
       if (!row) return { ok: false as const, error: "This order link is not valid" };
-      if (
-        row.status === "cancelled" ||
-        balanceMinor(asNumber(row.totalMinor), asNumber(row.paidMinor)) <= 0
-      ) {
+      if (row.status === "cancelled") {
         return { ok: false as const, error: "Nothing is due on this order" };
       }
-      await execute(
-        "UPDATE RestaurantOrder SET paymentClaimRef = ?, paymentClaimedAt = NOW() WHERE tenantId = ? AND id = ?",
-        [data.reference, row.tenantId, row.id],
-      );
-      await notice(
-        String(row.tenantId),
-        `Payment to confirm: order #${asNumber(row.orderNo)} ${String(row.tableName || "")}`.trim(),
-        "Payments",
-        String(row.id),
-      );
-      return { ok: true as const };
+      if (balanceMinor(asNumber(row.totalMinor), asNumber(row.paidMinor)) <= 0) {
+        return { ok: true as const, paid: true };
+      }
+      const markedPaid = await withTransaction(async (conn) => {
+        const rows = await conn.query(
+          "SELECT * FROM RestaurantOrder WHERE trackingToken = ? LIMIT 1 FOR UPDATE",
+          [tracking],
+        );
+        const locked = rows?.[0];
+        if (!locked) throw new FloorError("This order link is not valid");
+        const due = balanceMinor(asNumber(locked.totalMinor), asNumber(locked.paidMinor));
+        if (locked.status === "cancelled" || due <= 0) return false;
+        const reference = data.reference || "UPI";
+        await conn.query(
+          `INSERT INTO RestaurantOrderPayment
+            (id, orderId, tenantId, method, amountMinor, reference, refunded, createdAt)
+           VALUES (?, ?, ?, 'upi', ?, ?, 0, NOW())`,
+          [randomUUID(), locked.id, locked.tenantId, due, reference],
+        );
+        await conn.query(
+          `UPDATE RestaurantOrder
+             SET paidMinor = ?, paymentStatus = 'paid', paymentClaimRef = ?, paymentClaimedAt = NOW()
+           WHERE id = ?`,
+          [asNumber(locked.paidMinor) + due, reference, locked.id],
+        );
+        return true;
+      });
+      if (markedPaid) {
+        await notice(
+          String(row.tenantId),
+          `Payment received: order #${asNumber(row.orderNo)} ${String(row.tableName || "")}`.trim(),
+          "Payments",
+          String(row.id),
+        );
+        await notifyPaidBill(String(row.tenantId), String(row.id));
+      }
+      return { ok: true as const, paid: true };
     } catch (err) {
       return fail(err);
     }

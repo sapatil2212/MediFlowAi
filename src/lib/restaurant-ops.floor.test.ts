@@ -4,6 +4,11 @@ import {
   googleReviewProblem,
   floorAllows,
   filterRestaurantDashboardTabs,
+  hearsTableCall,
+  hearsStaffRequest,
+  pickWaiterForCall,
+  computeBill,
+  parseGstLines,
   PUBLIC_ORDER_LIMIT,
   PUBLIC_REQUEST_LIMIT,
   categoryOwnershipError,
@@ -28,14 +33,92 @@ describe("restaurant floor completion rules", () => {
   });
 
   it("gives floor logins their own account page and keeps it off the admin sidebar", () => {
-    const tabs = ["Overview", "Settings", "My Account", "Floor Team"];
+    const tabs = ["Overview", "Settings", "My Account", "Staff"];
     expect(filterRestaurantDashboardTabs("admin", tabs)).not.toContain("My Account");
     expect(filterRestaurantDashboardTabs("resto_manager", tabs)).toContain("My Account");
-    expect(filterRestaurantDashboardTabs("resto_waiter", tabs)).toContain("My Account");
+    expect(filterRestaurantDashboardTabs("resto_manager", tabs)).toContain("Settings");
+    expect(filterRestaurantDashboardTabs("resto_waiter", ["Overview", "Live Orders", "Requests", "Reviews"])).toEqual([
+      "Live Orders",
+      "Requests",
+    ]);
     expect(filterRestaurantDashboardTabs("resto_floor", tabs)).toContain("My Account");
     expect(floorAllows("resto_manager", "account.self")).toBe(true);
+    expect(floorAllows("resto_manager", "sales")).toBe(true);
+    expect(floorAllows("resto_manager", "team")).toBe(true);
     expect(floorAllows("admin", "account.self")).toBe(false);
     expect(floorAllows("resto_floor", "orders.write")).toBe(false);
+    expect(floorAllows("resto_waiter", "overview")).toBe(false);
+    expect(floorAllows("resto_manager", "billing")).toBe(true);
+    expect(floorAllows("resto_waiter", "billing")).toBe(false);
+    expect(filterRestaurantDashboardTabs("resto_manager", ["Billing Setup", "Sales"])).toEqual([
+      "Billing Setup",
+      "Sales",
+    ]);
+  });
+
+  it("rings a table call only for the person covering that table", () => {
+    expect(hearsTableCall("", "waiter-1")).toBe(true);
+    expect(hearsTableCall(null, "waiter-1")).toBe(true);
+    expect(hearsTableCall("waiter-1", "waiter-1")).toBe(true);
+    expect(hearsTableCall("waiter-1", "waiter-2")).toBe(false);
+    expect(hearsTableCall("waiter-1", "admin-1")).toBe(false);
+  });
+
+  it("assigns a waiter call to a free waiter and alerts only that waiter", () => {
+    expect(hearsStaffRequest("waiter", "", "waiter-1")).toBe(false);
+    expect(hearsStaffRequest("waiter", "waiter-1", "waiter-2")).toBe(false);
+    expect(hearsStaffRequest("waiter", "waiter-1", "waiter-1")).toBe(true);
+    expect(hearsStaffRequest("water", "", "waiter-1")).toBe(true);
+    expect(
+      pickWaiterForCall({
+        tableWaiterId: "waiter-1",
+        waiters: [
+          { id: "waiter-1", openCalls: 0 },
+          { id: "waiter-2", openCalls: 0 },
+        ],
+      }),
+    ).toBe("waiter-1");
+    expect(
+      pickWaiterForCall({
+        tableWaiterId: "waiter-1",
+        waiters: [
+          { id: "waiter-1", openCalls: 2 },
+          { id: "waiter-2", openCalls: 0 },
+        ],
+      }),
+    ).toBe("waiter-2");
+    expect(
+      pickWaiterForCall({
+        tableWaiterId: "manager-1",
+        waiters: [
+          { id: "waiter-2", openCalls: 3 },
+          { id: "waiter-1", openCalls: 1 },
+        ],
+      }),
+    ).toBe("waiter-1");
+    expect(pickWaiterForCall({ tableWaiterId: null, waiters: [] })).toBeNull();
+  });
+
+  it("adds named GST lines instead of one tax rate", () => {
+    const bill = computeBill({
+      subtotalMinor: 20000,
+      serviceHundredths: 0,
+      taxHundredths: 1800,
+      discountMinor: 0,
+      taxes: [
+        { name: "CGST", hundredths: 250 },
+        { name: "SGST", hundredths: 250 },
+      ],
+    });
+    expect(bill.taxLines).toEqual([
+      { name: "CGST", minor: 500 },
+      { name: "SGST", minor: 500 },
+    ]);
+    expect(bill.taxMinor).toBe(1000);
+    expect(bill.totalMinor).toBe(21000);
+    expect(parseGstLines('[{"name":"IGST","hundredths":500}]')).toEqual([
+      { name: "IGST", hundredths: 500 },
+    ]);
   });
 });
 

@@ -6,16 +6,17 @@ import {
   CreditCard,
   Globe,
   Loader2,
-  MessageCircle,
   Percent,
+  Plus,
   QrCode,
   Smartphone,
   Star,
+  Trash2,
   Wallet,
   Wifi,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, type ComponentType, type FormEvent, type ReactNode } from "react";
 
 import { Switch } from "../../ui/switch";
 import {
@@ -25,7 +26,9 @@ import {
   type PaymentMethod,
 } from "../../../lib/restaurant-ops";
 import {
+  getBillProfileServerFn,
   getOpsSettingsServerFn,
+  saveBillProfileServerFn,
   saveOpsSettingsServerFn,
 } from "../../../lib/restaurant-ops.server";
 import { cn } from "../../../lib/utils";
@@ -47,21 +50,39 @@ const SAMPLE_SUBTOTAL_MINOR = 100000;
 const inputClass =
   "block w-full rounded-xl border border-zinc-200 bg-white px-3.5 py-2.5 text-xs font-medium text-zinc-800 placeholder:text-zinc-400 transition-colors focus:border-brand focus:outline-none focus:ring-2 focus:ring-brand/15";
 
+function WhatsAppMark({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M20.52 3.48A11.86 11.86 0 0 0 12.06 0C5.5 0 .16 5.33.16 11.89c0 2.1.55 4.14 1.6 5.95L0 24l6.3-1.65a11.9 11.9 0 0 0 5.75 1.47h.01c6.56 0 11.9-5.34 11.9-11.9 0-3.18-1.24-6.16-3.44-8.44zM12.06 21.8a9.86 9.86 0 0 1-5.02-1.37l-.36-.21-3.74.98 1-3.64-.23-.37a9.84 9.84 0 0 1-1.51-5.26c0-5.45 4.44-9.88 9.9-9.88 2.64 0 5.12 1.03 6.99 2.9a9.82 9.82 0 0 1 2.89 6.98c0 5.45-4.44 9.87-9.92 9.87zm5.42-7.4c-.3-.15-1.76-.87-2.03-.97-.27-.1-.47-.15-.67.15-.2.3-.77.96-.94 1.16-.17.2-.35.22-.64.07-.3-.15-1.25-.46-2.38-1.47-.88-.78-1.47-1.75-1.64-2.05-.17-.3-.02-.46.13-.6.13-.14.3-.35.45-.52.15-.17.2-.3.3-.5.1-.2.05-.37-.02-.52-.08-.15-.67-1.61-.92-2.2-.24-.58-.49-.5-.67-.51h-.57c-.2 0-.52.07-.79.37-.27.3-1.04 1.02-1.04 2.48s1.06 2.88 1.21 3.08c.15.2 2.1 3.2 5.08 4.49.71.3 1.26.49 1.69.63.71.23 1.36.2 1.87.12.57-.08 1.76-.72 2.01-1.41.25-.7.25-1.29.17-1.41-.07-.13-.27-.2-.57-.35z"
+      />
+    </svg>
+  );
+}
+
 function Card({
   icon: Icon,
   title,
   description,
+  iconClass,
   children,
 }: {
-  icon: LucideIcon;
+  icon: LucideIcon | ComponentType<{ className?: string }>;
   title: string;
   description: string;
+  iconClass?: string;
   children: ReactNode;
 }) {
   return (
-    <section className="rounded-2xl border border-zinc-200 bg-white shadow-xs">
+    <section className="rounded-2xl border border-zinc-200 bg-white">
       <header className="flex items-center gap-3 border-b border-zinc-100 px-5 py-4">
-        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand/10 text-brand">
+        <span
+          className={cn(
+            "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand/10 text-brand",
+            iconClass,
+          )}
+        >
           <Icon className="h-4 w-4" />
         </span>
         <div className="min-w-0">
@@ -131,21 +152,57 @@ export function QrSettings() {
   const [saving, setSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [letterhead, setLetterhead] = useState<{
+    businessName: string;
+    address: string;
+    contact: string;
+    taxId: string;
+    terms: string;
+    logo: string;
+    signature: string;
+    stamp: string;
+    paymentQr: string;
+    upiId: string;
+    upiName: string;
+  } | null>(null);
 
   useEffect(() => {
-    void getOpsSettingsServerFn().then((res) => {
+    void Promise.all([getOpsSettingsServerFn(), getBillProfileServerFn()]).then(([res, bill]) => {
       if (!res.ok) {
         setError(res.error);
         return;
       }
+      const named = bill.ok ? bill.profile.taxes : [];
+      const taxRows =
+        named.length > 0
+          ? named.map((line) => ({ name: line.name, percent: String(line.hundredths / 100) }))
+          : res.settings.taxHundredths
+            ? [{ name: "Tax", percent: String(res.settings.taxHundredths / 100) }]
+            : [];
       const loaded: Form = {
         ...res.settings,
         taxPercent: res.settings.taxHundredths / 100,
         servicePercent: res.settings.serviceHundredths / 100,
         staffPhones: res.settings.staffPhones.join(", "),
+        taxRows,
       };
       setForm(loaded);
       setSaved(JSON.stringify(loaded));
+      if (bill.ok) {
+        setLetterhead({
+          businessName: bill.profile.businessName,
+          address: bill.profile.address,
+          contact: bill.profile.contact,
+          taxId: bill.profile.taxId,
+          terms: bill.profile.terms,
+          logo: bill.profile.logo,
+          signature: bill.profile.signature,
+          stamp: bill.profile.stamp,
+          paymentQr: bill.profile.paymentQr,
+          upiId: bill.upiId,
+          upiName: bill.upiName,
+        });
+      }
     });
   }, []);
 
@@ -169,10 +226,20 @@ export function QrSettings() {
 
   const methods = Array.isArray(form.methods) ? (form.methods as string[]) : [];
   const currency = text("currency") || "INR";
+  const taxRows = Array.isArray(form.taxRows)
+    ? (form.taxRows as { name: string; percent: string }[])
+    : [];
+  const namedTaxes = taxRows
+    .map((row) => ({
+      name: row.name.trim().slice(0, 24),
+      hundredths: Math.round(Number(row.percent) * 100),
+    }))
+    .filter((row) => row.name && row.hundredths > 0 && row.hundredths <= 10_000);
   const bill = computeBill({
     subtotalMinor: SAMPLE_SUBTOTAL_MINOR,
     serviceHundredths: Math.round(Number(form.servicePercent) * 100) || 0,
-    taxHundredths: Math.round(Number(form.taxPercent) * 100) || 0,
+    taxHundredths: 0,
+    taxes: namedTaxes,
     discountMinor: 0,
   });
   const dirty = JSON.stringify(form) !== saved;
@@ -191,16 +258,33 @@ export function QrSettings() {
       const res = await saveOpsSettingsServerFn({
         data: {
           ...form,
-          taxHundredths: Math.round(Number(form.taxPercent) * 100),
+          taxHundredths: Math.min(
+            10_000,
+            namedTaxes.reduce((sum, row) => sum + row.hundredths, 0),
+          ),
           serviceHundredths: Math.round(Number(form.servicePercent) * 100),
           methods: form.methods,
         },
       });
-      if (!res.ok) setError(res.error);
-      else {
-        setSaved(snapshot);
-        setJustSaved(true);
+      if (!res.ok) {
+        setError(res.error);
+        return;
       }
+      if (letterhead) {
+        const billSave = await saveBillProfileServerFn({
+          data: {
+            ...letterhead,
+            businessName: letterhead.businessName || "Restaurant",
+            taxes: namedTaxes,
+          },
+        });
+        if (!billSave.ok) {
+          setError(billSave.error);
+          return;
+        }
+      }
+      setSaved(snapshot);
+      setJustSaved(true);
     } catch {
       setError("Could not save the settings. Check your connection and try again.");
     } finally {
@@ -254,7 +338,7 @@ export function QrSettings() {
           </Card>
 
           <Card icon={Percent} title="Charges and tax" description="Added to every table bill">
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 sm:grid-cols-2">
               <Field label="Currency">
                 <input
                   value={text("currency", "INR")}
@@ -275,18 +359,91 @@ export function QrSettings() {
                   className={inputClass}
                 />
               </Field>
-              <Field label="Tax %">
-                <input
-                  type="number"
-                  inputMode="decimal"
-                  min={0}
-                  max={100}
-                  step="0.01"
-                  value={text("taxPercent", "0")}
-                  onChange={(event) => set("taxPercent", event.target.value)}
-                  className={inputClass}
-                />
-              </Field>
+            </div>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                  Custom taxes
+                </p>
+                <button
+                  type="button"
+                  onClick={() => set("taxRows", [...taxRows, { name: "", percent: "" }])}
+                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-bold text-brand"
+                >
+                  <Plus className="h-3 w-3" /> Add tax
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  ["CGST", "2.5"],
+                  ["SGST", "2.5"],
+                  ["IGST", "5"],
+                  ["VAT", "5"],
+                ].map(([name, percent]) => (
+                  <button
+                    key={name}
+                    type="button"
+                    onClick={() =>
+                      set(
+                        "taxRows",
+                        taxRows.some((row) => row.name.toLowerCase() === name.toLowerCase())
+                          ? taxRows
+                          : [...taxRows, { name, percent }],
+                      )
+                    }
+                    className="cursor-pointer rounded-full border border-zinc-200 bg-white px-2.5 py-1 text-[10px] font-bold text-zinc-600"
+                  >
+                    {name} {percent}%
+                  </button>
+                ))}
+              </div>
+              {taxRows.length === 0 ? (
+                <p className="text-[11px] text-zinc-500">
+                  No tax yet. Add any name and rate, for example CGST 2.5 and SGST 2.5.
+                </p>
+              ) : null}
+              {taxRows.map((line, index) => (
+                <div key={index} className="flex gap-2">
+                  <input
+                    value={line.name}
+                    aria-label={`Tax ${index + 1} name`}
+                    placeholder="CGST"
+                    maxLength={24}
+                    onChange={(event) =>
+                      set(
+                        "taxRows",
+                        taxRows.map((row, at) =>
+                          at === index ? { ...row, name: event.target.value } : row,
+                        ),
+                      )
+                    }
+                    className={inputClass}
+                  />
+                  <input
+                    value={line.percent}
+                    aria-label={`Tax ${index + 1} percent`}
+                    inputMode="decimal"
+                    placeholder="2.5"
+                    onChange={(event) =>
+                      set(
+                        "taxRows",
+                        taxRows.map((row, at) =>
+                          at === index ? { ...row, percent: event.target.value } : row,
+                        ),
+                      )
+                    }
+                    className={inputClass}
+                  />
+                  <button
+                    type="button"
+                    aria-label={`Remove tax ${index + 1}`}
+                    onClick={() => set("taxRows", taxRows.filter((_, at) => at !== index))}
+                    className="cursor-pointer rounded-xl px-2 text-rose-500 hover:bg-rose-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
             </div>
             <dl className="space-y-1.5 rounded-xl bg-zinc-50 px-4 py-3 text-[11px] text-zinc-500">
               <div className="flex justify-between">
@@ -297,10 +454,19 @@ export function QrSettings() {
                 <dt>Service charge</dt>
                 <dd>{formatMoney(bill.serviceMinor, currency)}</dd>
               </div>
-              <div className="flex justify-between">
-                <dt>Tax</dt>
-                <dd>{formatMoney(bill.taxMinor, currency)}</dd>
-              </div>
+              {bill.taxLines.length ? (
+                bill.taxLines.map((line) => (
+                  <div key={line.name} className="flex justify-between">
+                    <dt>{line.name}</dt>
+                    <dd>{formatMoney(line.minor, currency)}</dd>
+                  </div>
+                ))
+              ) : (
+                <div className="flex justify-between">
+                  <dt>Tax</dt>
+                  <dd>{formatMoney(0, currency)}</dd>
+                </div>
+              )}
               <div className="flex justify-between border-t border-zinc-200 pt-1.5 text-xs font-bold text-zinc-900">
                 <dt>Guest pays</dt>
                 <dd>{formatMoney(bill.totalMinor, currency)}</dd>
@@ -431,7 +597,8 @@ export function QrSettings() {
           </Card>
 
           <Card
-            icon={MessageCircle}
+            icon={WhatsAppMark}
+            iconClass="bg-[#25D366]/15 text-[#25D366]"
             title="WhatsApp notifications"
             description="Messages sent as orders move along"
           >
@@ -465,7 +632,7 @@ export function QrSettings() {
         </div>
       </div>
 
-      <div className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white/95 px-5 py-3 shadow-lg backdrop-blur">
+      <div className="sticky bottom-0 z-20 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white/95 px-5 py-3 backdrop-blur">
         <p role="status" className="min-w-0 text-xs font-semibold">
           {error ? (
             <span className="text-rose-600">{error}</span>

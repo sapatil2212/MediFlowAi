@@ -48,6 +48,7 @@ export function BillingSetup() {
   const [currency, setCurrency] = useState("INR");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [taxes, setTaxes] = useState<{ name: string; percent: string }[]>([]);
 
   useEffect(() => {
     void getBillProfileServerFn().then((res) => {
@@ -55,6 +56,12 @@ export function BillingSetup() {
       else {
         setCurrency(res.currency);
         setForm({ ...res.profile, upiId: res.upiId, upiName: res.upiName });
+        setTaxes(
+          (res.profile.taxes ?? []).map((line) => ({
+            name: line.name,
+            percent: String(line.hundredths / 100),
+          })),
+        );
       }
     });
   }, []);
@@ -85,7 +92,13 @@ export function BillingSetup() {
     if (!form) return;
     setSaving(true);
     try {
-      const res = await saveBillProfileServerFn({ data: { ...form } });
+      const gst = taxes
+        .map((line) => ({
+          name: line.name.trim(),
+          hundredths: Math.round(Number(line.percent) * 100),
+        }))
+        .filter((line) => line.name && line.hundredths > 0);
+      const res = await saveBillProfileServerFn({ data: { ...form, taxes: gst } });
       setMessage(res.ok ? { ok: true, text: "Saved" } : { ok: false, text: res.error });
     } catch {
       setMessage({ ok: false, text: "Could not save. Check your connection and try again." });
@@ -147,10 +160,92 @@ export function BillingSetup() {
     <div className="space-y-5">
       <div className="grid items-start gap-5 xl:grid-cols-2">
         <Panel title="Bill format" hint="Printed on every PDF bill. Images are optional.">
-          {field("businessName", "Business name", "Restaurant name")}
-          {field("address", "Address", "Street, city, PIN")}
-          {field("contact", "Contact information", "Phone, email")}
-          {field("taxId", "GSTIN / tax ID (optional)", "")}
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {field("businessName", "Business name", "SAP Restaurant")}
+            {field("address", "Address", "6, Adsul Apartment, Lane No. 7, Karve Nagar")}
+            {field("contact", "Contact information", "7745868073")}
+            {field("taxId", "GSTIN / tax ID (optional)", "")}
+          </div>
+          <div className="space-y-2 rounded-2xl bg-zinc-50 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className={labelClass}>GST and other taxes</p>
+              <button
+                type="button"
+                onClick={() => setTaxes((rows) => [...rows, { name: "", percent: "" }])}
+                className="cursor-pointer text-[11px] font-bold text-brand"
+              >
+                Add tax
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                ["CGST", "2.5"],
+                ["SGST", "2.5"],
+                ["IGST", "5"],
+                ["UTGST", "2.5"],
+                ["VAT", "5"],
+              ].map(([name, percent]) => (
+                <button
+                  key={name}
+                  type="button"
+                  onClick={() =>
+                    setTaxes((rows) =>
+                      rows.some((row) => row.name.toLowerCase() === name.toLowerCase())
+                        ? rows
+                        : [...rows, { name, percent }],
+                    )
+                  }
+                  className="cursor-pointer rounded-full border border-zinc-200 bg-white px-2.5 py-1 text-[10px] font-bold text-zinc-600"
+                >
+                  {name} {percent}%
+                </button>
+              ))}
+            </div>
+            {taxes.length === 0 ? (
+              <p className="text-[11px] text-zinc-500">No tax yet. Add CGST and SGST, or any other name and rate.</p>
+            ) : null}
+            {taxes.map((line, index) => (
+              <div key={index} className="flex gap-2">
+                <input
+                  value={line.name}
+                  aria-label={`Tax ${index + 1} name`}
+                  placeholder="CGST"
+                  maxLength={24}
+                  onChange={(event) =>
+                    setTaxes((rows) =>
+                      rows.map((row, at) => (at === index ? { ...row, name: event.target.value } : row)),
+                    )
+                  }
+                  className={inputClass}
+                />
+                <input
+                  value={line.percent}
+                  aria-label={`Tax ${index + 1} percent`}
+                  placeholder="2.5"
+                  inputMode="decimal"
+                  onChange={(event) =>
+                    setTaxes((rows) =>
+                      rows.map((row, at) =>
+                        at === index ? { ...row, percent: event.target.value } : row,
+                      ),
+                    )
+                  }
+                  className={`${inputClass} w-24`}
+                />
+                <button
+                  type="button"
+                  aria-label={`Remove ${line.name || "tax"}`}
+                  onClick={() => setTaxes((rows) => rows.filter((_, at) => at !== index))}
+                  className="cursor-pointer rounded-xl px-2 text-rose-500"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))}
+            <p className="text-[11px] text-zinc-500">
+              Each rate is a percent of the food total plus service charge. They are added together on the bill.
+            </p>
+          </div>
           <div className="grid grid-cols-3 gap-3">
             {upload("logo", "Logo")}
             {upload("signature", "Signature")}

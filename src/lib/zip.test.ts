@@ -49,18 +49,12 @@ describe("standee artwork", () => {
     expect(svg).not.toContain("<Jerry>");
   });
 
-  it("places a code for each thing the standee offers", () => {
-    expect(buildArt(input).codes).toHaveLength(2);
-    expect(buildArt({ ...input, games: null }).codes).toHaveLength(1);
-    expect(
-      buildArt({ ...input, wifi: { grid, ssid: "Guest", password: "secret" } }).codes,
-    ).toHaveLength(3);
-  });
-
-  it("prints the Wi-Fi password only when asked to", () => {
+  it("prints one code even when Wi-Fi and games are offered inside it", () => {
+    expect(buildArt(input).codes).toHaveLength(1);
     const wifi = { grid, ssid: "Guest", password: "secret" };
-    expect(buildArt({ ...input, wifi }).svg).not.toContain("secret");
-    const config = { ...DEFAULT_STANDEE, showPassword: true };
-    expect(buildArt({ ...input, wifi, config }).svg).toContain("secret");
+    const art = buildArt({ ...input, wifi, config: { ...DEFAULT_STANDEE, showPassword: true } });
+    expect(art.codes).toHaveLength(1);
+    expect(art.svg).toContain("Menu, order, Wi-Fi and games");
+    expect(art.svg).not.toContain("secret");
   });
 });

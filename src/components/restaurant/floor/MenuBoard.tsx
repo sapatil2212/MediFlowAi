@@ -6,13 +6,12 @@ import {
   Plus,
   Search,
   Sparkles,
-  Star,
   Trash2,
   UtensilsCrossed,
   X,
 } from "lucide-react";
 import { motion } from "motion/react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import type { MenuDraftCategory, MenuDraftDish } from "../../../lib/restaurant-menu-draft";
 import {
@@ -27,6 +26,7 @@ import {
 } from "../../../lib/restaurant-ops.server";
 import { DIET_TYPES, dietLabel, floorAllows, formatMoney } from "../../../lib/restaurant-ops";
 import { cn } from "../../../lib/utils";
+import { FloatingMenu } from "../../ui/floating-menu";
 import { Switch } from "../../ui/switch";
 import { fileToDataUrl, imageToDataUrl } from "./files";
 
@@ -136,6 +136,8 @@ export function MenuBoard({ role }: { role: string }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [tab, setTab] = useState("all");
+  const [categoryOpen, setCategoryOpen] = useState(false);
+  const categoryAnchor = useRef<HTMLButtonElement>(null);
   const [dishDraft, setDishDraft] = useState<DishDraft | null>(null);
   const [categoryDraft, setCategoryDraft] = useState<CategoryDraft | null>(null);
   const [importing, setImporting] = useState(false);
@@ -257,21 +259,42 @@ export function MenuBoard({ role }: { role: string }) {
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2">
-        {[{ id: "all", name: "All" }, ...categories].map((category) => (
-          <button
-            key={category.id}
-            type="button"
-            onClick={() => setTab(category.id)}
-            className={cn(
-              "cursor-pointer rounded-full px-3.5 py-1.5 text-xs font-bold transition-colors",
-              tab === category.id
-                ? "bg-brand text-white"
-                : "border border-zinc-200 bg-white text-zinc-500 hover:text-zinc-800",
-            )}
-          >
-            {category.name}
-          </button>
-        ))}
+        <button
+          ref={categoryAnchor}
+          type="button"
+          aria-haspopup="listbox"
+          aria-expanded={categoryOpen}
+          onClick={() => setCategoryOpen((open) => !open)}
+          className="cursor-pointer rounded-full bg-brand px-3.5 py-1.5 text-xs font-bold text-white"
+        >
+          {tab === "all" ? "All" : (categories.find((category) => category.id === tab)?.name ?? "All")}
+        </button>
+        <FloatingMenu
+          open={categoryOpen}
+          anchorRef={categoryAnchor}
+          onClose={() => setCategoryOpen(false)}
+          matchWidth={false}
+          menuWidth={240}
+        >
+          <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white py-1 shadow-lg">
+            {[{ id: "all", name: "All" }, ...categories].map((category) => (
+              <button
+                key={category.id}
+                type="button"
+                onClick={() => {
+                  setTab(category.id);
+                  setCategoryOpen(false);
+                }}
+                className={cn(
+                  "block w-full cursor-pointer px-3 py-2 text-left text-xs font-semibold",
+                  tab === category.id ? "bg-brand/10 text-brand" : "text-zinc-700 hover:bg-zinc-50",
+                )}
+              >
+                {category.name}
+              </button>
+            ))}
+          </div>
+        </FloatingMenu>
         <label className="relative ml-auto">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
           <input
@@ -327,7 +350,7 @@ export function MenuBoard({ role }: { role: string }) {
           {shown.map((dish) => (
             <article
               key={dish.id}
-              className="overflow-hidden rounded-2xl border border-zinc-200 bg-white transition-shadow hover:shadow-md"
+              className="relative overflow-hidden rounded-2xl border border-zinc-200 bg-white transition-shadow hover:shadow-md"
             >
               {dish.photoUrl ? (
                 <img
@@ -337,18 +360,22 @@ export function MenuBoard({ role }: { role: string }) {
                   className={cn("h-32 w-full object-cover", !dish.available && "grayscale")}
                 />
               ) : (
-                <div className="flex h-32 items-center justify-center bg-gradient-to-br from-amber-100 to-rose-100">
-                  <UtensilsCrossed className="h-7 w-7 text-rose-300" />
+                <div className="flex h-32 items-center justify-center bg-gradient-to-br from-emerald-50 to-sky-50">
+                  <UtensilsCrossed className="h-7 w-7 text-emerald-300" />
                 </div>
               )}
+              {dish.chefsPick ? (
+                <motion.span
+                  animate={{ scale: [1, 1.08, 1] }}
+                  transition={{ repeat: Infinity, duration: 1.1, ease: "easeInOut" }}
+                  className="absolute left-2 top-2 rounded-full bg-emerald-500 px-2 py-0.5 text-[10px] font-bold text-white"
+                >
+                  Bestseller
+                </motion.span>
+              ) : null}
               <div className="space-y-2 p-3">
                 <div className="flex items-start justify-between gap-2">
-                  <h3 className="text-sm font-bold text-zinc-900">
-                    {dish.chefsPick ? (
-                      <Star className="mr-1 inline h-3.5 w-3.5 fill-amber-400 text-amber-400" />
-                    ) : null}
-                    {dish.name}
-                  </h3>
+                  <h3 className="text-sm font-bold text-zinc-900">{dish.name}</h3>
                   <p className="text-sm font-black text-zinc-900">{formatMoney(dish.priceMinor)}</p>
                 </div>
                 <p className="text-[10px] font-bold uppercase text-zinc-400">
@@ -517,7 +544,7 @@ export function MenuBoard({ role }: { role: string }) {
                 checked={dishDraft.chefsPick}
                 onChange={(e) => setDishDraft({ ...dishDraft, chefsPick: e.target.checked })}
               />
-              Chef's pick
+              Bestseller
             </label>
             {formError ? (
               <p className="text-xs font-semibold text-rose-600 sm:col-span-2">{formError}</p>

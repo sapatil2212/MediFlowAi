@@ -34,7 +34,6 @@ import {
   ArrowUpRight,
   BarChart3,
   Bell,
-  BellRing,
   Building2,
   CalendarDays,
   Camera,
@@ -64,6 +63,7 @@ import {
   PieChart as PieChartIcon,
   Plus,
   QrCode,
+  Receipt,
   RefreshCw,
   Save,
   Search,
@@ -72,7 +72,6 @@ import {
   SlidersHorizontal,
   Smartphone,
   Sparkles,
-  Star,
   Trash2,
   TrendingUp,
   Upload,
@@ -170,6 +169,7 @@ import { FloatingMenu } from "@/components/ui/floating-menu";
 import { FloorCallBanner, FloorNoticeTray, RestaurantServiceTab, ServiceToday } from "../../components/restaurant/floor/ServiceFloor";
 import { SetupWizard } from "../../components/restaurant/floor/SetupWizard";
 import { filterRestaurantDashboardTabs, floorAllows, floorRoleLabel, isFloorRole, OPS_NAV_ENTRIES } from "../../lib/restaurant-ops";
+import { getRestaurantMarkServerFn } from "../../lib/restaurant-ops.server";
 
 export const Route = createFileRoute("/dashboards/restaurant")({
   head: () => ({
@@ -199,7 +199,14 @@ interface SessionUser {
   practiceSize?: string;
   tenantId?: string;
   profession?: string | null;
-  role?: "admin" | "reception" | "doctor" | "location";
+  role?:
+    | "admin"
+    | "reception"
+    | "doctor"
+    | "location"
+    | "resto_manager"
+    | "resto_waiter"
+    | "resto_floor";
   subscriptionPlan?: string | null;
   subscriptionStatus?: string | null;
   subscriptionExpiresAt?: string | null;
@@ -332,14 +339,12 @@ const NAV_ICONS: Record<string, LucideIcon> = {
   "Live Orders": Flame,
   Kitchen: ChefHat,
   Requests: Bell,
-  "Floor Tables": Utensils,
   Menu: UtensilsCrossed,
   Payments: Wallet,
+  "Billing Setup": Receipt,
   "QR Codes": QrCode,
   Sales: BarChart3,
-  Feedback: Star,
-  "Floor Team": Users,
-  "Order Alerts": BellRing,
+  Staff: Users,
   "QR Settings": SlidersHorizontal,
   "My Account": User,
 };
@@ -4260,7 +4265,23 @@ export function SettingsPanel({
   const renderBody = () => {
     switch (active) {
       case "Restaurant Profile":
-        return <RestaurantProfilePanel requestedLocationId={selectedBranchId} />;
+        return (
+          <RestaurantProfilePanel
+            requestedLocationId={selectedBranchId}
+            saveLogo={async (logo) => {
+              const { saveRestaurantLogoServerFn } = await import("../../lib/restaurant-ops.server");
+              const saved = await saveRestaurantLogoServerFn({ data: { logo } });
+              if (saved.ok) window.dispatchEvent(new Event("bmt-restaurant-logo"));
+              return saved.ok ? { ok: true } : { ok: false, error: saved.error };
+            }}
+            clearLogo={async () => {
+              const { saveRestaurantLogoServerFn } = await import("../../lib/restaurant-ops.server");
+              const saved = await saveRestaurantLogoServerFn({ data: { logo: "" } });
+              if (saved.ok) window.dispatchEvent(new Event("bmt-restaurant-logo"));
+              return saved.ok ? { ok: true } : { ok: false, error: saved.error };
+            }}
+          />
+        );
       case "Operating Hours":
         return (
           <OperatingHours permission={configPermission} requestedLocationId={selectedBranchId} />
@@ -4330,8 +4351,14 @@ export function SettingsPanel({
                 id="settings-branch-select"
                 data-testid="settings-branch-select"
                 value={selectedBranchId ?? ""}
-                onChange={(e) => setSelectedBranchId(e.target.value ? e.target.value : null)}
-                className="rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs font-semibold text-zinc-800 focus:border-brand focus:outline-none"
+                onChange={(e) => {
+                  if (e.target.value === "__add_branch__") {
+                    setSelectedTab("Multi Location");
+                    return;
+                  }
+                  setSelectedBranchId(e.target.value ? e.target.value : null);
+                }}
+                className="cursor-pointer rounded-full border border-zinc-200 bg-white px-4 py-2 text-xs font-semibold text-zinc-800 focus:border-brand focus:outline-none"
               >
                 <option value="">Primary location</option>
                 {branchChoices.map((branch) => (
@@ -4340,6 +4367,9 @@ export function SettingsPanel({
                     {branch.isActive ? "" : " (inactive)"}
                   </option>
                 ))}
+                {branchChoices.length === 0 ? (
+                  <option value="__add_branch__">Add new branch</option>
+                ) : null}
               </select>
             </div>
           ) : null}
@@ -4446,6 +4476,20 @@ function RestaurantDashboardPage() {
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
   const profileDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [markLogo, setMarkLogo] = useState("");
+
+  useEffect(() => {
+    const load = () => {
+      void getRestaurantMarkServerFn()
+        .then((res) => {
+          if (res.ok) setMarkLogo(res.logo);
+        })
+        .catch(() => undefined);
+    };
+    load();
+    window.addEventListener("bmt-restaurant-logo", load);
+    return () => window.removeEventListener("bmt-restaurant-logo", load);
+  }, []);
 
   const showToast = useCallback((type: ToastKind, message: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -4458,7 +4502,11 @@ function RestaurantDashboardPage() {
   useEffect(() => {
     setIsClient(true);
     try {
-      const valid = DASHBOARD_TAB_ORDER as readonly string[];
+      const valid = [
+        ...DASHBOARD_TAB_ORDER,
+        ...OPS_NAV_ENTRIES,
+        "Reviews",
+      ] as readonly string[];
       const fromUrl = new URLSearchParams(window.location.search).get("tab");
       const stored = window.localStorage.getItem("bmt_active_tab");
       const restore =
@@ -4540,7 +4588,11 @@ function RestaurantDashboardPage() {
     if (!user) return null;
     try {
       return resolveFeatureAccess({
-        role: (user.role ?? "admin") as "admin" | "reception" | "doctor" | "location",
+        role: (user.role === "resto_manager" ? "admin" : (user.role ?? "admin")) as
+          | "admin"
+          | "reception"
+          | "doctor"
+          | "location",
         profession: user.profession ?? null,
         subscriptionPlan: user.subscriptionPlan ?? null,
         subscriptionStatus: user.subscriptionStatus ?? null,
@@ -4566,6 +4618,8 @@ function RestaurantDashboardPage() {
   const effectiveTab = visibleTabs.includes(navigation.effectiveTab)
     ? navigation.effectiveTab
     : (visibleTabs[0] ?? "Overview");
+  const preferredMobile = MOBILE_BAR_ENTRIES.filter((tab) => visibleTabs.includes(tab));
+  const mobileTabs = (preferredMobile.length ? preferredMobile : visibleTabs.slice(0, 4)) as string[];
 
   const handleLogout = useCallback(async () => {
     try {
@@ -4640,7 +4694,8 @@ function RestaurantDashboardPage() {
 
   const navEntries = visibleTabs;
 
-  const showingReviews = activeTab === "Reviews";
+  const showReviewsNav = user.role !== "resto_waiter" && user.role !== "resto_floor";
+  const showingReviews = showReviewsNav && activeTab === "Reviews";
   const renderTab = () => {
     if (showingReviews) {
       return (
@@ -4652,6 +4707,7 @@ function RestaurantDashboardPage() {
         <RestaurantServiceTab
           tab={effectiveTab}
           role={user.role ?? "admin"}
+          userId={user.id}
           onNavigate={setActiveTab}
           focusRef={floorFocus && floorFocus.tab === effectiveTab ? floorFocus.ref : null}
           onFocusClear={() => setFloorFocus(null)}
@@ -4796,7 +4852,7 @@ function RestaurantDashboardPage() {
               transition={{ type: "spring", damping: 25, stiffness: 200 }}
               className="fixed inset-y-0 left-0 z-[55] flex w-72 flex-col border-r border-zinc-200 bg-white p-5 shadow-2xl md:hidden"
             >
-              <div className="flex shrink-0 items-center justify-between pb-4">
+              <div className="-mx-5 flex shrink-0 items-center justify-between border-b border-zinc-100 px-5 pb-4">
                 <div className="flex items-center px-4">
                   <img
                     src={bmtLogo}
@@ -4814,7 +4870,7 @@ function RestaurantDashboardPage() {
                 </button>
               </div>
 
-              <div className="flex min-h-0 flex-1 flex-col justify-between gap-6 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+              <div className="min-h-0 flex-1 overflow-y-auto pt-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                 <nav className="space-y-1">
                   {navEntries.map((tab) => (
                     <div key={tab}>
@@ -4829,19 +4885,20 @@ function RestaurantDashboardPage() {
                       })}
                     </div>
                   ))}
-                  <ReviewsNavGroup
-                    active={showingReviews}
-                    onOpen={() => {
-                      setActiveTab("Reviews");
-                      setIsMobileMenuOpen(false);
-                    }}
-                  />
+                  {showReviewsNav ? (
+                    <ReviewsNavGroup
+                      active={showingReviews}
+                      onOpen={() => {
+                        setActiveTab("Reviews");
+                        setIsMobileMenuOpen(false);
+                      }}
+                    />
+                  ) : null}
                 </nav>
+              </div>
 
-                {/* Sidebar Footer */}
-                <div className="space-y-3">
-                  {signOutButton(() => setIsMobileMenuOpen(false))}
-                </div>
+              <div className="-mx-5 shrink-0 border-t border-zinc-100 px-5 pt-3">
+                {signOutButton(() => setIsMobileMenuOpen(false))}
               </div>
             </motion.aside>
           </>
@@ -4853,11 +4910,11 @@ function RestaurantDashboardPage() {
           ────────────────────────────────────────────── */}
       <aside className="hidden w-64 shrink-0 flex-col border-r border-zinc-200 bg-white p-4 md:flex">
         {/* Brand Logo Header: outside the scroll area, so it stays in place */}
-        <div className="flex shrink-0 items-center px-4 pb-4">
+        <div className="-mx-4 flex shrink-0 items-center border-b border-zinc-100 px-8 pb-4">
           <img src={bmtLogo} alt="BookMyTime Logo" className="h-14 w-auto object-contain" />
         </div>
 
-        <div className="flex min-h-0 flex-1 flex-col justify-between gap-6 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div className="min-h-0 flex-1 overflow-y-auto pt-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {/* Navigation Links */}
           <nav className="space-y-1">
             {navEntries.map((tab) => (
@@ -4870,13 +4927,14 @@ function RestaurantDashboardPage() {
                 {navButton(tab, () => setActiveTab(tab))}
               </div>
             ))}
-            <ReviewsNavGroup active={showingReviews} onOpen={() => setActiveTab("Reviews")} />
+            {showReviewsNav ? (
+              <ReviewsNavGroup active={showingReviews} onOpen={() => setActiveTab("Reviews")} />
+            ) : null}
           </nav>
+        </div>
 
-          {/* Sidebar Footer */}
-          <div className="space-y-3">
-            {signOutButton()}
-          </div>
+        <div className="-mx-4 shrink-0 border-t border-zinc-100 px-4 pt-3">
+          {signOutButton()}
         </div>
       </aside>
 
@@ -4900,6 +4958,14 @@ function RestaurantDashboardPage() {
 
           {/* Right side — profile dropdown */}
           <div className="flex items-center gap-2.5">
+            {floorAllows(user.role, "overview") || floorAllows(user.role, "requests.read") ? (
+              <FloorNoticeTray
+                onOpen={(tab, ref) => {
+                  setActiveTab(tab);
+                  setFloorFocus(ref ? { tab, ref } : null);
+                }}
+              />
+            ) : null}
             {/* Profile pill with dropdown */}
             <div className="relative" ref={profileDropdownRef}>
               <button
@@ -4911,15 +4977,15 @@ function RestaurantDashboardPage() {
                 <div
                   className="h-8 w-8 rounded-lg flex items-center justify-center text-white text-[11px] font-black shrink-0 overflow-hidden"
                   style={{
-                    background: user.profilePhoto
+                    background: markLogo || user.profilePhoto
                       ? "transparent"
                       : "linear-gradient(135deg, #14b8a6 0%, #6366f1 100%)",
                   }}
                 >
-                  {user.profilePhoto ? (
+                  {markLogo || user.profilePhoto ? (
                     <img
-                      src={user.profilePhoto}
-                      alt={user.name}
+                      src={markLogo || user.profilePhoto || ""}
+                      alt={user.clinicName || user.name}
                       className="h-full w-full object-cover"
                     />
                   ) : (
@@ -5005,23 +5071,14 @@ function RestaurantDashboardPage() {
             <SetupWizard role={user.role} onUpgrade={() => setActiveTab("Manage Plans")} />
           ) : null}
 
-          {floorAllows(user.role, "overview") ? (
-            <FloorNoticeTray
-              onOpen={(tab, ref) => {
-                setActiveTab(tab);
-                setFloorFocus(ref ? { tab, ref } : null);
-              }}
-            />
-          ) : null}
-
-          {floorAllows(user.role, "requests.read") ? <FloorCallBanner /> : null}
+          {floorAllows(user.role, "requests.read") ? <FloorCallBanner userId={user.id} /> : null}
 
           {renderTab()}
         </div>
 
         {/* Mobile Bottom Navigation Bar — core entries only, never gated. */}
         <nav className="z-40 flex h-16 shrink-0 select-none items-center justify-around border-t border-zinc-200 bg-white px-2 pb-safe md:hidden">
-          {MOBILE_BAR_ENTRIES.map((tab) => {
+          {mobileTabs.map((tab) => {
             const Icon = NAV_ICONS[tab] ?? LayoutDashboard;
             const on = effectiveTab === tab;
             return (

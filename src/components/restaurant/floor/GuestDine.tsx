@@ -84,7 +84,10 @@ type MenuPayload = {
   currency: string;
   serviceHundredths: number;
   taxHundredths: number;
+  taxes?: { name: string; hundredths: number }[];
   wifi: { ssid: string; security: "wpa" | "open"; password: string } | null;
+  logo?: string;
+  serverName?: string | null;
   categories: { id: string; name: string; dishes: Dish[] }[];
   more: Dish[];
   chefsPicks: Dish[];
@@ -214,7 +217,8 @@ export function GuestDine({ token }: { token: string }) {
     return computeBill({
       subtotalMinor: subtotal,
       serviceHundredths: menu.serviceHundredths,
-      taxHundredths: menu.taxHundredths,
+      taxHundredths: menu.taxes?.length ? 0 : menu.taxHundredths,
+      taxes: menu.taxes,
       discountMinor: 0,
     });
   }, [byId, cart, menu]);
@@ -253,6 +257,8 @@ export function GuestDine({ token }: { token: string }) {
         ? res.error
         : res.already
           ? "Staff are already on the way."
+        : res.waiterName
+          ? `${res.waiterName} is coming to your table.`
           : "Asked. Someone will come to the table.",
     );
   }
@@ -398,6 +404,13 @@ export function GuestDine({ token }: { token: string }) {
         <p className="text-xs font-semibold uppercase tracking-widest text-brand">
           {menu.restaurantName}
         </p>
+        {menu.logo ? (
+          <img
+            src={menu.logo}
+            alt=""
+            className="mx-auto mt-3 h-16 w-16 rounded-2xl bg-white object-contain p-1"
+          />
+        ) : null}
         <h1 className="mt-1 text-3xl font-bold">{menu.tableName}</h1>
         {menu.area ? <p className="text-sm text-zinc-500">{menu.area}</p> : null}
         <p className="mt-2 text-sm font-medium">
@@ -427,6 +440,11 @@ export function GuestDine({ token }: { token: string }) {
 
         {view === "home" ? (
           <div className="mt-5 grid grid-cols-2 gap-3">
+            {menu.serverName ? (
+              <p className="col-span-2 text-xs font-semibold text-zinc-500">
+                Calls from this table ring {menu.serverName}.
+              </p>
+            ) : null}
             {tiles.map((tile, index) => {
               const inner = (
                 <>
@@ -535,7 +553,9 @@ export function GuestDine({ token }: { token: string }) {
                 {showPicks && menu.chefsPicks.length ? (
                   <section className="mt-2">
                     <h2 className="flex items-center gap-1.5 text-base font-bold">
-                      <Star className="h-4 w-4 fill-amber-300 text-amber-400" /> Chef's picks
+                      <span className="rounded-full bg-emerald-500 px-2 py-0.5 text-[10px] font-bold text-white">
+                        Bestsellers
+                      </span>
                     </h2>
                     <div className="mt-2 flex snap-x gap-3 overflow-x-auto pb-2">
                       {menu.chefsPicks.map((dish) => (
@@ -886,6 +906,7 @@ function BillRows({
     taxMinor: number;
     discountMinor: number;
     totalMinor: number;
+    taxLines?: { name: string; minor: number }[];
   };
   paid: number;
 }) {
@@ -898,8 +919,12 @@ function BillRows({
   return (
     <div className="space-y-1 rounded-3xl bg-white p-4 shadow-sm">
       {row("Subtotal", bill.subtotalMinor)}
-      {row("Service charge", bill.serviceMinor)}
-      {row("Tax", bill.taxMinor)}
+      {bill.serviceMinor ? row("Service charge", bill.serviceMinor) : null}
+      {bill.taxLines?.length
+        ? bill.taxLines.map((line) => row(line.name, line.minor))
+        : bill.taxMinor
+          ? row("Tax", bill.taxMinor)
+          : null}
       {bill.discountMinor ? row("Discount", bill.discountMinor) : null}
       <div className="flex justify-between border-t border-dashed border-zinc-200 pt-2 text-base font-bold">
         <span>Total</span>
@@ -1093,6 +1118,7 @@ type PublicOrder = {
     paidMinor: number;
     balanceMinor: number;
     lines: { name: string; quantity: number; lineTotalMinor: number; note: string; diet: string }[];
+    taxLines?: { name: string; minor: number }[];
     rated: boolean;
   };
   currency: string;
@@ -1100,6 +1126,7 @@ type PublicOrder = {
   rated: boolean;
   googleReviewUrl: string;
   restaurantName: string;
+  logo?: string;
   whatsappPhone: string;
   upi: { vpa: string; name: string } | null;
   tableToken: string;
@@ -1240,7 +1267,7 @@ export function GuestOrder({ token }: { token: string }) {
     void load();
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void load();
-    }, 8000);
+    }, 3000);
     return () => window.clearInterval(timer);
   }, [load]);
 
@@ -1280,6 +1307,9 @@ export function GuestOrder({ token }: { token: string }) {
     <main className="mx-auto min-h-screen max-w-md bg-slate-50 pb-8 text-zinc-800">
       <header className={`rounded-b-[2rem] px-5 pb-7 pt-7 text-center ${art.tone}`}>
         <p className="text-xs font-semibold uppercase tracking-widest">{data.restaurantName}</p>
+        {data.logo ? (
+          <img src={data.logo} alt="" className="mx-auto mt-3 h-14 w-14 rounded-2xl bg-white object-contain p-1" />
+        ) : null}
         <motion.p
           key={order.status}
           initial={{ scale: 0.3, rotate: -20 }}
@@ -1350,7 +1380,11 @@ export function GuestOrder({ token }: { token: string }) {
           ))}
         </div>
         <div className="mt-3">
-          <BillRows currency={data.currency} bill={order} paid={order.paidMinor} />
+          <BillRows
+            currency={data.currency}
+            bill={{ ...order, taxLines: order.taxLines }}
+            paid={order.paidMinor}
+          />
         </div>
 
         {data.upi ? <PayCard token={token} data={data} onSent={() => void load()} /> : null}

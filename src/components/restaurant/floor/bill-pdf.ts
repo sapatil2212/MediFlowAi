@@ -22,13 +22,14 @@ export interface BillPdfOrder {
   subtotalMinor: number;
   serviceMinor: number;
   taxMinor: number;
+  taxLines?: { name: string; minor: number }[];
   discountMinor: number;
   totalMinor: number;
   paidMinor: number;
   paymentClaimRef?: string;
 }
 
-export async function downloadBillPdf(
+async function drawBill(
   profile: BillPdfProfile,
   order: BillPdfOrder,
   currency: string,
@@ -120,7 +121,9 @@ export async function downloadBillPdf(
   };
   total("Subtotal", order.subtotalMinor);
   if (order.serviceMinor) total("Service charge", order.serviceMinor);
-  if (order.taxMinor) total("Tax", order.taxMinor);
+  if (order.taxLines?.length) {
+    for (const line of order.taxLines) if (line.minor) total(line.name, line.minor);
+  } else if (order.taxMinor) total("Tax", order.taxMinor);
   if (order.discountMinor) total("Discount", -order.discountMinor);
   total("Total", order.totalMinor, true);
   if (order.paidMinor) total("Paid", order.paidMinor);
@@ -148,5 +151,23 @@ export async function downloadBillPdf(
     doc.setFont("helvetica", "normal").setFontSize(7.5).setTextColor(110);
     doc.text(terms, left, y + 4);
   }
+  return doc;
+}
+
+export async function downloadBillPdf(
+  profile: BillPdfProfile,
+  order: BillPdfOrder,
+  currency: string,
+) {
+  const doc = await drawBill(profile, order, currency);
   doc.save(`bill-${order.orderNo}.pdf`);
+}
+
+export async function billPdfBytes(
+  profile: BillPdfProfile,
+  order: BillPdfOrder,
+  currency: string,
+): Promise<Uint8Array> {
+  const doc = await drawBill(profile, order, currency);
+  return new Uint8Array(doc.output("arraybuffer"));
 }

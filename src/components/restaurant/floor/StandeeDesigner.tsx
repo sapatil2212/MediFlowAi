@@ -1,7 +1,6 @@
 // The form for the table standee. The preview beside it is drawn by the page.
 
-import { Gamepad2, ImagePlus, RotateCcw, Trash2, Wifi } from "lucide-react";
-import * as Switch from "@radix-ui/react-switch";
+import { ImagePlus, RotateCcw, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { cn } from "../../../lib/utils";
@@ -21,48 +20,15 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-function Toggle({
-  label,
-  icon,
-  checked,
-  disabled,
-  onChange,
-}: {
-  label: string;
-  icon: ReactNode;
-  checked: boolean;
-  disabled?: boolean;
-  onChange: (next: boolean) => void;
-}) {
-  return (
-    <div className="flex items-center gap-2 text-xs font-semibold text-zinc-700">
-      {icon}
-      <span className="mr-auto">{label}</span>
-      <Switch.Root
-        aria-label={label}
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={onChange}
-        className="h-5 w-9 cursor-pointer rounded-full bg-zinc-200 transition-colors data-[state=checked]:bg-brand disabled:cursor-default disabled:opacity-50"
-      >
-        <Switch.Thumb className="block h-4 w-4 translate-x-0.5 rounded-full bg-white shadow transition-transform data-[state=checked]:translate-x-[18px]" />
-      </Switch.Root>
-    </div>
-  );
-}
-
 export function StandeeDesigner({
   config,
   savedLogo,
-  wifiReady,
   paper,
   onPaper,
   onChange,
 }: {
   config: StandeeConfig;
   savedLogo: string;
-  /** False until Wi-Fi details are saved in QR Settings. */
-  wifiReady: boolean;
   paper: PaperSize;
   onPaper: (next: PaperSize) => void;
   onChange: (next: StandeeConfig) => void;
@@ -156,58 +122,9 @@ export function StandeeDesigner({
           className={input}
         />
       </Field>
-
-      <div className="space-y-2 rounded-2xl bg-zinc-50 p-3">
-        <Toggle
-          label="Wi-Fi code"
-          icon={<Wifi className="h-4 w-4 text-brand" />}
-          checked={wifiReady && config.wifiOn}
-          disabled={!wifiReady}
-          onChange={(next) => set("wifiOn", next)}
-        />
-        {!wifiReady ? (
-          <p className="text-[11px] text-zinc-500">
-            Add your network in QR Settings to put it on the standee.
-          </p>
-        ) : config.wifiOn ? (
-          <>
-            <input
-              aria-label="Wi-Fi text"
-              value={config.wifiLabel}
-              maxLength={20}
-              onChange={(event) => set("wifiLabel", event.target.value)}
-              className={input}
-            />
-            <label className="flex cursor-pointer items-center gap-2 text-[11px] font-semibold text-zinc-500">
-              <input
-                type="checkbox"
-                checked={config.showPassword}
-                onChange={(event) => set("showPassword", event.target.checked)}
-                className="accent-brand"
-              />
-              Print the password too
-            </label>
-          </>
-        ) : null}
-      </div>
-
-      <div className="space-y-2 rounded-2xl bg-zinc-50 p-3">
-        <Toggle
-          label="Games code"
-          icon={<Gamepad2 className="h-4 w-4 text-brand" />}
-          checked={config.gamesOn}
-          onChange={(next) => set("gamesOn", next)}
-        />
-        {config.gamesOn ? (
-          <input
-            aria-label="Games text"
-            value={config.gamesLabel}
-            maxLength={20}
-            onChange={(event) => set("gamesLabel", event.target.value)}
-            className={input}
-          />
-        ) : null}
-      </div>
+      <p className="rounded-2xl bg-zinc-50 px-3 py-2 text-[11px] font-semibold leading-relaxed text-zinc-500">
+        One code on the standee. After the scan, guests get the menu, ordering, Wi-Fi and games.
+      </p>
 
       <Field label="Bottom line">
         <input

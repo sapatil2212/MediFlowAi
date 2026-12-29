@@ -1784,6 +1784,37 @@ if (typeof window === "undefined") {
           console.error("[DB] ❌ Could not extend SubUser roles for the floor team:", err.message);
         }
 
+        // Who covers a table, and who a guest call is for. Null means the call
+        // still rings every login that can see requests.
+        try {
+          await conn.query(
+            "ALTER TABLE RestaurantTable ADD COLUMN assignedStaffId VARCHAR(255) NULL",
+          );
+        } catch (_) {
+          /* column already exists */
+        }
+        try {
+          await conn.query(
+            "ALTER TABLE RestaurantStaffRequest ADD COLUMN assigneeId VARCHAR(255) NULL",
+          );
+        } catch (_) {
+          /* column already exists */
+        }
+        try {
+          await conn.query(
+            "ALTER TABLE RestaurantBillProfile ADD COLUMN taxes VARCHAR(2000) NOT NULL DEFAULT ''",
+          );
+        } catch (_) {
+          /* column already exists */
+        }
+        try {
+          await conn.query(
+            "ALTER TABLE RestaurantOrder ADD COLUMN taxDetail VARCHAR(2000) NOT NULL DEFAULT ''",
+          );
+        } catch (_) {
+          /* column already exists */
+        }
+
         try {
           const catCols: any[] = await conn.query("SHOW COLUMNS FROM RestaurantMenuCategory");
           const catNames = catCols.map((c: any) => c.Field || c.field || "");

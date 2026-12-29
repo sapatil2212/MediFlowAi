@@ -171,31 +171,8 @@ export function buildArt(input: ArtInput): Art {
     ? `<image x="420" y="52" width="210" height="150" preserveAspectRatio="xMidYMid meet" href="${escapeXml(config.logo)}"/>`
     : `<circle cx="525" cy="127" r="76" fill="#ffffff"/>${icon("logo", 485, 87, 80, theme.accent)}`;
 
-  const extras = [
-    input.wifi
-      ? {
-          grid: input.wifi.grid,
-          label: config.wifiLabel,
-          name: "wifi" as const,
-          note:
-            config.showPassword && input.wifi.password
-              ? `${input.wifi.ssid} · ${input.wifi.password}`
-              : input.wifi.ssid,
-        }
-      : null,
-    input.games
-      ? {
-          grid: input.games,
-          label: config.gamesLabel,
-          name: "games" as const,
-          note: "While you wait",
-        }
-      : null,
-  ].filter((item) => item !== null);
-
-  const main = extras.length
-    ? { cardTop: 462, cardHeight: 640, side: 460, qrTop: 510, buttonTop: 1000 }
-    : { cardTop: 480, cardHeight: 860, side: 640, qrTop: 540, buttonTop: 1220 };
+  // One code only. Menu, ordering, Wi-Fi and games open after the scan.
+  const main = { cardTop: 420, cardHeight: 900, side: 680, qrTop: 470, buttonTop: 1188 };
 
   const tagWidth = Math.min(600, Math.max(220, table.length * 24 + 90));
   const labelWidth = fit(config.orderLabel, 300, 36) * config.orderLabel.length * 0.58;
@@ -221,19 +198,11 @@ export function buildArt(input: ArtInput): Art {
       anchor: "start",
     });
 
-  extras.forEach((extra, index) => {
-    const x = extras.length === 1 ? 315 : 90 + index * 450;
-    const width = 420;
-    const textWidth = fit(extra.label, 320, 32) * extra.label.length * 0.58;
-    const left = x + width / 2 - (textWidth + 46) / 2;
-    body +=
-      box(x, 1122, width, 300, 36, "#ffffff") +
-      place(extra.grid, x + 123, 1142, 174) +
-      icon(extra.name, left, 1331, 36, theme.accent) +
-      text(extra.label, left + 46, 1360, 32, { width: 320, anchor: "start" }) +
-      text(extra.note, x + width / 2, 1400, 22, { width: 380, color: MUTED, weight: 500 });
+  body += text("Menu, order, Wi-Fi and games", 525, 1324, 28, {
+    width: 900,
+    color: MUTED,
+    weight: 500,
   });
-
   body += text(config.footer, 525, 1460, 28, { width: 940, color: MUTED, weight: 500 });
   return done(1050, 1485, body);
 }

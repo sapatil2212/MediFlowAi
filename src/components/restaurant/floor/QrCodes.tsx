@@ -27,7 +27,7 @@ import { createElement, useCallback, useEffect, useMemo, useState } from "react"
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { listQrCodesServerFn, rotateQrTokenServerFn } from "../../../lib/restaurant-ops.server";
-import { floorAllows, wifiPayload } from "../../../lib/restaurant-ops";
+import { floorAllows } from "../../../lib/restaurant-ops";
 import { cn } from "../../../lib/utils";
 import {
   buildArt,
@@ -170,21 +170,11 @@ export function QrSheet({ role }: { role: string }) {
 
   const build = useCallback(
     (table: TableCode, which: QrDesign, fontCss?: string) => {
-      const wifi = data!.wifi;
       return buildArt({
         design: which,
         restaurant: data!.restaurantName,
         table: table.name,
         order: grid(table.url),
-        wifi:
-          which === "standee" && wifi && config.wifiOn
-            ? {
-                grid: grid(wifiPayload(wifi.ssid, wifi.security, wifi.password)),
-                ssid: wifi.ssid,
-                password: wifi.password,
-              }
-            : null,
-        games: which === "standee" && config.gamesOn ? grid(`${table.url}?view=play`) : null,
         config: { ...config, logo: config.logo || data!.logo },
         icon,
         fontCss,
@@ -316,7 +306,6 @@ export function QrSheet({ role }: { role: string }) {
           <StandeeDesigner
             config={config}
             savedLogo={data.logo}
-            wifiReady={!!data.wifi}
             paper={paper}
             onPaper={setPaper}
             onChange={changeConfig}
@@ -373,62 +362,56 @@ export function QrSheet({ role }: { role: string }) {
         </div>
       ) : (
         <>
-          <div className="sticky top-0 z-20 space-y-3 rounded-3xl border border-zinc-200 bg-white/95 p-3 backdrop-blur">
-            <div className="flex flex-wrap items-center gap-2">
-              <Segments id="qr-design" options={DESIGNS} value={design} onChange={setDesign} />
-              <div className="relative min-w-40 flex-1">
-                <Search className="absolute left-3.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
-                <input
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Find a table"
-                  aria-label="Find a table"
-                  className="w-full rounded-full border border-zinc-200 py-2 pl-9 pr-4 text-xs font-semibold focus:border-brand focus:outline-none"
-                />
-              </div>
-              {areas.length > 1 ? (
-                <select
-                  aria-label="Dining area"
-                  value={area}
-                  onChange={(event) => setArea(event.target.value)}
-                  className="rounded-full border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-600"
-                >
-                  <option value="">All areas</option>
-                  {areas.map((name) => (
-                    <option key={name} value={name}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
-              ) : null}
+          <div
+            className="sticky top-0 z-20 flex items-center gap-2 overflow-x-auto whitespace-nowrap rounded-3xl border border-zinc-200 bg-white/95 p-2 backdrop-blur"
+            title={design === "standee" ? "Change the logo, text and colour under Design standee." : undefined}
+          >
+            <Segments id="qr-design" options={DESIGNS} value={design} onChange={setDesign} />
+            <div className="relative w-44 shrink-0">
+              <Search className="absolute left-3.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+              <input
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Find a table"
+                aria-label="Find a table"
+                className="w-full rounded-full border border-zinc-200 py-2 pl-9 pr-4 text-xs font-semibold focus:border-brand focus:outline-none"
+              />
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() =>
-                  setSelected(allTicked ? new Set() : new Set(shown.map((code) => code.id)))
-                }
-                className="mr-auto flex cursor-pointer items-center gap-1.5 px-1 text-xs font-bold text-zinc-600"
+            {areas.length > 1 ? (
+              <select
+                aria-label="Dining area"
+                value={area}
+                onChange={(event) => setArea(event.target.value)}
+                className="shrink-0 rounded-full border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-600"
               >
-                {allTicked ? (
-                  <SquareCheck className="h-4 w-4 text-brand" />
-                ) : (
-                  <Square className="h-4 w-4 text-zinc-300" />
-                )}
-                {ticked.length ? `${ticked.length} selected` : "Select all"}
-              </button>
-              {formatPicker}
-              {downloadButton(
-                targets,
-                design,
-                ticked.length ? `Download ${ticked.length}` : `Download all ${targets.length}`,
-              )}
-            </div>
-            {design === "standee" ? (
-              <p className="text-[11px] text-zinc-500">
-                Change the logo, text and colour under Design standee.
-              </p>
+                <option value="">All areas</option>
+                {areas.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
             ) : null}
+            <button
+              type="button"
+              onClick={() =>
+                setSelected(allTicked ? new Set() : new Set(shown.map((code) => code.id)))
+              }
+              className="flex shrink-0 cursor-pointer items-center gap-1.5 px-1 text-xs font-bold text-zinc-600"
+            >
+              {allTicked ? (
+                <SquareCheck className="h-4 w-4 text-brand" />
+              ) : (
+                <Square className="h-4 w-4 text-zinc-300" />
+              )}
+              {ticked.length ? `${ticked.length} selected` : "Select all"}
+            </button>
+            {formatPicker}
+            {downloadButton(
+              targets,
+              design,
+              ticked.length ? `Download ${ticked.length}` : `Download all ${targets.length}`,
+            )}
           </div>
 
           {shown.length === 0 ? (

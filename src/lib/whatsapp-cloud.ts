@@ -281,6 +281,64 @@ export async function sendTextMessage(args: {
   }
 }
 
+/** A PDF or other file already uploaded with `uploadMessageMedia`. Session window applies. */
+export async function sendDocumentMessage(args: {
+  to: string;
+  mediaId: string;
+  filename: string;
+  caption?: string;
+}): Promise<CloudSendResult> {
+  if (!args.mediaId || !args.filename) {
+    return { ok: false, kind: "transport", message: "Document is missing" };
+  }
+  if (!isOfficialRecipientAllowed(args.to)) {
+    return { ok: false, kind: "transport", message: TEST_RECIPIENT_BLOCKED };
+  }
+  try {
+    const cfg = await resolveCloudConfig();
+    if (!cfg || !cfg.phoneNumberId || !cfg.accessToken) {
+      return { ok: false, kind: "transport", message: "Cloud API not configured" };
+    }
+    const payload = {
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to: args.to,
+      type: "document",
+      document: {
+        id: args.mediaId,
+        filename: args.filename,
+        ...(args.caption ? { caption: args.caption.slice(0, 1024) } : {}),
+      },
+    };
+    const res = await fetch(`${GRAPH_HOST}/${cfg.apiVersion}/${cfg.phoneNumberId}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    const data = await parseJsonSafe(res);
+    if (res.ok) {
+      const messageId = data?.messages?.[0]?.id;
+      if (messageId) return { ok: true, messageId: String(messageId) };
+      return { ok: false, kind: "transport", message: "No message id in response" };
+    }
+    if (res.status >= 400 && res.status < 500 && data?.error) {
+      return metaErrorResult(data, res.status);
+    }
+    return {
+      ok: false,
+      kind: "transport",
+      message: `Graph API returned ${res.status}`,
+      httpStatus: res.status,
+    };
+  } catch (err: any) {
+    return { ok: false, kind: "transport", message: err?.message || "network error" };
+  }
+}
+
 export type VerifyPhoneNumberResult =
   | {
       ok: true;

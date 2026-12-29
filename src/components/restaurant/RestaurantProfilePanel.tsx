@@ -43,6 +43,7 @@ import {
   QrCode,
   Upload,
   User,
+  X,
 } from "lucide-react";
 import QRCode from "qrcode";
 import {
@@ -64,6 +65,7 @@ import type {
   RestaurantProfileInput,
 } from "../../lib/restaurant-settings-model";
 import { cn } from "../../lib/utils";
+import { imageToDataUrl } from "./floor/files";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Injectable callback contracts. Each mirrors the matching `createServerFn`
@@ -182,6 +184,10 @@ export interface RestaurantProfilePanelProps {
   changePassword?: ChangeOwnPassword;
   generateQrDataUrl?: GenerateQrDataUrl;
   readFileAsDataUrl?: ReadFileAsDataUrl;
+  /** Stores the same picture on bills and the guest page. Omitted in tests. */
+  saveLogo?: (logo: string) => Promise<{ ok: boolean; error?: string }>;
+  /** Clears the shown photo and the bill logo. Omitted in tests. */
+  clearLogo?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 export function RestaurantProfilePanel({
@@ -196,6 +202,8 @@ export function RestaurantProfilePanel({
   changePassword = changeOwnPasswordServerFn as unknown as ChangeOwnPassword,
   generateQrDataUrl = defaultGenerateQrDataUrl,
   readFileAsDataUrl = defaultReadFileAsDataUrl,
+  saveLogo,
+  clearLogo,
 }: RestaurantProfilePanelProps) {
   const [view, setView] = useState<RestaurantProfileView | null>(null);
   const [loading, setLoading] = useState(true);
@@ -254,6 +262,8 @@ export function RestaurantProfilePanel({
         requestedLocationId={requestedLocationId}
         uploadPhoto={uploadPhoto}
         readFileAsDataUrl={readFileAsDataUrl}
+        saveLogo={saveLogo}
+        clearLogo={clearLogo}
         onPhotoChange={(photo) => setView((v) => (v ? { ...v, profilePhoto: photo } : v))}
       />
 
@@ -333,75 +343,137 @@ function BookingPortalSection({
     copyTimer.current = setTimeout(() => setCopied(false), COPY_CONFIRMATION_MS);
   }, [bookingLink]);
 
+  const downloadQr = useCallback(
+    async (kind: "png" | "jpeg" | "svg" | "vector" | "pdf") => {
+      const save = (blob: Blob, name: string) => {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = name;
+        link.click();
+        URL.revokeObjectURL(link.href);
+      };
+      if (kind === "svg" || kind === "vector") {
+        const svg = await QRCode.toString(bookingLink, { type: "svg", margin: 1, width: 512 });
+        save(
+          new Blob([svg], { type: "image/svg+xml" }),
+          kind === "vector" ? "booking-qr-vector.svg" : "booking-qr.svg",
+        );
+        return;
+      }
+      if (!qrDataUrl) return;
+      if (kind === "png") {
+        save(await (await fetch(qrDataUrl)).blob(), "booking-qr.png");
+        return;
+      }
+      if (kind === "jpeg") {
+        const img = new Image();
+        img.src = qrDataUrl;
+        await img.decode();
+        const canvas = document.createElement("canvas");
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0);
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob(resolve, "image/jpeg", 0.92),
+        );
+        if (blob) save(blob, "booking-qr.jpg");
+        return;
+      }
+      const { jsPDF } = await import("jspdf");
+      const doc = new jsPDF({ unit: "mm", format: "a6" });
+      doc.addImage(qrDataUrl, "PNG", 18, 18, 70, 70);
+      doc.save("booking-qr.pdf");
+    },
+    [bookingLink, qrDataUrl],
+  );
+
   return (
-    <section className="space-y-4" aria-labelledby="booking-portal-heading">
+    <section className="space-y-3" aria-labelledby="booking-portal-heading">
       <div className={sectionHeadingClass}>
         <Building2 className="h-4 w-4 text-brand" />
         <h4 id="booking-portal-heading">Booking portal</h4>
       </div>
 
-      <div className="space-y-1.5">
-        <span className={labelClass}>Booking form URL</span>
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <input
-            type="text"
-            aria-label="Booking portal link"
-            data-testid="booking-portal-link"
-            value={bookingLink}
-            readOnly
-            className="w-full select-all rounded-full border border-zinc-200 bg-zinc-50 px-4 py-2 text-xs font-semibold text-zinc-750 focus:outline-none"
-          />
-          <button
-            type="button"
-            onClick={copy}
-            className="inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-zinc-950 px-4 py-2 text-xs font-semibold text-white transition-all hover:bg-zinc-850 cursor-pointer"
-          >
-            {copied ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-400" /> Copied
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" /> Copy link
-              </>
-            )}
-          </button>
+      <div className="grid grid-cols-2 gap-3 rounded-2xl border border-zinc-150 bg-zinc-50 p-3">
+        <div className="col-span-2 space-y-1.5">
+          <span className={labelClass}>Booking form URL</span>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              aria-label="Booking portal link"
+              data-testid="booking-portal-link"
+              value={bookingLink}
+              readOnly
+              className="w-full select-all rounded-full border border-zinc-200 bg-white px-3 py-1.5 text-[11px] font-semibold text-zinc-750 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={copy}
+              className="inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-zinc-950 px-3 py-1.5 text-[11px] font-semibold text-white transition-all hover:bg-zinc-850 cursor-pointer"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" /> Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" /> Copy link
+                </>
+              )}
+            </button>
+          </div>
+          <span role="status" aria-live="polite" className="sr-only">
+            {copied ? "Booking link copied to clipboard" : ""}
+          </span>
         </div>
-        {/* Accessible confirmation of the copy action (Req 2.4). */}
-        <span role="status" aria-live="polite" className="sr-only">
-          {copied ? "Booking link copied to clipboard" : ""}
-        </span>
-      </div>
 
-      <div className="flex flex-col items-center gap-4 rounded-2xl border border-zinc-150 bg-zinc-50 p-4 sm:flex-row">
-        <div className="shrink-0 rounded-xl border border-zinc-200 bg-white p-2.5">
+        <div className="flex items-center justify-center rounded-xl border border-zinc-200 bg-white p-2">
           {qrDataUrl ? (
             <img
               src={qrDataUrl}
               alt="Booking portal QR code"
               data-testid="booking-portal-qr"
-              className="h-24 w-24 object-contain"
+              className="h-16 w-16 object-contain"
             />
           ) : qrError ? (
             <div
-              className="flex h-24 w-24 items-center justify-center text-center text-[10px] font-semibold text-zinc-400"
+              className="flex h-16 w-16 items-center justify-center text-center text-[10px] font-semibold text-zinc-400"
               role="img"
               aria-label="Booking portal QR code unavailable"
             >
               QR unavailable
             </div>
           ) : (
-            <div className="flex h-24 w-24 items-center justify-center" aria-hidden="true">
-              <QrCode className="h-8 w-8 text-zinc-300" />
+            <div className="flex h-16 w-16 items-center justify-center" aria-hidden="true">
+              <QrCode className="h-6 w-6 text-zinc-300" />
             </div>
           )}
         </div>
-        <div className="w-full space-y-1 text-left">
-          <h5 className="text-xs font-bold text-zinc-850">Restaurant booking QR code</h5>
-          <p className="text-[10px] leading-normal text-zinc-400">
-            Display or print this QR code. Guests scan it with any phone to open your booking portal
-            and reserve a table.
-          </p>
+
+        <div className="grid grid-cols-2 content-center gap-1.5">
+          {(
+            [
+              ["png", "PNG"],
+              ["jpeg", "JPEG"],
+              ["svg", "SVG"],
+              ["vector", "Vector"],
+              ["pdf", "PDF"],
+            ] as const
+          ).map(([kind, label]) => (
+            <button
+              key={kind}
+              type="button"
+              disabled={!qrDataUrl && kind !== "svg" && kind !== "vector"}
+              onClick={() => void downloadQr(kind)}
+              className="cursor-pointer rounded-full border border-zinc-200 bg-white px-2 py-1 text-[10px] font-bold text-zinc-700 hover:border-brand/30 disabled:opacity-40"
+            >
+              {label}
+            </button>
+          ))}
         </div>
       </div>
     </section>
@@ -422,18 +494,23 @@ function ProfilePhotoSection({
   requestedLocationId,
   uploadPhoto,
   readFileAsDataUrl,
+  saveLogo,
+  clearLogo,
   onPhotoChange,
 }: {
   view: RestaurantProfileView;
   requestedLocationId: string | null;
   uploadPhoto: UploadRestaurantProfilePhoto;
   readFileAsDataUrl: ReadFileAsDataUrl;
+  saveLogo?: (logo: string) => Promise<{ ok: boolean; error?: string }>;
+  clearLogo?: () => Promise<{ ok: boolean; error?: string }>;
   onPhotoChange: (photo: string | null) => void;
 }) {
   const canUpload = view.capability.canUploadProfilePhoto;
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const onFile = useCallback(
@@ -447,7 +524,16 @@ function ProfilePhotoSection({
         const result = await uploadPhoto({ data: { dataUrl, requestedLocationId } });
         if (result.status === "uploaded") {
           onPhotoChange(result.profilePhoto);
-          setSuccess("Profile photo updated");
+          if (saveLogo) {
+            const logo = await imageToDataUrl(file, 600, "image/png");
+            const saved = await saveLogo(logo);
+            if (!saved.ok) {
+              setError(saved.error ?? "The logo could not be saved on bills");
+              return;
+            }
+            window.dispatchEvent(new Event("bmt-restaurant-logo"));
+          }
+          setSuccess("Restaurant logo updated");
         } else {
           // Rejected upload: show the exact size/format message and keep the
           // stored photo unchanged (Req 2.12).
@@ -460,14 +546,39 @@ function ProfilePhotoSection({
         if (inputRef.current) inputRef.current.value = "";
       }
     },
-    [onPhotoChange, readFileAsDataUrl, requestedLocationId, uploadPhoto],
+    [onPhotoChange, readFileAsDataUrl, requestedLocationId, saveLogo, uploadPhoto],
   );
+
+  const removeLogo = useCallback(async () => {
+    if (!clearLogo) {
+      setError("The logo could not be removed");
+      setConfirmRemove(false);
+      return;
+    }
+    setError(null);
+    setSuccess(null);
+    setUploading(true);
+    try {
+      const saved = await clearLogo();
+      if (!saved.ok) {
+        setError(saved.error ?? "The logo could not be removed");
+        return;
+      }
+      onPhotoChange(null);
+      setSuccess("Restaurant logo removed");
+    } catch (err) {
+      setError(errorText(err, "The logo could not be removed"));
+    } finally {
+      setUploading(false);
+      setConfirmRemove(false);
+    }
+  }, [clearLogo, onPhotoChange]);
 
   return (
     <section className="space-y-3" aria-labelledby="profile-photo-heading">
       <div className={sectionHeadingClass}>
         <User className="h-4 w-4 text-brand" />
-        <h4 id="profile-photo-heading">Profile photo</h4>
+        <h4 id="profile-photo-heading">Restaurant logo</h4>
       </div>
 
       <div className="flex items-center gap-5">
@@ -476,7 +587,7 @@ function ProfilePhotoSection({
             {view.profilePhoto ? (
               <img
                 src={view.profilePhoto}
-                alt="Profile photo"
+                alt="Restaurant logo"
                 data-testid="profile-photo"
                 className="h-full w-full object-cover"
               />
@@ -484,6 +595,17 @@ function ProfilePhotoSection({
               <User className="h-8 w-8 text-zinc-300" aria-hidden="true" />
             )}
           </div>
+          {canUpload && view.profilePhoto ? (
+            <button
+              type="button"
+              aria-label="Remove restaurant logo"
+              disabled={uploading}
+              onClick={() => setConfirmRemove(true)}
+              className="absolute -right-1 -top-1 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full bg-white text-rose-600 shadow"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          ) : null}
         </div>
 
         {canUpload ? (
@@ -492,7 +614,7 @@ function ProfilePhotoSection({
               ref={inputRef}
               type="file"
               accept={ACCEPTED_PHOTO_TYPES}
-              aria-label="Upload profile photo"
+              aria-label="Upload restaurant logo"
               data-testid="profile-photo-input"
               disabled={uploading}
               onChange={(e) => void onFile(e.target.files?.[0])}
@@ -509,15 +631,15 @@ function ProfilePhotoSection({
               ) : (
                 <Upload className="h-3.5 w-3.5" />
               )}
-              Upload photo
+              Upload logo
             </button>
             <p className="text-[10px] font-semibold text-zinc-400">
-              JPEG, PNG, or WEBP · up to 5 MB
+              JPEG, PNG, or WEBP · up to 5 MB. Used on bills, the guest page, and this dashboard.
             </p>
           </div>
         ) : (
           <p className="text-[11px] font-semibold text-zinc-400">
-            Your role can view but not change the profile photo.
+            Your role can view but not change the restaurant logo.
           </p>
         )}
       </div>
@@ -534,6 +656,40 @@ function ProfilePhotoSection({
           </p>
         )}
       </div>
+      {confirmRemove ? (
+        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-zinc-950/40 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="remove-logo-title"
+            className="w-full max-w-sm rounded-3xl bg-white p-5"
+          >
+            <h3 id="remove-logo-title" className="text-sm font-bold text-zinc-800">
+              Remove the restaurant logo?
+            </h3>
+            <p className="mt-1 text-[11px] text-zinc-500">
+              It will come off bills, the guest page, and this dashboard.
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmRemove(false)}
+                className="cursor-pointer rounded-full px-4 py-2 text-xs font-bold text-zinc-500 hover:bg-zinc-100"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={uploading}
+                onClick={() => void removeLogo()}
+                className="cursor-pointer rounded-full bg-rose-600 px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

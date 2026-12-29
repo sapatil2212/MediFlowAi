@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Bell } from "lucide-react";
 
 import {
   bulkCreateFloorTablesServerFn,
   createStaffOrderServerFn,
   deleteFloorTableServerFn,
-  deleteFloorUserServerFn,
   getBillProfileServerFn,
   getFloorOrderServerFn,
   getFloorOverviewServerFn,
@@ -16,7 +16,6 @@ import {
   listFloorOrdersServerFn,
   listFloorPaymentsServerFn,
   listFloorTablesServerFn,
-  listFloorTeamServerFn,
   listMenuForOrderServerFn,
   listNotifyLogServerFn,
   listStaffRequestsServerFn,
@@ -26,17 +25,15 @@ import {
   refundOrderPaymentServerFn,
   resolveAllStaffRequestsServerFn,
   saveFloorTableServerFn,
-  saveFloorUserServerFn,
   saveNotifyTemplateServerFn,
   setFloorTableStatusServerFn,
-  setFloorUserActiveServerFn,
   setOrderDiscountServerFn,
   setOrderStatusServerFn,
   setStaffRequestStatusServerFn,
   testNotifyTemplateServerFn,
   updateMyFloorAccountServerFn,
 } from "../../../lib/restaurant-ops.server";
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import {
   ageTone,
   billHtml,
@@ -44,6 +41,7 @@ import {
   formatAge,
   formatMoney,
   googleReviewProblem,
+  hearsStaffRequest,
   minorToMajor,
   nextOrderStatus,
   noticeRecordMissing,
@@ -53,6 +51,8 @@ import {
   type OrderStatus,
 } from "../../../lib/restaurant-ops";
 import { BillingSetup } from "./BillingSetup";
+import { FloorTeam } from "./FloorTeam";
+import { FloatingMenu } from "../../ui/floating-menu";
 import { downloadBillPdf } from "./bill-pdf";
 import { armSound, chime, setSound, soundOn, useFloorPoll, useNow } from "./floor-hooks";
 import { KitchenBoard } from "./KitchenBoard";
@@ -75,7 +75,8 @@ type OrderCard = {
   kitchenNote: string;
   cancelReason: string;
   createdAt: string | null;
-  lines: { quantity: number; name: string; diet: string; note: string }[];
+  lines: { quantity: number; name: string; diet: string; note: string; lineTotalMinor?: number }[];
+  taxLines?: { name: string; minor: number }[];
   paymentClaimRef?: string;
   paymentClaimedAt?: string | null;
 };
@@ -117,45 +118,103 @@ function money(minor: number) {
   return formatMoney(minor, "INR");
 }
 
-export function FloorCallBanner() {
+export function FloorCallBanner({ userId }: { userId: string }) {
   const [rows, setRows] = useState<
-    { id: string; tableName: string; type: string; status: string }[]
+    { id: string; tableName: string; type: string; status: string; assigneeId?: string }[]
   >([]);
   const [armed, setArmed] = useState(false);
+  const [taking, setTaking] = useState(false);
   const load = useCallback(async () => {
     const res = await listStaffRequestsServerFn({ data: { view: "open" } });
     if (res.ok) setRows(res.requests);
   }, []);
-  useFloorPoll(load, 10000);
-  const ringing = rows.filter((row) => row.status === "open");
+  useFloorPoll(load, 3000);
+  const waiterCalls = rows.filter(
+    (row) =>
+      row.status === "open" && hearsStaffRequest(row.type, row.assigneeId, userId) && row.type === "waiter",
+  );
+  const others = rows.filter(
+    (row) => row.status === "open" && row.type !== "waiter" && hearsStaffRequest(row.type, row.assigneeId, userId),
+  );
   useEffect(() => {
-    if (!armed || ringing.length === 0) return;
+    if (!armed || waiterCalls.length === 0) return;
     chime();
-    const timer = window.setInterval(chime, 2800);
+    const timer = window.setInterval(chime, 1500);
     return () => window.clearInterval(timer);
-  }, [armed, ringing.length]);
-  if (rows.length === 0) return null;
+  }, [armed, waiterCalls.length]);
+
+  async function acceptCalls() {
+    armSound();
+    setSound(true);
+    setArmed(true);
+    setTaking(true);
+    await Promise.all(
+      waiterCalls.map((row) =>
+        setStaffRequestStatusServerFn({ data: { id: row.id, status: "acknowledged" } }),
+      ),
+    );
+    setTaking(false);
+    await load();
+  }
+
   return (
-    <div className="sticky top-0 z-30 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-xs font-bold text-amber-950">
-          {rows.map((row) => `${row.tableName}: ${requestLabel(row.type)}`).join(" · ")}
-        </p>
-        {!armed ? (
-          <button
-            type="button"
-            className="rounded-full bg-amber-900 px-3 py-1 text-[11px] font-semibold text-white"
-            onClick={() => {
-              armSound();
-              setArmed(true);
-              setSound(true);
-            }}
+    <>
+      {waiterCalls.length > 0 ? (
+        <div className="fixed inset-0 z-[220] flex items-center justify-center bg-zinc-950/50 p-4">
+          <div
+            role="alertdialog"
+            aria-labelledby="waiter-call-title"
+            className="w-full max-w-sm rounded-3xl border-4 border-rose-500 bg-white p-6 text-center shadow-2xl"
           >
-            Tap to allow the call sound
-          </button>
-        ) : null}
-      </div>
-    </div>
+            <div className="mx-auto flex h-16 w-16 animate-pulse items-center justify-center rounded-full bg-rose-100 text-rose-600">
+              <Bell className="h-7 w-7" />
+            </div>
+            <h2 id="waiter-call-title" className="mt-4 text-lg font-bold text-zinc-900">
+              Guest is calling
+            </h2>
+            <p className="mt-1 text-sm font-semibold text-rose-700">
+              {waiterCalls.map((row) => row.tableName).join(", ")}
+            </p>
+            <p className="mt-2 text-xs text-zinc-500">
+              This alert stays on until you accept the table. It is only on your login.
+            </p>
+            {armed ? (
+              <p className="mt-3 text-[11px] font-bold uppercase tracking-wider text-rose-600">
+                Alert sounding
+              </p>
+            ) : (
+              <button
+                type="button"
+                className="mt-4 cursor-pointer rounded-full bg-rose-600 px-4 py-2 text-xs font-bold text-white"
+                onClick={() => {
+                  armSound();
+                  setSound(true);
+                  setArmed(true);
+                  chime();
+                }}
+              >
+                Turn on the alert sound
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={taking}
+              onClick={() => void acceptCalls()}
+              className="mt-3 w-full cursor-pointer rounded-full bg-zinc-950 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50"
+            >
+              {taking ? "Sending…" : "I'm on the way"}
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {others.length > 0 ? (
+        <div className="sticky top-0 z-30 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3">
+          <p className="text-xs font-bold text-amber-950">
+            {others.map((row) => `${row.tableName}: ${requestLabel(row.type)}`).join(" · ")}
+          </p>
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -264,28 +323,28 @@ export function ServiceToday({
 export function RestaurantServiceTab({
   tab,
   role,
-  onNavigate,
+  userId,
   focusRef,
   onFocusClear,
 }: {
   tab: string;
   role: string;
-  onNavigate: (tab: string) => void;
+  userId: string;
+  onNavigate?: (tab: string) => void;
   focusRef?: string | null;
   onFocusClear?: () => void;
 }) {
   if (tab === "Live Orders")
     return <OrdersBoard role={role} focusId={focusRef ?? null} onFocusClear={onFocusClear} />;
   if (tab === "Kitchen") return <KitchenBoard role={role} />;
-  if (tab === "Requests") return <RequestsDesk role={role} focusId={focusRef ?? null} />;
-  if (tab === "Floor Tables") return <TablesBoard role={role} onNavigate={onNavigate} />;
+  if (tab === "Requests")
+    return <RequestsDesk role={role} userId={userId} focusId={focusRef ?? null} />;
   if (tab === "Menu") return <MenuBoard role={role} />;
   if (tab === "Payments") return <PaymentsBoard role={role} />;
+  if (tab === "Billing Setup") return <BillingSetup />;
   if (tab === "QR Codes") return <QrSheet role={role} />;
   if (tab === "Sales") return <SalesBoard />;
-  if (tab === "Feedback") return <FeedbackBoard />;
-  if (tab === "Floor Team") return <TeamBoard />;
-  if (tab === "Order Alerts") return <AlertsBoard />;
+  if (tab === "Staff") return <FloorTeam />;
   if (tab === "QR Settings") return <QrSettings />;
   if (tab === "My Account") return <MyAccount />;
   return null;
@@ -328,7 +387,7 @@ function OrdersBoard({
     seen.current = new Set(res.orders.map((order) => order.id));
     setOrders(res.orders as OrderCard[]);
   }, [search, view]);
-  useFloorPoll(load, 20000);
+  useFloorPoll(load, 8000);
   const columns = [
     ["new", "New"],
     ["kitchen", "In kitchen"],
@@ -343,7 +402,7 @@ function OrdersBoard({
             key={item}
             type="button"
             onClick={() => setView(item)}
-            className={`rounded-full px-3 py-1.5 text-xs font-semibold ${view === item ? "bg-zinc-950 text-white" : "bg-white text-zinc-600"}`}
+            className={`rounded-full px-3 py-1.5 text-xs font-semibold ${view === item ? "bg-sky-600 text-white" : "bg-sky-50 text-sky-800"}`}
           >
             {item === "active" ? "Active" : item === "today" ? "Today" : "All"}
           </button>
@@ -359,7 +418,7 @@ function OrdersBoard({
           <button
             type="button"
             onClick={() => setTaking(true)}
-            className="rounded-full bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white"
+            className="rounded-full bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white"
           >
             New staff order
           </button>
@@ -369,8 +428,8 @@ function OrdersBoard({
       {view === "active" ? (
         <div className="grid gap-3 lg:grid-cols-4">
           {columns.map(([id, label]) => (
-            <div key={id} className="rounded-2xl border border-zinc-200 bg-white p-3">
-              <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-400">{label}</h2>
+            <div key={id} className="rounded-2xl border border-sky-100 bg-sky-50/40 p-3">
+              <h2 className="text-xs font-bold uppercase tracking-wider text-sky-700">{label}</h2>
               <div className="mt-2 space-y-2">
                 {orders
                   .filter((order) => orderColumn(order.status) === id)
@@ -432,13 +491,13 @@ function OrdersBoard({
 
 function OrderTile({ order, now, onOpen }: { order: OrderCard; now: number; onOpen: () => void }) {
   const tone = ageTone(ageOf(order.createdAt, now));
-  const ring =
-    tone === "red" ? "border-red-300" : tone === "amber" ? "border-amber-300" : "border-zinc-200";
+  const wash =
+    tone === "red" ? "border-rose-200 bg-rose-50" : tone === "amber" ? "border-amber-200 bg-amber-50" : "border-emerald-200 bg-white";
   return (
     <button
       type="button"
       onClick={onOpen}
-      className={`w-full rounded-xl border ${ring} p-3 text-left`}
+      className={`w-full rounded-xl border ${wash} p-3 text-left transition hover:-translate-y-0.5 hover:shadow-sm`}
     >
       <div className="flex justify-between text-xs font-semibold">
         <span>#{order.orderNo}</span>
@@ -477,6 +536,7 @@ function OrderDrawer({
         taxMinor: number;
         discountMinor: number;
         paidMinor: number;
+        taxLines?: { name: string; minor: number }[];
       })
     | null
   >(null);
@@ -498,9 +558,7 @@ function OrderDrawer({
       setDiscount(minorToMajor(res.order.discountMinor));
     }
   }, [id, missingCopy]);
-  useEffect(() => {
-    void load();
-  }, [load]);
+  useFloorPoll(load, 5000);
   async function move(status: string) {
     const res = await setOrderStatusServerFn({ data: { id, status, reason } });
     if (!res.ok) setError(res.error);
@@ -513,104 +571,223 @@ function OrderDrawer({
       </Overlay>
     );
   const next = nextOrderStatus(order.status);
+  const inputClass =
+    "w-full rounded-full border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-800 focus:border-brand focus:outline-none";
+  async function exportPdf() {
+    if (!order) return;
+    const profile = await getBillProfileServerFn();
+    if (!profile.ok) {
+      setError(profile.error);
+      return;
+    }
+    await downloadBillPdf(
+      profile.profile,
+      {
+        orderNo: order.orderNo,
+        tableName: order.tableName,
+        guestName: order.guestName,
+        lines: order.lines.map((line) => ({
+          name: line.name,
+          quantity: line.quantity,
+          lineTotalMinor: line.lineTotalMinor ?? 0,
+        })),
+        subtotalMinor: order.subtotalMinor,
+        serviceMinor: order.serviceMinor,
+        taxMinor: order.taxMinor,
+        taxLines: order.taxLines,
+        discountMinor: order.discountMinor,
+        totalMinor: order.totalMinor,
+        paidMinor: order.paidMinor,
+        paymentClaimRef: order.paymentClaimRef,
+      },
+      profile.currency,
+    );
+  }
+  function exportCsv() {
+    if (!order) return;
+    const rows = [
+      ["Item", "Qty", "Amount"],
+      ...order.lines.map((line) => [line.name, String(line.quantity), String((line.lineTotalMinor ?? 0) / 100)]),
+      [],
+      ["Total", "", String(order.totalMinor / 100)],
+      ["Paid", "", String(order.paidMinor / 100)],
+      ["Due", "", String(order.balanceMinor / 100)],
+    ];
+    const csv = rows.map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `order-${order.orderNo}.csv`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+  }
+  function printBill() {
+    if (!order) return;
+    const html = billHtml({
+      restaurant: order.tableName,
+      orderNo: order.orderNo,
+      table: order.tableName,
+      when: new Date().toLocaleString(),
+      lines: order.lines.map((line) => ({
+        quantity: line.quantity,
+        name: line.name,
+        lineTotalMinor: line.lineTotalMinor ?? 0,
+      })),
+      bill: {
+        subtotalMinor: order.subtotalMinor,
+        serviceMinor: order.serviceMinor,
+        taxMinor: order.taxMinor,
+        discountMinor: order.discountMinor,
+        totalMinor: order.totalMinor,
+        taxLines: order.taxLines ?? [],
+      },
+      paidMinor: order.paidMinor,
+    });
+    const popup = window.open("", "_blank", "noopener,noreferrer,width=420,height=720");
+    if (!popup) {
+      setError("The browser blocked the print window.");
+      return;
+    }
+    popup.document.write(html);
+    popup.document.close();
+    popup.focus();
+    popup.print();
+  }
   return (
     <Overlay onClose={onClose}>
-      <div className="space-y-3">
-        <h2 className="text-lg font-semibold">
-          #{order.orderNo} · {order.tableName}
-        </h2>
-        <p className="text-xs text-zinc-500">
-          {order.source === "qr" ? "Table QR" : "Staff"} · {order.guestName || "Guest"}{" "}
-          {order.guestPhone}
-        </p>
-        <Note text={error} />
-        {order.lines.map((line, index) => (
-          <p key={index} className="text-sm">
-            {line.quantity} × {line.name}{" "}
-            {line.note ? <span className="text-amber-700">· {line.note}</span> : null}
+      <div className="space-y-4">
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+            {order.source === "qr" ? "Table QR" : "Staff order"}
           </p>
-        ))}
-        {order.kitchenNote ? (
-          <p className="text-sm text-amber-700">Note: {order.kitchenNote}</p>
-        ) : null}
-        <p className="text-sm font-semibold">
-          Total {money(order.totalMinor)} · Paid {money(order.paidMinor)} · Due{" "}
-          {money(order.balanceMinor)}
-        </p>
-        {floorAllows(role, "orders.write") && next ? (
-          <button
-            type="button"
-            onClick={() => void move(next)}
-            className="rounded-full bg-zinc-950 px-4 py-2 text-xs font-semibold text-white"
-          >
-            {labelFor(next)}
-          </button>
-        ) : null}
-        {floorAllows(role, "orders.write") &&
-        (order.status === "ready" || order.status === "served") ? (
-          <button
-            type="button"
-            onClick={() => void move("completed")}
-            className="ml-2 rounded-full border px-4 py-2 text-xs font-semibold"
-          >
-            Complete
-          </button>
-        ) : null}
-        {floorAllows(role, "orders.write") &&
-        order.status !== "completed" &&
-        order.status !== "cancelled" ? (
+          <h2 className="text-xl font-bold text-zinc-900">
+            #{order.orderNo} · {order.tableName}
+          </h2>
+          <p className="text-xs text-zinc-500">
+            {order.guestName || "Guest"}
+            {order.guestPhone ? ` · ${order.guestPhone}` : ""}
+          </p>
+        </div>
+        <Note text={error} />
+        <div className="space-y-2 rounded-3xl border border-zinc-200 p-4">
+          {order.lines.map((line, index) => (
+            <div key={index} className="flex items-start justify-between gap-3 text-sm">
+              <p className="font-semibold text-zinc-800">
+                {line.quantity} × {line.name}
+                {line.note ? <span className="mt-0.5 block text-xs font-medium text-amber-700">{line.note}</span> : null}
+              </p>
+              <p className="shrink-0 font-semibold text-zinc-700">{money(line.lineTotalMinor ?? 0)}</p>
+            </div>
+          ))}
+          {order.kitchenNote ? <p className="text-xs font-semibold text-amber-700">Note: {order.kitchenNote}</p> : null}
+        </div>
+        <div className="space-y-1 rounded-3xl bg-zinc-50 p-4 text-sm">
+          <div className="flex justify-between text-xs text-zinc-500">
+            <span>Subtotal</span>
+            <span>{money(order.subtotalMinor)}</span>
+          </div>
+          {order.serviceMinor ? (
+            <div className="flex justify-between text-xs text-zinc-500">
+              <span>Service</span>
+              <span>{money(order.serviceMinor)}</span>
+            </div>
+          ) : null}
+          {order.taxLines?.length ? (
+            order.taxLines.map((line) => (
+              <div key={line.name} className="flex justify-between text-xs text-zinc-500">
+                <span>{line.name}</span>
+                <span>{money(line.minor)}</span>
+              </div>
+            ))
+          ) : order.taxMinor ? (
+            <div className="flex justify-between text-xs text-zinc-500">
+              <span>Tax</span>
+              <span>{money(order.taxMinor)}</span>
+            </div>
+          ) : null}
+          {order.discountMinor ? (
+            <div className="flex justify-between text-xs text-zinc-500">
+              <span>Discount</span>
+              <span>-{money(order.discountMinor)}</span>
+            </div>
+          ) : null}
+          <div className="flex justify-between border-t border-dashed border-zinc-200 pt-2 font-bold text-zinc-900">
+            <span>Total</span>
+            <span>{money(order.totalMinor)}</span>
+          </div>
+          <div className="flex justify-between text-xs font-semibold text-zinc-600">
+            <span>Paid</span>
+            <span>{money(order.paidMinor)}</span>
+          </div>
+          <div className="flex justify-between text-xs font-bold text-brand">
+            <span>Due</span>
+            <span>{money(order.balanceMinor)}</span>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {floorAllows(role, "orders.write") && next ? (
+            <button
+              type="button"
+              onClick={() => void move(next)}
+              className="cursor-pointer rounded-full bg-brand px-4 py-2 text-xs font-bold text-white"
+            >
+              {labelFor(next)}
+            </button>
+          ) : null}
+          {floorAllows(role, "orders.write") && (order.status === "ready" || order.status === "served") ? (
+            <button
+              type="button"
+              onClick={() => void move("completed")}
+              className="cursor-pointer rounded-full border border-zinc-200 px-4 py-2 text-xs font-bold text-zinc-700"
+            >
+              Complete
+            </button>
+          ) : null}
+        </div>
+        {floorAllows(role, "orders.write") && order.status !== "completed" && order.status !== "cancelled" ? (
           <div className="flex gap-2">
             <input
               value={reason}
               onChange={(event) => setReason(event.target.value)}
               placeholder="Cancel reason"
-              className="flex-1 rounded-full border px-3 py-1.5 text-xs"
+              className={inputClass}
             />
             <button
               type="button"
               onClick={() => void move("cancelled")}
-              className="rounded-full border border-rose-200 px-3 text-xs font-semibold text-rose-600"
+              className="cursor-pointer rounded-full border border-rose-200 px-4 text-xs font-bold text-rose-600"
             >
               Cancel
             </button>
           </div>
         ) : null}
-        {order.cancelReason ? <p className="text-xs text-rose-600">{order.cancelReason}</p> : null}
-        {floorAllows(role, "payments.record") && order.status !== "cancelled" ? (
-          <div className="flex flex-wrap gap-2">
-            <select
-              value={method}
-              onChange={(event) => setMethod(event.target.value)}
-              className="rounded-full border px-3 py-1.5 text-xs"
-            >
-              {methods.map((item) => (
-                <option key={item} value={item}>
-                  {item}
-                </option>
-              ))}
-            </select>
-            <input
-              value={amount}
-              onChange={(event) => setAmount(event.target.value)}
-              placeholder="Amount"
-              className="w-24 rounded-full border px-3 py-1.5 text-xs"
-            />
-            <input
-              value={reference}
-              onChange={(event) => setReference(event.target.value)}
-              placeholder="Reference"
-              className="w-28 rounded-full border px-3 py-1.5 text-xs"
-            />
+        {order.cancelReason ? <p className="text-xs font-semibold text-rose-600">{order.cancelReason}</p> : null}
+        {floorAllows(role, "payments.record") && order.status !== "cancelled" && order.balanceMinor > 0 ? (
+          <div className="space-y-2 rounded-3xl border border-zinc-200 p-4">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Record payment</p>
+            <div className="grid grid-cols-3 gap-2">
+              <select value={method} onChange={(event) => setMethod(event.target.value)} className={inputClass} aria-label="Payment method">
+                {methods.map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+              </select>
+              <input value={amount} onChange={(event) => setAmount(event.target.value)} placeholder="Amount" aria-label="Amount" className={inputClass} />
+              <input value={reference} onChange={(event) => setReference(event.target.value)} placeholder="Reference" aria-label="Reference" className={inputClass} />
+            </div>
             <button
               type="button"
-              className="rounded-full bg-zinc-950 px-3 text-xs font-semibold text-white"
+              className="cursor-pointer rounded-full bg-zinc-950 px-4 py-2 text-xs font-bold text-white"
               onClick={() =>
-                void recordOrderPaymentServerFn({ data: { id, method, amount, reference } }).then(
-                  (res) => {
-                    if (!res.ok) setError(res.error);
-                    else void load();
-                  },
-                )
+                void recordOrderPaymentServerFn({ data: { id, method, amount, reference } }).then((res) => {
+                  if (!res.ok) setError(res.error);
+                  else {
+                    setAmount("");
+                    setReference("");
+                    void load();
+                  }
+                })
               }
             >
               Record payment
@@ -619,14 +796,10 @@ function OrderDrawer({
         ) : null}
         {floorAllows(role, "payments.record") ? (
           <div className="flex gap-2">
-            <input
-              value={discount}
-              onChange={(event) => setDiscount(event.target.value)}
-              className="w-24 rounded-full border px-3 py-1.5 text-xs"
-            />
+            <input value={discount} onChange={(event) => setDiscount(event.target.value)} aria-label="Discount" className={`${inputClass} w-28`} />
             <button
               type="button"
-              className="text-xs font-semibold"
+              className="cursor-pointer rounded-full border border-zinc-200 px-4 text-xs font-bold text-zinc-700"
               onClick={() =>
                 void setOrderDiscountServerFn({ data: { id, amount: discount } }).then((res) => {
                   if (!res.ok) setError(res.error);
@@ -638,62 +811,40 @@ function OrderDrawer({
             </button>
           </div>
         ) : null}
-        <ul className="text-xs text-zinc-500">
-          {(order.payments ?? []).map((payment) => (
-            <li key={payment.id} className={payment.refunded ? "line-through" : ""}>
-              {payment.method} {money(payment.amountMinor)} {payment.reference}
-              {floorAllows(role, "payments.refund") && !payment.refunded ? (
-                <button
-                  type="button"
-                  className="ml-2 font-semibold"
-                  onClick={() =>
-                    void refundOrderPaymentServerFn({ data: { id, paymentId: payment.id } }).then(
-                      (res) => {
+        {(order.payments ?? []).length ? (
+          <ul className="space-y-1 text-xs text-zinc-500">
+            {(order.payments ?? []).map((payment) => (
+              <li key={payment.id} className={payment.refunded ? "line-through" : "font-semibold text-zinc-700"}>
+                {payment.method} {money(payment.amountMinor)} {payment.reference}
+                {floorAllows(role, "payments.refund") && !payment.refunded ? (
+                  <button
+                    type="button"
+                    className="ml-2 cursor-pointer font-bold text-rose-600"
+                    onClick={() =>
+                      void refundOrderPaymentServerFn({ data: { id, paymentId: payment.id } }).then((res) => {
                         if (!res.ok) setError(res.error);
                         else void load();
-                      },
-                    )
-                  }
-                >
-                  Refund
-                </button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-        <button
-          type="button"
-          className="text-xs font-semibold"
-          onClick={() => {
-            const html = billHtml({
-              restaurant: "Bill",
-              orderNo: order.orderNo,
-              table: order.tableName,
-              when: new Date().toLocaleString(),
-              lines: order.lines.map((line) => ({
-                quantity: line.quantity,
-                name: line.name,
-                lineTotalMinor: "lineTotalMinor" in line ? Number(line.lineTotalMinor) : 0,
-              })),
-              bill: {
-                subtotalMinor: order.subtotalMinor,
-                serviceMinor: order.serviceMinor,
-                taxMinor: order.taxMinor,
-                discountMinor: order.discountMinor,
-                totalMinor: order.totalMinor,
-              },
-              paidMinor: order.paidMinor,
-            });
-            const popup = window.open("", "_blank", "noopener,noreferrer,width=420,height=720");
-            if (!popup) return;
-            popup.document.write(html);
-            popup.document.close();
-            popup.focus();
-            popup.print();
-          }}
-        >
-          Print bill
-        </button>
+                      })
+                    }
+                  >
+                    Refund
+                  </button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={printBill} className="cursor-pointer rounded-full border border-zinc-200 px-4 py-2 text-xs font-bold text-zinc-700">
+            Print
+          </button>
+          <button type="button" onClick={() => void exportPdf()} className="cursor-pointer rounded-full border border-zinc-200 px-4 py-2 text-xs font-bold text-zinc-700">
+            PDF
+          </button>
+          <button type="button" onClick={exportCsv} className="cursor-pointer rounded-full border border-zinc-200 px-4 py-2 text-xs font-bold text-zinc-700">
+            CSV
+          </button>
+        </div>
       </div>
     </Overlay>
   );
@@ -718,9 +869,10 @@ function Overlay({ children, onClose }: { children: ReactNode; onClose: () => vo
         <button
           type="button"
           onClick={onClose}
-          className="mb-3 text-xs font-semibold text-zinc-400"
+          aria-label="Close"
+          className="mb-4 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-zinc-200 text-sm font-bold text-zinc-500"
         >
-          Close
+          ×
         </button>
         {children}
       </div>
@@ -818,7 +970,15 @@ function StaffOrder({ tableId, onClose }: { tableId: string | null; onClose: () 
   );
 }
 
-function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null }) {
+function RequestsDesk({
+  role,
+  userId,
+  focusId,
+}: {
+  role: string;
+  userId: string;
+  focusId?: string | null;
+}) {
   const [view, setView] = useState("open");
   const [rows, setRows] = useState<
     {
@@ -831,6 +991,8 @@ function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null
       guestName?: string;
       guestPhone?: string;
       orderNo?: number | null;
+      assigneeId?: string;
+      assigneeName?: string;
     }[]
   >([]);
   const [error, setError] = useState<string | null>(null);
@@ -851,14 +1013,19 @@ function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null
     }
     if (
       seen.current.size &&
-      res.requests.some((row) => row.status === "open" && !seen.current.has(row.id))
+      res.requests.some(
+        (row) =>
+          row.status === "open" &&
+          !seen.current.has(row.id) &&
+          hearsStaffRequest(row.type, row.assigneeId, userId),
+      )
     )
       chime();
     seen.current = new Set(res.requests.map((row) => row.id));
     setRows(res.requests);
     setError(null);
     setLoadedView(requested);
-  }, [view]);
+  }, [view, userId]);
   useFloorPoll(load, 20000);
   const missing =
     focusId && loadedView === "week" && view === "week" && !rows.some((row) => row.id === focusId)
@@ -866,18 +1033,18 @@ function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null
       : null;
   return (
     <section className="space-y-3" onPointerDown={armSound}>
-      <div className="flex gap-2">
+      <div className="flex flex-wrap gap-2">
         <button
           type="button"
           onClick={() => setView("open")}
-          className="rounded-full bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white"
+          className={`rounded-full px-3 py-1.5 text-xs font-semibold ${view === "open" ? "bg-orange-500 text-white" : "bg-orange-50 text-orange-800"}`}
         >
           Open
         </button>
         <button
           type="button"
           onClick={() => setView("week")}
-          className="rounded-full border px-3 py-1.5 text-xs font-semibold"
+          className={`rounded-full px-3 py-1.5 text-xs font-semibold ${view === "week" ? "bg-orange-500 text-white" : "bg-orange-50 text-orange-800"}`}
         >
           Last 7 days
         </button>
@@ -893,11 +1060,20 @@ function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null
         ) : null}
       </div>
       <Note text={error || missing} />
-      {rows.map((row) => (
+      {rows.map((row) => {
+        const tone =
+          row.type === "bill"
+            ? "border-violet-200 bg-violet-50"
+            : row.type === "water"
+              ? "border-sky-200 bg-sky-50"
+              : row.type === "cleaning"
+                ? "border-amber-200 bg-amber-50"
+                : "border-emerald-200 bg-emerald-50";
+        return (
         <article
           key={row.id}
-          className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border bg-white px-4 py-3 ${
-            row.id === focusId ? "border-zinc-950 ring-2 ring-zinc-950" : "border-zinc-200"
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-3 ${tone} ${
+            row.id === focusId ? "ring-2 ring-orange-300" : ""
           }`}
         >
           <div>
@@ -907,7 +1083,8 @@ function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null
             </p>
             <p className="text-xs text-zinc-500">
               {[row.guestName, row.guestPhone].filter(Boolean).join(" · ")}
-              {row.note ? ` · ${row.note}` : ""} · {row.status}
+              {row.note ? ` · ${row.note}` : ""}
+              {row.assigneeName ? ` · ${row.assigneeName}` : ""} · {row.status}
             </p>
           </div>
           {floorAllows(role, "requests.resolveOne") && row.status !== "resolved" ? (
@@ -927,7 +1104,7 @@ function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null
               ) : null}
               <button
                 type="button"
-                className="rounded-full bg-zinc-950 px-3 py-1 text-xs font-semibold text-white"
+                className="rounded-full bg-orange-500 px-3 py-1 text-xs font-semibold text-white"
                 onClick={() =>
                   void setStaffRequestStatusServerFn({
                     data: { id: row.id, status: "resolved" },
@@ -939,7 +1116,8 @@ function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null
             </div>
           ) : null}
         </article>
-      ))}
+        );
+      })}
     </section>
   );
 }
@@ -1179,7 +1357,6 @@ function PaymentsBoard({ role }: { role: string }) {
   const [orders, setOrders] = useState<OrderCard[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
-  const [section, setSection] = useState<"collect" | "setup">("collect");
   const [range, setRange] = useState("today");
   const [payments, setPayments] = useState<Awaited<
     ReturnType<typeof listFloorPaymentsServerFn>
@@ -1189,7 +1366,7 @@ function PaymentsBoard({ role }: { role: string }) {
     if (!res.ok) setError(res.error);
     else setOrders(res.orders as OrderCard[]);
   }, []);
-  useFloorPoll(loadBills, 20000);
+  useFloorPoll(loadBills, 8000);
   useEffect(() => {
     void listFloorPaymentsServerFn({ data: { range } }).then((res) => {
       if (!res.ok) setError(res.error);
@@ -1213,7 +1390,10 @@ function PaymentsBoard({ role }: { role: string }) {
       },
     });
     if (!res.ok) setError(res.error);
-    else setError(null);
+    else {
+      setError(null);
+      await billPdf(order.id);
+    }
     await loadBills();
     const list = await listFloorPaymentsServerFn({ data: { range } });
     if (list.ok) setPayments(list);
@@ -1229,38 +1409,8 @@ function PaymentsBoard({ role }: { role: string }) {
     else await downloadBillPdf(profile.profile, bill.order, bill.currency);
   }
 
-  const sections = floorAllows(role, "qrSettings") ? (
-    <div className="flex gap-2">
-      {(
-        [
-          ["collect", "Collections"],
-          ["setup", "Billing setup"],
-        ] as const
-      ).map(([id, label]) => (
-        <button
-          key={id}
-          type="button"
-          onClick={() => setSection(id)}
-          className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-bold ${section === id ? "bg-brand text-white" : "border border-zinc-200 bg-white text-zinc-500"}`}
-        >
-          {label}
-        </button>
-      ))}
-    </div>
-  ) : null;
-
-  if (section === "setup") {
-    return (
-      <section className="space-y-4">
-        {sections}
-        <BillingSetup />
-      </section>
-    );
-  }
-
   return (
     <section className="space-y-4">
-      {sections}
       <Note text={error} />
       {claimed.map((order) => (
         <div
@@ -1289,7 +1439,7 @@ function PaymentsBoard({ role }: { role: string }) {
           key={order.id}
           type="button"
           onClick={() => setOpenId(order.id)}
-          className="flex w-full justify-between rounded-2xl border bg-white px-4 py-3 text-left text-sm"
+          className="flex w-full justify-between rounded-2xl border border-emerald-100 bg-emerald-50/70 px-4 py-3 text-left text-sm"
         >
           <span>
             #{order.orderNo} · {order.tableName}
@@ -1297,7 +1447,7 @@ function PaymentsBoard({ role }: { role: string }) {
           <span>{money(order.balanceMinor)} due</span>
         </button>
       ))}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {[
           ["today", "Today"],
           ["7", "7 days"],
@@ -1308,11 +1458,27 @@ function PaymentsBoard({ role }: { role: string }) {
             key={id}
             type="button"
             onClick={() => setRange(id)}
-            className={`rounded-full px-3 py-1 text-xs font-semibold ${range === id ? "bg-zinc-950 text-white" : "bg-white"}`}
+            className={`rounded-full px-3 py-1 text-xs font-semibold ${range === id ? "bg-emerald-500 text-white" : "bg-emerald-50 text-emerald-800"}`}
           >
             {label}
           </button>
         ))}
+        <ExportButtons
+          filename="restaurant-payments"
+          rows={
+            payments && payments.ok
+              ? payments.payments.map((payment) => ({
+                  order: payment.orderNo,
+                  table: payment.tableName,
+                  method: payment.method,
+                  amount: formatMoney(payment.amountMinor, payments.currency),
+                  reference: payment.reference,
+                  when: payment.createdAt ? new Date(payment.createdAt).toLocaleString() : "",
+                  refunded: payment.refunded ? "yes" : "no",
+                }))
+              : []
+          }
+        />
       </div>
       {payments && payments.ok ? (
         <>
@@ -1320,8 +1486,12 @@ function PaymentsBoard({ role }: { role: string }) {
             {payments.totals.length === 0 ? (
               <p className="text-xs text-zinc-400">No collections in this range.</p>
             ) : null}
-            {payments.totals.map((row) => (
-              <div key={row.method} className="rounded-2xl border bg-white p-3">
+            {payments.totals.map((row, index) => (
+              <div
+                key={row.method}
+                className="rounded-2xl border border-white p-3 shadow-sm"
+                style={{ background: ["#e0f2fe", "#d1fae5", "#fef3c7", "#ede9fe", "#ffe4e6"][index % 5] }}
+              >
                 <p className="text-[10px] font-bold uppercase text-zinc-400">{row.method}</p>
                 <p className="text-sm font-semibold">{formatMoney(row.total, payments.currency)}</p>
               </div>
@@ -1377,38 +1547,95 @@ function PaymentsBoard({ role }: { role: string }) {
   );
 }
 
-function downloadSalesCsv(data: {
-  current: {
-    revenue: number;
-    orders: number;
-    average: number;
-    collected: number;
-    items: number;
-    cancelled: number;
-  };
-  dishes: { name: string; qty: number; revenue: number }[];
-  methods: { method: string; total: number }[];
-}) {
-  const lines = [
-    ["metric", "value"],
-    ["revenue_paise", String(data.current.revenue)],
-    ["orders", String(data.current.orders)],
-    ["average_paise", String(data.current.average)],
-    ["collected_paise", String(data.current.collected)],
-    ["items", String(data.current.items)],
-    ["cancelled", String(data.current.cancelled)],
-    ...data.dishes.map((dish) => [`dish:${dish.name}`, `${dish.qty} qty / ${dish.revenue} paise`]),
-    ...data.methods.map((row) => [`method:${row.method}`, String(row.total)]),
-  ];
-  const csv = lines
-    .map((row) => row.map((cell) => `"${cell.replace(/"/g, '""')}"`).join(","))
-    .join("\n");
-  const blob = new Blob([csv], { type: "text/csv" });
+const CHART_COLORS = ["#38bdf8", "#34d399", "#fbbf24", "#a78bfa", "#fb7185", "#2dd4bf"];
+
+type ExportRow = Record<string, string | number>;
+
+function saveBlob(filename: string, blob: Blob) {
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
-  link.download = "restaurant-sales.csv";
+  link.download = filename;
   link.click();
   URL.revokeObjectURL(link.href);
+}
+
+async function exportTable(filename: string, rows: ExportRow[], kind: "csv" | "xlsx" | "pdf" | "doc") {
+  const keys = rows[0] ? Object.keys(rows[0]) : ["note"];
+  const safe = rows.length ? rows : [{ note: "No rows" }];
+  if (kind === "csv") {
+    const lines = [
+      keys.join(","),
+      ...safe.map((row) =>
+        keys.map((key) => `"${String(row[key] ?? "").replace(/"/g, '""')}"`).join(","),
+      ),
+    ];
+    saveBlob(`${filename}.csv`, new Blob([lines.join("\n")], { type: "text/csv" }));
+    return;
+  }
+  if (kind === "xlsx") {
+    const XLSX = await import("xlsx");
+    const sheet = XLSX.utils.json_to_sheet(safe);
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book, sheet, "Report");
+    XLSX.writeFile(book, `${filename}.xlsx`);
+    return;
+  }
+  if (kind === "pdf") {
+    const { jsPDF } = await import("jspdf");
+    const doc = new jsPDF();
+    doc.setFontSize(12);
+    doc.text(filename, 14, 16);
+    doc.setFontSize(9);
+    let y = 26;
+    for (const row of safe) {
+      const line = keys.map((key) => `${key}: ${row[key] ?? ""}`).join("   ");
+      const wrapped = doc.splitTextToSize(line, 180) as string[];
+      if (y > 280) {
+        doc.addPage();
+        y = 16;
+      }
+      doc.text(wrapped, 14, y);
+      y += wrapped.length * 5 + 2;
+    }
+    doc.save(`${filename}.pdf`);
+    return;
+  }
+  const header = keys.map((key) => `<th>${key}</th>`).join("");
+  const body = safe
+    .map(
+      (row) =>
+        `<tr>${keys.map((key) => `<td>${String(row[key] ?? "")}</td>`).join("")}</tr>`,
+    )
+    .join("");
+  saveBlob(
+    `${filename}.doc`,
+    new Blob([`<html><body><table border="1"><tr>${header}</tr>${body}</table></body></html>`], {
+      type: "application/msword",
+    }),
+  );
+}
+
+function ExportButtons({ filename, rows }: { filename: string; rows: ExportRow[] }) {
+  const kinds = [
+    ["pdf", "PDF"],
+    ["xlsx", "Excel"],
+    ["csv", "CSV"],
+    ["doc", "Word"],
+  ] as const;
+  return (
+    <div className="ml-auto flex flex-wrap gap-1.5">
+      {kinds.map(([kind, label]) => (
+        <button
+          key={kind}
+          type="button"
+          onClick={() => void exportTable(filename, rows, kind)}
+          className="cursor-pointer rounded-full border border-sky-200 bg-sky-50 px-2.5 py-1 text-[11px] font-bold text-sky-800"
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 function ChartCard({
@@ -1434,7 +1661,11 @@ function ChartCard({
             <Tooltip
               formatter={(value) => (moneyTip ? money(Number(value ?? 0)) : String(value ?? 0))}
             />
-            <Bar dataKey="value" fill="#18181b" />
+            <Bar dataKey="value" radius={[6, 6, 0, 0]}>
+              {data.map((row, index) => (
+                <Cell key={`${row.name}-${index}`} fill={CHART_COLORS[index % CHART_COLORS.length]} />
+              ))}
+            </Bar>
           </BarChart>
         </ResponsiveContainer>
       )}
@@ -1453,9 +1684,22 @@ function SalesBoard() {
   const delta = data.previous.revenue
     ? Math.round(((data.current.revenue - data.previous.revenue) / data.previous.revenue) * 100)
     : 0;
+  const salesRows: ExportRow[] = [
+    { metric: "Revenue", value: money(data.current.revenue) },
+    { metric: "Orders", value: data.current.orders },
+    { metric: "Average", value: money(data.current.average) },
+    { metric: "Collected", value: money(data.current.collected) },
+    { metric: "Items", value: data.current.items },
+    { metric: "Cancelled", value: data.current.cancelled },
+    ...data.dishes.map((dish) => ({
+      metric: dish.name,
+      value: `${dish.qty} sold · ${money(dish.revenue)}`,
+    })),
+    ...data.methods.map((row) => ({ metric: row.method, value: money(row.total) })),
+  ];
   return (
     <section className="space-y-4">
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {[
           ["today", "Daily"],
           ["7", "Weekly"],
@@ -1466,35 +1710,37 @@ function SalesBoard() {
             key={id}
             type="button"
             onClick={() => setRange(id)}
-            className={`rounded-full px-3 py-1 text-xs font-semibold ${range === id ? "bg-zinc-950 text-white" : "bg-white"}`}
+            className={`rounded-full px-3 py-1 text-xs font-semibold ${range === id ? "bg-violet-500 text-white" : "bg-violet-50 text-violet-800"}`}
           >
             {label}
           </button>
         ))}
-        <button
-          type="button"
-          className="rounded-full border px-3 py-1 text-xs font-semibold"
-          onClick={() => downloadSalesCsv(data)}
-        >
-          Download CSV
-        </button>
+        <ExportButtons filename="restaurant-sales" rows={salesRows} />
       </div>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <Stat label="Revenue" value={money(data.current.revenue)} hint={`${delta}% vs previous`} />
+        <Stat
+          label="Revenue"
+          value={money(data.current.revenue)}
+          hint={`${delta}% vs previous`}
+          tone="bg-sky-50"
+        />
         <Stat
           label="Orders"
           value={String(data.current.orders)}
           hint={`Avg ${money(data.current.average)}`}
+          tone="bg-emerald-50"
         />
         <Stat
           label="Collected"
           value={money(data.current.collected)}
           hint={`${data.current.items} items`}
+          tone="bg-amber-50"
         />
         <Stat
           label="Cancelled"
           value={String(data.current.cancelled)}
           hint={`${data.current.cancelRate}%`}
+          tone="bg-rose-50"
         />
       </div>
       {data.current.orders === 0 && data.current.cancelled === 0 ? (
@@ -1513,7 +1759,7 @@ function SalesBoard() {
               <XAxis dataKey="label" tick={{ fontSize: 11 }} />
               <YAxis tick={{ fontSize: 11 }} />
               <Tooltip formatter={(value) => `₹${Number(value ?? 0).toFixed(2)}`} />
-              <Bar dataKey="rupees" fill="#18181b" name="Revenue" />
+              <Bar dataKey="rupees" fill="#38bdf8" name="Revenue" radius={[6, 6, 0, 0]} />
             </BarChart>
           </ResponsiveContainer>
         </div>
@@ -1546,9 +1792,19 @@ function SalesBoard() {
   );
 }
 
-function Stat({ label, value, hint }: { label: string; value: string; hint: string }) {
+function Stat({
+  label,
+  value,
+  hint,
+  tone = "bg-white",
+}: {
+  label: string;
+  value: string;
+  hint: string;
+  tone?: string;
+}) {
   return (
-    <div className="rounded-2xl border bg-white p-4">
+    <div className={`rounded-2xl border border-white p-4 shadow-sm ${tone}`}>
       <p className="text-[10px] font-bold uppercase text-zinc-400">{label}</p>
       <p className="text-lg font-semibold">{value}</p>
       <p className="text-[11px] text-zinc-500">{hint}</p>
@@ -1628,106 +1884,6 @@ function FeedbackBoard() {
       <a href="/reviews" className="text-xs font-semibold text-zinc-700">
         Google review campaigns
       </a>
-    </section>
-  );
-}
-
-function TeamBoard() {
-  const [team, setTeam] = useState<
-    { id: string; name: string; email: string; role: string; active: boolean }[]
-  >([]);
-  const [error, setError] = useState<string | null>(null);
-  const [form, setForm] = useState({ name: "", email: "", role: "resto_waiter", password: "" });
-  const load = useCallback(async () => {
-    const res = await listFloorTeamServerFn();
-    if (!res.ok) setError(res.error);
-    else setTeam(res.team);
-  }, []);
-  useEffect(() => {
-    void load();
-  }, [load]);
-  return (
-    <section className="space-y-3">
-      <Note text={error} />
-      <form
-        className="grid gap-2 rounded-2xl border bg-white p-4 md:grid-cols-2"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void saveFloorUserServerFn({ data: form }).then((res) => {
-            if (!res.ok) setError(res.error);
-            else {
-              setForm({ name: "", email: "", role: "resto_waiter", password: "" });
-              void load();
-            }
-          });
-        }}
-      >
-        <input
-          value={form.name}
-          onChange={(event) => setForm({ ...form, name: event.target.value })}
-          placeholder="Name"
-          className="rounded-full border px-3 py-1.5 text-xs"
-        />
-        <input
-          value={form.email}
-          onChange={(event) => setForm({ ...form, email: event.target.value })}
-          placeholder="Email"
-          className="rounded-full border px-3 py-1.5 text-xs"
-        />
-        <select
-          value={form.role}
-          onChange={(event) => setForm({ ...form, role: event.target.value })}
-          className="rounded-full border px-3 py-1.5 text-xs"
-        >
-          <option value="resto_manager">Manager</option>
-          <option value="resto_waiter">Waiter</option>
-          <option value="resto_floor">Floor staff</option>
-        </select>
-        <input
-          value={form.password}
-          onChange={(event) => setForm({ ...form, password: event.target.value })}
-          placeholder="Password"
-          type="password"
-          className="rounded-full border px-3 py-1.5 text-xs"
-        />
-        <button className="rounded-full bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white">
-          Create login
-        </button>
-      </form>
-      {team.map((person) => (
-        <article
-          key={person.id}
-          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border bg-white px-4 py-3 text-sm"
-        >
-          <div>
-            <p className="font-semibold">{person.name}</p>
-            <p className="text-xs text-zinc-500">
-              {person.email} · {person.role} · {person.active ? "Active" : "Suspended"}
-            </p>
-          </div>
-          <div className="flex gap-2 text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() =>
-                void setFloorUserActiveServerFn({
-                  data: { id: person.id, active: !person.active },
-                }).then(() => load())
-              }
-            >
-              {person.active ? "Suspend" : "Restore"}
-            </button>
-            <button
-              type="button"
-              className="text-rose-600"
-              onClick={() =>
-                void deleteFloorUserServerFn({ data: { id: person.id } }).then(() => load())
-              }
-            >
-              Remove
-            </button>
-          </div>
-        </article>
-      ))}
     </section>
   );
 }
@@ -1939,6 +2095,7 @@ export function FloorNoticeTray({ onOpen }: { onOpen: (tab: string, ref: string)
   >([]);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  const bellRef = useRef<HTMLButtonElement>(null);
   const load = useCallback(async () => {
     const res = await listFloorNoticesServerFn();
     if (!res.ok) setError(res.error);
@@ -1947,37 +2104,54 @@ export function FloorNoticeTray({ onOpen }: { onOpen: (tab: string, ref: string)
       setRows(res.notices);
     }
   }, []);
-  useFloorPoll(load, 20000);
+  useFloorPoll(load, 8000);
   const unread = rows.filter((row) => !row.read).length;
   return (
-    <div className="rounded-2xl border border-zinc-200 bg-white">
+    <div className="relative">
       <button
+        ref={bellRef}
         type="button"
+        aria-label={unread ? `${unread} unread notices` : "Notices"}
         onClick={() => setOpen((value) => !value)}
-        className="flex w-full items-center justify-between px-4 py-3 text-left"
+        className="relative flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100"
       >
-        <span className="text-xs font-semibold">Notices{unread ? ` (${unread} unread)` : ""}</span>
-        <span className="text-[11px] text-zinc-400">{open ? "Hide" : "Show"}</span>
+        <Bell className="h-4 w-4" />
+        {unread ? (
+          <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+            {unread > 9 ? "9+" : unread}
+          </span>
+        ) : null}
       </button>
-      {open ? (
-        <div className="space-y-2 border-t border-zinc-100 px-4 py-3">
+      <FloatingMenu
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={bellRef}
+        align="right"
+        matchWidth={false}
+        menuWidth={320}
+      >
+        <div className="max-h-96 space-y-2 overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-3 shadow-lg">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold text-zinc-800">Notices</p>
+            {unread > 0 ? (
+              <button
+                type="button"
+                className="cursor-pointer text-[11px] font-bold text-brand"
+                onClick={() => void markAllFloorNoticesReadServerFn().then(() => load())}
+              >
+                Mark all read
+              </button>
+            ) : null}
+          </div>
           <Note text={error} />
           {rows.length === 0 ? <p className="text-xs text-zinc-400">No notices yet.</p> : null}
-          {unread > 0 ? (
-            <button
-              type="button"
-              className="text-[11px] font-semibold"
-              onClick={() => void markAllFloorNoticesReadServerFn().then(() => load())}
-            >
-              Mark all as read
-            </button>
-          ) : null}
           {rows.map((row) => (
             <button
               key={row.id}
               type="button"
-              className={`block w-full rounded-xl px-3 py-2 text-left text-xs ${row.read ? "text-zinc-400" : "bg-zinc-50 font-semibold text-zinc-800"}`}
+              className={`block w-full cursor-pointer rounded-xl px-3 py-2 text-left text-xs ${row.read ? "text-zinc-400" : "bg-zinc-50 font-semibold text-zinc-800"}`}
               onClick={() => {
+                setOpen(false);
                 void markFloorNoticeReadServerFn({ data: { id: row.id } }).then(() => load());
                 onOpen(row.tab, row.ref);
               }}
@@ -1989,7 +2163,7 @@ export function FloorNoticeTray({ onOpen }: { onOpen: (tab: string, ref: string)
             </button>
           ))}
         </div>
-      ) : null}
+      </FloatingMenu>
     </div>
   );
 }
