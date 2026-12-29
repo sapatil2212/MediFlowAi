@@ -20,7 +20,14 @@ declare module "qrcode" {
   }
   export function toString(text: string, options?: QRCodeToStringOptions): Promise<string>;
 
+  /** The grid of squares, for callers that draw the code themselves. */
+  export function create(
+    text: string,
+    options?: QRCodeToDataURLOptions,
+  ): { modules: { size: number; data: Uint8Array } };
+
   const QRCode: {
+    create: typeof create;
     toDataURL: typeof toDataURL;
     toString: typeof toString;
   };

@@ -160,6 +160,8 @@ export function GuestDine({ token }: { token: string }) {
   }, [token]);
 
   useEffect(() => {
+    const asked = new URLSearchParams(window.location.search).get("view");
+    if (asked === "play" || asked === "menu") setView(asked);
     const saved = readJson<CartLine[]>(cartKey(token), []);
     const guest = readJson<{ name?: string; phone?: string }>(guestKey(token), {});
     setCart(saved);

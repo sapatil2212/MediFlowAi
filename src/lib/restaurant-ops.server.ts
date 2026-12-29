@@ -2009,7 +2009,27 @@ export const listQrCodesServerFn = createServerFn({ method: "GET" }).handler(asy
         url: `${origin}/dine/${qr}`,
       });
     }
-    return { ok: true as const, restaurantName: profile.name, codes };
+    // For the standee: the same network guests are shown, and the bill logo.
+    const settings = await loadSettings(session.tenantId);
+    const bill = await queryOne<any>(
+      "SELECT logo FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1",
+      [session.tenantId],
+    );
+    const wifi =
+      settings.wifiEnabled && settings.wifiSsid
+        ? {
+            ssid: settings.wifiSsid,
+            security: settings.wifiSecurity,
+            password: settings.wifiSecurity === "open" ? "" : settings.wifiPassword,
+          }
+        : null;
+    return {
+      ok: true as const,
+      restaurantName: profile.name,
+      codes,
+      wifi,
+      logo: String(bill?.logo || ""),
+    };
   } catch (err) {
     return fail(err);
   }

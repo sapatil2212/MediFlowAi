@@ -15,7 +15,7 @@ import { RestaurantProfilePanel } from "../RestaurantProfilePanel";
 import { TableManager } from "../TableManager";
 import { BillingSetup } from "./BillingSetup";
 import { MenuBoard } from "./MenuBoard";
-import { QrSheet } from "./ServiceFloor";
+import { QrSheet } from "./QrCodes";
 
 const STEPS = [
   { id: "profile", label: "Restaurant profile", hint: "Photo, details and account security" },

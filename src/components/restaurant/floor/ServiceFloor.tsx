@@ -19,14 +19,12 @@ import {
   listFloorTeamServerFn,
   listMenuForOrderServerFn,
   listNotifyLogServerFn,
-  listQrCodesServerFn,
   listStaffRequestsServerFn,
   markAllFloorNoticesReadServerFn,
   markFloorNoticeReadServerFn,
   recordOrderPaymentServerFn,
   refundOrderPaymentServerFn,
   resolveAllStaffRequestsServerFn,
-  rotateQrTokenServerFn,
   saveFloorTableServerFn,
   saveFloorUserServerFn,
   saveNotifyTemplateServerFn,
@@ -59,6 +57,7 @@ import { downloadBillPdf } from "./bill-pdf";
 import { armSound, chime, setSound, soundOn, useFloorPoll, useNow } from "./floor-hooks";
 import { KitchenBoard } from "./KitchenBoard";
 import { MenuBoard } from "./MenuBoard";
+import { QrSheet } from "./QrCodes";
 import { QrSettings } from "./QrSettings";
 
 type OrderCard = {
@@ -1374,98 +1373,6 @@ function PaymentsBoard({ role }: { role: string }) {
           }}
         />
       ) : null}
-    </section>
-  );
-}
-
-async function downloadQrSvg(url: string, name: string) {
-  const QR = await import("qrcode");
-  const svg = await QR.default.toString(url, { type: "svg", margin: 1 });
-  const blob = new Blob([svg], { type: "image/svg+xml" });
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
-  link.download = `${name}.svg`;
-  link.click();
-  URL.revokeObjectURL(link.href);
-}
-
-export function QrSheet({ role }: { role: string }) {
-  const [codes, setCodes] = useState<
-    { id: string; name: string; area: string; url: string; image?: string }[]
-  >([]);
-  const [title, setTitle] = useState("Restaurant");
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    void listQrCodesServerFn().then(async (res) => {
-      if (!res.ok) {
-        setError(res.error);
-        return;
-      }
-      setTitle(res.restaurantName);
-      const QR = await import("qrcode");
-      const withImages = await Promise.all(
-        res.codes.map(async (code) => ({
-          ...code,
-          image: await QR.default.toDataURL(code.url, { width: 220, margin: 1 }),
-        })),
-      );
-      setCodes(withImages);
-    });
-  }, []);
-  return (
-    <section className="space-y-3">
-      <Note text={error} />
-      <button
-        type="button"
-        className="rounded-full bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white"
-        onClick={() => {
-          const popup = window.open("", "_blank", "noopener,noreferrer");
-          if (!popup) return;
-          popup.document.write(
-            `<html><head><title>QR</title><style>body{font-family:sans-serif} .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px} .card{border:1px solid #ddd;padding:12px;text-align:center;break-inside:avoid}</style></head><body><div class="grid">${codes.map((code) => `<div class="card"><strong>${title}</strong><div>${code.name}</div><img src="${code.image || ""}" width="180"/><p>Scan to see the menu, order & call staff</p></div>`).join("")}</div></body></html>`,
-          );
-          popup.document.close();
-          popup.focus();
-          popup.print();
-        }}
-      >
-        Print a sheet
-      </button>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {codes.map((code) => (
-          <article key={code.id} className="rounded-2xl border bg-white p-4 text-center">
-            <p className="text-xs text-zinc-400">{title}</p>
-            <h3 className="font-semibold">{code.name}</h3>
-            {code.image ? <img src={code.image} alt="" className="mx-auto mt-2 h-40 w-40" /> : null}
-            <div className="mt-2 flex flex-wrap justify-center gap-2 text-[11px] font-semibold">
-              <button type="button" onClick={() => void navigator.clipboard.writeText(code.url)}>
-                Copy link
-              </button>
-              <a href={code.url} target="_blank" rel="noreferrer">
-                Open
-              </a>
-              <a href={code.image} download={`${code.name}.png`}>
-                PNG
-              </a>
-              <button type="button" onClick={() => void downloadQrSvg(code.url, code.name)}>
-                SVG
-              </button>
-              {floorAllows(role, "qr.rotate") ? (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void rotateQrTokenServerFn({ data: { id: code.id } }).then(() =>
-                      window.location.reload(),
-                    )
-                  }
-                >
-                  New QR code
-                </button>
-              ) : null}
-            </div>
-          </article>
-        ))}
-      </div>
     </section>
   );
 }
