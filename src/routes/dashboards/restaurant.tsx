@@ -168,6 +168,7 @@ import WhatsAppHub from "../../components/WhatsAppHub";
 import { cn } from "../../lib/utils";
 import { FloatingMenu } from "@/components/ui/floating-menu";
 import { FloorCallBanner, FloorNoticeTray, RestaurantServiceTab, ServiceToday } from "../../components/restaurant/floor/ServiceFloor";
+import { SetupWizard } from "../../components/restaurant/floor/SetupWizard";
 import { filterRestaurantDashboardTabs, floorAllows, floorRoleLabel, isFloorRole, OPS_NAV_ENTRIES } from "../../lib/restaurant-ops";
 
 export const Route = createFileRoute("/dashboards/restaurant")({
@@ -4793,39 +4794,27 @@ function RestaurantDashboardPage() {
               animate={{ x: 0 }}
               exit={{ x: "-100%" }}
               transition={{ type: "spring", damping: 25, stiffness: 200 }}
-              className="fixed inset-y-0 left-0 z-[55] flex w-72 flex-col justify-between overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden border-r border-zinc-200 bg-white p-5 shadow-2xl md:hidden"
+              className="fixed inset-y-0 left-0 z-[55] flex w-72 flex-col border-r border-zinc-200 bg-white p-5 shadow-2xl md:hidden"
             >
-              <div className="space-y-6">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center px-4">
-                    <img
-                      src={bmtLogo}
-                      alt="BookMyTime Logo"
-                      className="h-14 w-auto object-contain"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setIsMobileMenuOpen(false)}
-                    aria-label="Close the menu"
-                    className="cursor-pointer rounded-full p-1.5 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600"
-                  >
-                    <X className="h-4.5 w-4.5" />
-                  </button>
+              <div className="flex shrink-0 items-center justify-between pb-4">
+                <div className="flex items-center px-4">
+                  <img
+                    src={bmtLogo}
+                    alt="BookMyTime Logo"
+                    className="h-14 w-auto object-contain"
+                  />
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setIsMobileMenuOpen(false)}
+                  aria-label="Close the menu"
+                  className="cursor-pointer rounded-full p-1.5 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-600"
+                >
+                  <X className="h-4.5 w-4.5" />
+                </button>
+              </div>
 
-                <div className="flex items-center gap-2 rounded-2xl border border-zinc-200/60 bg-zinc-50 p-3">
-                  <Utensils className="h-4 w-4 shrink-0 text-brand" />
-                  <div className="min-w-0">
-                    <p className="truncate text-xs font-bold text-zinc-800">
-                      {user.clinicName || "Your restaurant"}
-                    </p>
-                    <p className="truncate text-[10px] font-semibold text-zinc-400">
-                      {user.locationName || "Primary location"}
-                    </p>
-                  </div>
-                </div>
-
+              <div className="flex min-h-0 flex-1 flex-col justify-between gap-6 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                 <nav className="space-y-1">
                   {navEntries.map((tab) => (
                     <div key={tab}>
@@ -4848,11 +4837,11 @@ function RestaurantDashboardPage() {
                     }}
                   />
                 </nav>
-              </div>
 
-              {/* Sidebar Footer */}
-              <div className="space-y-3">
-                {signOutButton(() => setIsMobileMenuOpen(false))}
+                {/* Sidebar Footer */}
+                <div className="space-y-3">
+                  {signOutButton(() => setIsMobileMenuOpen(false))}
+                </div>
               </div>
             </motion.aside>
           </>
@@ -4862,25 +4851,13 @@ function RestaurantDashboardPage() {
       {/* ──────────────────────────────────────────────
           1. Sidebar Navigation Layout
           ────────────────────────────────────────────── */}
-      <aside className="hidden w-64 shrink-0 flex-col justify-between overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden border-r border-zinc-200 bg-white p-4 md:flex">
-        <div className="space-y-6">
-          {/* Brand Logo Header */}
-          <div className="flex items-center px-4">
-            <img src={bmtLogo} alt="BookMyTime Logo" className="h-14 w-auto object-contain" />
-          </div>
+      <aside className="hidden w-64 shrink-0 flex-col border-r border-zinc-200 bg-white p-4 md:flex">
+        {/* Brand Logo Header: outside the scroll area, so it stays in place */}
+        <div className="flex shrink-0 items-center px-4 pb-4">
+          <img src={bmtLogo} alt="BookMyTime Logo" className="h-14 w-auto object-contain" />
+        </div>
 
-          <div className="flex items-center gap-2 rounded-2xl border border-zinc-200/60 bg-zinc-50 p-3">
-            <Utensils className="h-4 w-4 shrink-0 text-brand" />
-            <div className="min-w-0">
-              <p className="truncate text-xs font-bold text-zinc-800">
-                {user.clinicName || "Your restaurant"}
-              </p>
-              <p className="truncate text-[10px] font-semibold text-zinc-400">
-                {user.locationName || "Primary location"}
-              </p>
-            </div>
-          </div>
-
+        <div className="flex min-h-0 flex-1 flex-col justify-between gap-6 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           {/* Navigation Links */}
           <nav className="space-y-1">
             {navEntries.map((tab) => (
@@ -4895,11 +4872,11 @@ function RestaurantDashboardPage() {
             ))}
             <ReviewsNavGroup active={showingReviews} onOpen={() => setActiveTab("Reviews")} />
           </nav>
-        </div>
 
-        {/* Sidebar Footer */}
-        <div className="space-y-3">
-          {signOutButton()}
+          {/* Sidebar Footer */}
+          <div className="space-y-3">
+            {signOutButton()}
+          </div>
         </div>
       </aside>
 
@@ -5022,6 +4999,10 @@ function RestaurantDashboardPage() {
               <ShieldAlert className="h-4 w-4" />{" "}
               {navigation.message ?? MSG_FEATURE_ACCESS_UNRESOLVED}
             </div>
+          ) : null}
+
+          {user.role === "admin" ? (
+            <SetupWizard role={user.role} onUpgrade={() => setActiveTab("Manage Plans")} />
           ) : null}
 
           {floorAllows(user.role, "overview") ? (

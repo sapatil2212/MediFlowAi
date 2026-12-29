@@ -5,13 +5,11 @@ import {
   createStaffOrderServerFn,
   deleteFloorTableServerFn,
   deleteFloorUserServerFn,
-  deleteMenuCategoryOpsServerFn,
-  deleteMenuDishOpsServerFn,
+  getBillProfileServerFn,
   getFloorOrderServerFn,
   getFloorOverviewServerFn,
   getMyFloorAccountServerFn,
   getNotifyTemplatesServerFn,
-  getOpsSettingsServerFn,
   getSalesServerFn,
   listFeedbackServerFn,
   listFloorNoticesServerFn,
@@ -20,7 +18,6 @@ import {
   listFloorTablesServerFn,
   listFloorTeamServerFn,
   listMenuForOrderServerFn,
-  listMenuOpsServerFn,
   listNotifyLogServerFn,
   listQrCodesServerFn,
   listStaffRequestsServerFn,
@@ -32,11 +29,7 @@ import {
   rotateQrTokenServerFn,
   saveFloorTableServerFn,
   saveFloorUserServerFn,
-  saveMenuCategoryOpsServerFn,
-  saveMenuDishOpsServerFn,
   saveNotifyTemplateServerFn,
-  saveOpsSettingsServerFn,
-  setDishAvailabilityServerFn,
   setFloorTableStatusServerFn,
   setFloorUserActiveServerFn,
   setOrderDiscountServerFn,
@@ -52,9 +45,7 @@ import {
   floorAllows,
   formatAge,
   formatMoney,
-  computeBill,
   googleReviewProblem,
-  kitchenLane,
   minorToMajor,
   nextOrderStatus,
   noticeRecordMissing,
@@ -63,8 +54,12 @@ import {
   type NotifyEvent,
   type OrderStatus,
 } from "../../../lib/restaurant-ops";
-
-const SOUND_KEY = "bmt_floor_sound";
+import { BillingSetup } from "./BillingSetup";
+import { downloadBillPdf } from "./bill-pdf";
+import { armSound, chime, setSound, soundOn, useFloorPoll, useNow } from "./floor-hooks";
+import { KitchenBoard } from "./KitchenBoard";
+import { MenuBoard } from "./MenuBoard";
+import { QrSettings } from "./QrSettings";
 
 type OrderCard = {
   id: string;
@@ -82,64 +77,9 @@ type OrderCard = {
   cancelReason: string;
   createdAt: string | null;
   lines: { quantity: number; name: string; diet: string; note: string }[];
+  paymentClaimRef?: string;
+  paymentClaimedAt?: string | null;
 };
-
-function soundOn() {
-  return typeof window !== "undefined" && localStorage.getItem(SOUND_KEY) !== "off";
-}
-
-function setSound(on: boolean) {
-  localStorage.setItem(SOUND_KEY, on ? "on" : "off");
-}
-
-let audioReady = false;
-function chime() {
-  if (!soundOn() || !audioReady) return;
-  const Ctx =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctx) return;
-  const ctx = new Ctx();
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.frequency.value = 880;
-  gain.gain.value = 0.04;
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  osc.start();
-  osc.stop(ctx.currentTime + 0.12);
-  osc.onended = () => void ctx.close();
-}
-
-function armSound() {
-  audioReady = true;
-}
-
-function useFloorPoll(load: () => void | Promise<void>, ms: number) {
-  useEffect(() => {
-    let stopped = false;
-    const run = () => {
-      if (!stopped && document.visibilityState === "visible") void load();
-    };
-    run();
-    const timer = window.setInterval(run, ms);
-    document.addEventListener("visibilitychange", run);
-    return () => {
-      stopped = true;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", run);
-    };
-  }, [load, ms]);
-}
-
-function useNow(ms = 30000) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), ms);
-    return () => window.clearInterval(timer);
-  }, [ms]);
-  return now;
-}
 
 function ageOf(iso: string | null, now: number) {
   if (!iso) return 0;
@@ -879,105 +819,6 @@ function StaffOrder({ tableId, onClose }: { tableId: string | null; onClose: () 
   );
 }
 
-function KitchenBoard({ role }: { role: string }) {
-  const [orders, setOrders] = useState<OrderCard[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const seen = useRef<Set<string>>(new Set());
-  const now = useNow();
-  const load = useCallback(async () => {
-    const res = await listFloorOrdersServerFn({ data: { view: "active", search: "" } });
-    if (!res.ok) setError(res.error);
-    else {
-      setError(null);
-      if (
-        seen.current.size &&
-        res.orders.some((order) => order.status === "placed" && !seen.current.has(order.id))
-      )
-        chime();
-      seen.current = new Set(res.orders.map((order) => order.id));
-      setOrders(res.orders as OrderCard[]);
-    }
-  }, []);
-  useFloorPoll(load, 20000);
-  const lanes = [
-    ["new", "New", "preparing", "Start"],
-    ["preparing", "Preparing", "ready", "Ready"],
-    ["ready", "Ready to serve", "served", "Served"],
-  ] as const;
-  return (
-    <section className="space-y-3" onPointerDown={armSound}>
-      <div className="flex justify-between">
-        <SoundToggle />
-        <button
-          type="button"
-          className="text-xs font-semibold"
-          onClick={() => {
-            if (!document.fullscreenElement)
-              void document.documentElement
-                .requestFullscreen()
-                .catch(() => setError("The browser refused full screen."));
-            else void document.exitFullscreen();
-          }}
-        >
-          Full screen
-        </button>
-      </div>
-      <Note text={error} />
-      <div className="grid gap-3 lg:grid-cols-3">
-        {lanes.map(([lane, label, next, button]) => (
-          <div key={lane}>
-            <h2 className="text-xs font-bold uppercase tracking-wider text-zinc-400">{label}</h2>
-            <div className="mt-2 space-y-2">
-              {orders
-                .filter((order) => kitchenLane(order.status) === lane)
-                .map((order) => {
-                  const tone = ageTone(ageOf(order.createdAt, now));
-                  return (
-                    <article
-                      key={order.id}
-                      className={`rounded-2xl border bg-white p-3 ${tone === "red" ? "border-red-400" : tone === "amber" ? "border-amber-300" : "border-zinc-200"}`}
-                    >
-                      <div className="flex justify-between text-sm font-semibold">
-                        <span>#{order.orderNo}</span>
-                        <span>{formatAge(ageOf(order.createdAt, now))}</span>
-                      </div>
-                      <p className="text-xs text-zinc-500">{order.tableName}</p>
-                      {order.lines.map((line, index) => (
-                        <p key={index} className="text-sm">
-                          {line.quantity} ×{" "}
-                          <span className="text-[10px] uppercase">{line.diet}</span> {line.name}
-                          {line.note ? (
-                            <span className="text-amber-700"> — {line.note}</span>
-                          ) : null}
-                        </p>
-                      ))}
-                      {order.kitchenNote ? (
-                        <p className="text-sm text-amber-700">{order.kitchenNote}</p>
-                      ) : null}
-                      {floorAllows(role, "orders.write") ? (
-                        <button
-                          type="button"
-                          className="mt-2 rounded-full bg-zinc-950 px-3 py-1 text-xs font-semibold text-white"
-                          onClick={() =>
-                            void setOrderStatusServerFn({
-                              data: { id: order.id, status: next, reason: "" },
-                            }).then(() => load())
-                          }
-                        >
-                          {button}
-                        </button>
-                      ) : null}
-                    </article>
-                  );
-                })}
-            </div>
-          </div>
-        ))}
-      </div>
-    </section>
-  );
-}
-
 function RequestsDesk({ role, focusId }: { role: string; focusId?: string | null }) {
   const [view, setView] = useState("open");
   const [rows, setRows] = useState<
@@ -1335,354 +1176,11 @@ function TablesBoard({ role, onNavigate }: { role: string; onNavigate: (tab: str
   );
 }
 
-function MenuBoard({ role }: { role: string }) {
-  const [categories, setCategories] = useState<
-    { id: string; name: string; description: string; sort: number; showOnQr: boolean }[]
-  >([]);
-  const [dishes, setDishes] = useState<
-    {
-      id: string;
-      name: string;
-      description: string;
-      priceMinor: number;
-      diet: string;
-      prepMinutes: number | null;
-      photoUrl: string | null;
-      available: boolean;
-      chefsPick: boolean;
-      categoryId: string | null;
-      sort: number;
-    }[]
-  >([]);
-  const [search, setSearch] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useState({
-    id: "",
-    name: "",
-    price: "",
-    categoryId: "",
-    description: "",
-    diet: "veg",
-    prepMinutes: "",
-    photoUrl: "",
-    sort: "1",
-    available: true,
-    chefsPick: false,
-  });
-  const [categoryDraft, setCategoryDraft] = useState({
-    id: "",
-    name: "",
-    description: "",
-    sort: "1",
-    showOnQr: true,
-  });
-  const canWrite = floorAllows(role, "menu.write");
-  const load = useCallback(async () => {
-    const res = await listMenuOpsServerFn();
-    if (!res.ok) setError(res.error);
-    else {
-      setCategories(res.categories);
-      setDishes(res.dishes);
-    }
-  }, []);
-  useEffect(() => {
-    void load();
-  }, [load]);
-  const shown = dishes.filter((dish) =>
-    dish.name.toLowerCase().includes(search.trim().toLowerCase()),
-  );
-  return (
-    <section className="space-y-4">
-      <Note text={error} />
-      <input
-        value={search}
-        onChange={(event) => setSearch(event.target.value)}
-        placeholder="Search dishes"
-        className="rounded-full border px-4 py-1.5 text-xs"
-      />
-      {canWrite ? (
-        <form
-          className="grid gap-2 rounded-2xl border border-zinc-200 bg-white p-4 md:grid-cols-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void saveMenuCategoryOpsServerFn({
-              data: {
-                id: categoryDraft.id || undefined,
-                name: categoryDraft.name,
-                description: categoryDraft.description,
-                sort: Number(categoryDraft.sort) || 1,
-                showOnQr: categoryDraft.showOnQr,
-              },
-            }).then((res) => {
-              if (!res.ok) setError(res.error);
-              else {
-                setCategoryDraft({ id: "", name: "", description: "", sort: "1", showOnQr: true });
-                void load();
-              }
-            });
-          }}
-        >
-          <input
-            value={categoryDraft.name}
-            onChange={(event) => setCategoryDraft({ ...categoryDraft, name: event.target.value })}
-            placeholder="Category name"
-            className="rounded-full border px-3 py-1.5 text-xs"
-          />
-          <input
-            value={categoryDraft.description}
-            onChange={(event) =>
-              setCategoryDraft({ ...categoryDraft, description: event.target.value })
-            }
-            placeholder="Description"
-            className="rounded-full border px-3 py-1.5 text-xs"
-          />
-          <input
-            value={categoryDraft.sort}
-            onChange={(event) => setCategoryDraft({ ...categoryDraft, sort: event.target.value })}
-            placeholder="Sort"
-            className="rounded-full border px-3 py-1.5 text-xs"
-          />
-          <label className="text-xs">
-            <input
-              type="checkbox"
-              checked={categoryDraft.showOnQr}
-              onChange={(event) =>
-                setCategoryDraft({ ...categoryDraft, showOnQr: event.target.checked })
-              }
-            />{" "}
-            Show on the QR menu
-          </label>
-          <button className="rounded-full bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white">
-            {categoryDraft.id ? "Update category" : "Add category"}
-          </button>
-        </form>
-      ) : null}
-      <ul className="space-y-1 text-xs">
-        {categories.map((category) => (
-          <li
-            key={category.id}
-            className="flex items-center justify-between rounded-xl bg-white px-3 py-2"
-          >
-            <span>
-              {category.name}
-              {category.showOnQr ? "" : " · hidden"}
-            </span>
-            {canWrite ? (
-              <span className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCategoryDraft({
-                      id: category.id,
-                      name: category.name,
-                      description: category.description,
-                      sort: String(category.sort),
-                      showOnQr: category.showOnQr,
-                    })
-                  }
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  className="text-rose-600"
-                  onClick={() => {
-                    if (
-                      window.confirm(
-                        `Delete ${category.name}? Its dishes stay on the menu under More.`,
-                      )
-                    )
-                      void deleteMenuCategoryOpsServerFn({ data: { id: category.id } }).then(() =>
-                        load(),
-                      );
-                  }}
-                >
-                  Delete
-                </button>
-              </span>
-            ) : null}
-          </li>
-        ))}
-      </ul>
-      {canWrite ? (
-        <form
-          className="grid gap-2 rounded-2xl border border-zinc-200 bg-white p-4 md:grid-cols-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void saveMenuDishOpsServerFn({
-              data: {
-                ...draft,
-                id: draft.id || undefined,
-                price: draft.price,
-                categoryId: draft.categoryId || null,
-                prepMinutes: draft.prepMinutes,
-                sort: Number(draft.sort),
-              },
-            }).then((res) => {
-              if (!res.ok) setError(res.error);
-              else {
-                setDraft({
-                  id: "",
-                  name: "",
-                  price: "",
-                  categoryId: "",
-                  description: "",
-                  diet: "veg",
-                  prepMinutes: "",
-                  photoUrl: "",
-                  sort: "1",
-                  available: true,
-                  chefsPick: false,
-                });
-                void load();
-              }
-            });
-          }}
-        >
-          <input
-            value={draft.name}
-            onChange={(event) => setDraft({ ...draft, name: event.target.value })}
-            placeholder="Dish name"
-            className="rounded-full border px-3 py-1.5 text-xs"
-          />
-          <input
-            value={draft.price}
-            onChange={(event) => setDraft({ ...draft, price: event.target.value })}
-            placeholder="Price"
-            className="rounded-full border px-3 py-1.5 text-xs"
-          />
-          <select
-            value={draft.categoryId}
-            onChange={(event) => setDraft({ ...draft, categoryId: event.target.value })}
-            className="rounded-full border px-3 py-1.5 text-xs"
-          >
-            <option value="">Uncategorised</option>
-            {categories.map((category) => (
-              <option key={category.id} value={category.id}>
-                {category.name}
-              </option>
-            ))}
-          </select>
-          <select
-            value={draft.diet}
-            onChange={(event) => setDraft({ ...draft, diet: event.target.value })}
-            className="rounded-full border px-3 py-1.5 text-xs"
-          >
-            <option value="veg">Veg</option>
-            <option value="nonveg">Non-veg</option>
-            <option value="egg">Egg</option>
-            <option value="vegan">Vegan</option>
-          </select>
-          <input
-            value={draft.description}
-            onChange={(event) => setDraft({ ...draft, description: event.target.value })}
-            placeholder="Description"
-            className="rounded-full border px-3 py-1.5 text-xs md:col-span-2"
-          />
-          <input
-            value={draft.prepMinutes}
-            onChange={(event) => setDraft({ ...draft, prepMinutes: event.target.value })}
-            placeholder="Prep minutes"
-            className="rounded-full border px-3 py-1.5 text-xs"
-          />
-          <input
-            value={draft.photoUrl}
-            onChange={(event) => setDraft({ ...draft, photoUrl: event.target.value })}
-            placeholder="https image link"
-            className="rounded-full border px-3 py-1.5 text-xs"
-          />
-          <label className="text-xs">
-            <input
-              type="checkbox"
-              checked={draft.chefsPick}
-              onChange={(event) => setDraft({ ...draft, chefsPick: event.target.checked })}
-            />{" "}
-            Chef's pick
-          </label>
-          <input
-            type="file"
-            accept="image/png,image/jpeg,image/webp"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (!file) return;
-              const reader = new FileReader();
-              reader.onload = () =>
-                setDraft((current) => ({ ...current, photoUrl: String(reader.result || "") }));
-              reader.readAsDataURL(file);
-            }}
-          />
-          <button className="rounded-full bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white">
-            {draft.id ? "Update dish" : "Save dish"}
-          </button>
-        </form>
-      ) : null}
-      <div className="space-y-2">
-        {shown.map((dish) => (
-          <article
-            key={dish.id}
-            className="flex items-center justify-between rounded-2xl border border-zinc-200 bg-white px-4 py-3 text-sm"
-          >
-            <div>
-              <p className="font-semibold">{dish.name}</p>
-              <p className="text-xs text-zinc-500">
-                {money(dish.priceMinor)} · {dish.available ? "In stock" : "Sold out"}
-              </p>
-            </div>
-            {canWrite ? (
-              <div className="flex gap-2 text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraft({
-                      id: dish.id,
-                      name: dish.name,
-                      price: minorToMajor(dish.priceMinor),
-                      categoryId: dish.categoryId ?? "",
-                      description: dish.description,
-                      diet: dish.diet,
-                      prepMinutes: dish.prepMinutes == null ? "" : String(dish.prepMinutes),
-                      photoUrl: dish.photoUrl ?? "",
-                      sort: String(dish.sort),
-                      available: dish.available,
-                      chefsPick: dish.chefsPick,
-                    })
-                  }
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void setDishAvailabilityServerFn({
-                      data: { id: dish.id, available: !dish.available },
-                    }).then(() => load())
-                  }
-                >
-                  {dish.available ? "Sold out" : "In stock"}
-                </button>
-                <button
-                  type="button"
-                  className="text-rose-600"
-                  onClick={() => {
-                    if (window.confirm(`Delete ${dish.name}? Past orders keep the name and price.`))
-                      void deleteMenuDishOpsServerFn({ data: { id: dish.id } }).then(() => load());
-                  }}
-                >
-                  Delete
-                </button>
-              </div>
-            ) : null}
-          </article>
-        ))}
-      </div>
-    </section>
-  );
-}
-
 function PaymentsBoard({ role }: { role: string }) {
   const [orders, setOrders] = useState<OrderCard[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [section, setSection] = useState<"collect" | "setup">("collect");
   const [range, setRange] = useState("today");
   const [payments, setPayments] = useState<Awaited<
     ReturnType<typeof listFloorPaymentsServerFn>
@@ -1704,9 +1202,87 @@ function PaymentsBoard({ role }: { role: string }) {
       order.status !== "cancelled" &&
       (order.paymentStatus === "unpaid" || order.paymentStatus === "partial"),
   );
+  const claimed = open.filter((order) => order.paymentClaimedAt);
+
+  async function confirmClaim(order: OrderCard) {
+    const res = await recordOrderPaymentServerFn({
+      data: {
+        id: order.id,
+        method: "upi",
+        amount: minorToMajor(order.balanceMinor),
+        reference: order.paymentClaimRef ?? "",
+      },
+    });
+    if (!res.ok) setError(res.error);
+    else setError(null);
+    await loadBills();
+    const list = await listFloorPaymentsServerFn({ data: { range } });
+    if (list.ok) setPayments(list);
+  }
+
+  async function billPdf(orderId: string) {
+    const [bill, profile] = await Promise.all([
+      getFloorOrderServerFn({ data: { id: orderId } }),
+      getBillProfileServerFn(),
+    ]);
+    if (!bill.ok) setError(bill.error);
+    else if (!profile.ok) setError(profile.error);
+    else await downloadBillPdf(profile.profile, bill.order, bill.currency);
+  }
+
+  const sections = floorAllows(role, "qrSettings") ? (
+    <div className="flex gap-2">
+      {(
+        [
+          ["collect", "Collections"],
+          ["setup", "Billing setup"],
+        ] as const
+      ).map(([id, label]) => (
+        <button
+          key={id}
+          type="button"
+          onClick={() => setSection(id)}
+          className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-bold ${section === id ? "bg-brand text-white" : "border border-zinc-200 bg-white text-zinc-500"}`}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  ) : null;
+
+  if (section === "setup") {
+    return (
+      <section className="space-y-4">
+        {sections}
+        <BillingSetup />
+      </section>
+    );
+  }
+
   return (
     <section className="space-y-4">
+      {sections}
       <Note text={error} />
+      {claimed.map((order) => (
+        <div
+          key={order.id}
+          className="flex flex-wrap items-center gap-3 rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-3"
+        >
+          <p className="flex-1 text-xs font-semibold text-emerald-900">
+            Guest says they paid {money(order.balanceMinor)} for #{order.orderNo} ·{" "}
+            {order.tableName}
+            {order.paymentClaimRef ? ` · ref ${order.paymentClaimRef}` : ""}. Check your bank or UPI
+            app.
+          </p>
+          <button
+            type="button"
+            onClick={() => void confirmClaim(order)}
+            className="cursor-pointer rounded-full bg-emerald-600 px-4 py-2 text-xs font-bold text-white"
+          >
+            Money received
+          </button>
+        </div>
+      ))}
       <h2 className="text-sm font-semibold">Open bills</h2>
       {open.length === 0 ? <p className="text-xs text-zinc-400">No balance is due.</p> : null}
       {open.map((order) => (
@@ -1774,6 +1350,15 @@ function PaymentsBoard({ role }: { role: string }) {
                 <p className="text-zinc-400">
                   {payment.createdAt ? new Date(payment.createdAt).toLocaleString() : ""}
                 </p>
+                {payment.refunded ? null : (
+                  <button
+                    type="button"
+                    className="mt-1 cursor-pointer font-bold text-brand"
+                    onClick={() => void billPdf(payment.orderId)}
+                  >
+                    Download bill PDF
+                  </button>
+                )}
               </li>
             ))}
           </ul>
@@ -1804,7 +1389,7 @@ async function downloadQrSvg(url: string, name: string) {
   URL.revokeObjectURL(link.href);
 }
 
-function QrSheet({ role }: { role: string }) {
+export function QrSheet({ role }: { role: string }) {
   const [codes, setCodes] = useState<
     { id: string; name: string; area: string; url: string; image?: string }[]
   >([]);
@@ -2362,208 +1947,6 @@ function AlertsBoard() {
         ))}
       </ul>
     </section>
-  );
-}
-
-function QrSettings() {
-  const [form, setForm] = useState<Record<string, unknown> | null>(null);
-  const [sample, setSample] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    void getOpsSettingsServerFn().then((res) => {
-      if (!res.ok) setError(res.error);
-      else {
-        setForm({
-          ...res.settings,
-          taxPercent: res.settings.taxHundredths / 100,
-          servicePercent: res.settings.serviceHundredths / 100,
-          staffPhones: res.settings.staffPhones.join(", "),
-        });
-        setSample(
-          `A ₹1000 order becomes ${formatMoney(res.sample.totalMinor, res.settings.currency)} after service charge and tax.`,
-        );
-      }
-    });
-  }, []);
-  if (!form) return <Note text={error} />;
-  const set = (key: string, value: unknown) =>
-    setForm((current) => ({ ...(current ?? {}), [key]: value }));
-  return (
-    <form
-      className="max-w-xl space-y-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void saveOpsSettingsServerFn({
-          data: {
-            ...form,
-            taxHundredths: Math.round(Number(form.taxPercent) * 100),
-            serviceHundredths: Math.round(Number(form.servicePercent) * 100),
-            methods: form.methods,
-          },
-        }).then((res) => {
-          if (!res.ok) setError(res.error);
-          else setError("Saved");
-        });
-      }}
-    >
-      <Note text={error} />
-      <Toggle
-        label="Ordering enabled"
-        on={form.orderingEnabled !== false}
-        set={(value) => set("orderingEnabled", value)}
-      />
-      <Toggle
-        label="Auto-accept new orders"
-        on={form.autoAccept === true}
-        set={(value) => set("autoAccept", value)}
-      />
-      <Toggle
-        label="Ask for the guest's mobile number"
-        on={form.requirePhone === true}
-        set={(value) => set("requirePhone", value)}
-      />
-      <textarea
-        value={String(form.welcomeMessage ?? "")}
-        maxLength={500}
-        onChange={(event) => set("welcomeMessage", event.target.value)}
-        placeholder="Welcome message"
-        className="w-full rounded-2xl border px-3 py-2 text-xs"
-      />
-      <label className="block text-xs">
-        Currency{" "}
-        <input
-          value={String(form.currency ?? "INR")}
-          onChange={(event) => set("currency", event.target.value)}
-          className="mt-1 w-full rounded-full border px-3 py-1.5"
-        />
-      </label>
-      <label className="block text-xs">
-        Tax %{" "}
-        <input
-          value={String(form.taxPercent ?? 0)}
-          onChange={(event) => set("taxPercent", event.target.value)}
-          className="mt-1 w-full rounded-full border px-3 py-1.5"
-        />
-      </label>
-      <label className="block text-xs">
-        Service charge %{" "}
-        <input
-          value={String(form.servicePercent ?? 0)}
-          onChange={(event) => set("servicePercent", event.target.value)}
-          className="mt-1 w-full rounded-full border px-3 py-1.5"
-        />
-      </label>
-      <p className="text-xs text-zinc-500">
-        A ₹1000 order becomes{" "}
-        {formatMoney(
-          computeBill({
-            subtotalMinor: 100000,
-            serviceHundredths: Math.round(Number(form.servicePercent) * 100) || 0,
-            taxHundredths: Math.round(Number(form.taxPercent) * 100) || 0,
-            discountMinor: 0,
-          }).totalMinor,
-          String(form.currency || "INR"),
-        )}{" "}
-        after service charge and tax.
-      </p>
-      <fieldset className="text-xs">
-        <legend className="font-semibold">Payment methods</legend>
-        {["cash", "upi", "card", "online", "other"].map((method) => (
-          <label key={method} className="mr-3">
-            <input
-              type="checkbox"
-              checked={Array.isArray(form.methods) && form.methods.includes(method)}
-              onChange={(event) => {
-                const current = Array.isArray(form.methods)
-                  ? form.methods.filter((item) => item !== method)
-                  : [];
-                set("methods", event.target.checked ? [...current, method] : current);
-              }}
-            />{" "}
-            {method}
-          </label>
-        ))}
-      </fieldset>
-      <input
-        value={String(form.upiId ?? "")}
-        onChange={(event) => set("upiId", event.target.value)}
-        placeholder="UPI ID"
-        className="w-full rounded-full border px-3 py-1.5 text-xs"
-      />
-      <input
-        value={String(form.upiName ?? "")}
-        onChange={(event) => set("upiName", event.target.value)}
-        placeholder="UPI payee name"
-        className="w-full rounded-full border px-3 py-1.5 text-xs"
-      />
-      <Toggle
-        label="Guest Wi-Fi"
-        on={form.wifiEnabled === true}
-        set={(value) => set("wifiEnabled", value)}
-      />
-      <input
-        value={String(form.wifiSsid ?? "")}
-        onChange={(event) => set("wifiSsid", event.target.value)}
-        placeholder="Network name"
-        className="w-full rounded-full border px-3 py-1.5 text-xs"
-      />
-      <select
-        value={String(form.wifiSecurity ?? "wpa")}
-        onChange={(event) => set("wifiSecurity", event.target.value)}
-        className="rounded-full border px-3 py-1.5 text-xs"
-      >
-        <option value="wpa">WPA</option>
-        <option value="open">Open</option>
-      </select>
-      <input
-        value={String(form.wifiPassword ?? "")}
-        onChange={(event) => set("wifiPassword", event.target.value)}
-        placeholder="Wi-Fi password"
-        className="w-full rounded-full border px-3 py-1.5 text-xs"
-      />
-      <Toggle
-        label="Feedback"
-        on={form.feedbackEnabled !== false}
-        set={(value) => set("feedbackEnabled", value)}
-      />
-      <input
-        value={String(form.googleReviewUrl ?? "")}
-        onChange={(event) => set("googleReviewUrl", event.target.value)}
-        placeholder="Google review URL"
-        className="w-full rounded-full border px-3 py-1.5 text-xs"
-      />
-      {googleReviewProblem(form.googleReviewUrl) ? (
-        <Note text={googleReviewProblem(form.googleReviewUrl)} />
-      ) : null}
-      <Toggle
-        label="Guest WhatsApp updates"
-        on={form.guestNotify !== false}
-        set={(value) => set("guestNotify", value)}
-      />
-      <Toggle
-        label="Staff WhatsApp alerts"
-        on={form.staffNotify === true}
-        set={(value) => set("staffNotify", value)}
-      />
-      <input
-        value={String(form.staffPhones ?? "")}
-        onChange={(event) => set("staffPhones", event.target.value)}
-        placeholder="Staff mobiles, comma separated"
-        className="w-full rounded-full border px-3 py-1.5 text-xs"
-      />
-      <button className="rounded-full bg-zinc-950 px-4 py-2 text-xs font-semibold text-white">
-        Save settings
-      </button>
-    </form>
-  );
-}
-
-function Toggle({ label, on, set }: { label: string; on: boolean; set: (value: boolean) => void }) {
-  return (
-    <label className="flex items-center justify-between text-sm">
-      <span>{label}</span>
-      <input type="checkbox" checked={on} onChange={(event) => set(event.target.checked)} />
-    </label>
   );
 }
 

@@ -31,6 +31,7 @@ import { Route as AboutRouteImport } from './routes/about'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as ReviewTokenRouteImport } from './routes/review.$token'
 import { Route as QueueKeyRouteImport } from './routes/queue.$key'
+import { Route as KitchenSlugRouteImport } from './routes/kitchen.$slug'
 import { Route as DineTokenRouteImport } from './routes/dine.$token'
 import { Route as DashboardsRestaurantRouteImport } from './routes/dashboards/restaurant'
 import { Route as DashboardsProfessionalRouteImport } from './routes/dashboards/professional'
@@ -156,6 +157,11 @@ const QueueKeyRoute = QueueKeyRouteImport.update({
   path: '/queue/$key',
   getParentRoute: () => rootRouteImport,
 } as any)
+const KitchenSlugRoute = KitchenSlugRouteImport.update({
+  id: '/kitchen/$slug',
+  path: '/kitchen/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const DineTokenRoute = DineTokenRouteImport.update({
   id: '/dine/$token',
   path: '/dine/$token',
@@ -260,6 +266,7 @@ export interface FileRoutesByFullPath {
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
   '/dine/$token': typeof DineTokenRoute
+  '/kitchen/$slug': typeof KitchenSlugRoute
   '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
@@ -298,6 +305,7 @@ export interface FileRoutesByTo {
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
   '/dine/$token': typeof DineTokenRoute
+  '/kitchen/$slug': typeof KitchenSlugRoute
   '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
@@ -337,6 +345,7 @@ export interface FileRoutesById {
   '/dashboards/professional': typeof DashboardsProfessionalRoute
   '/dashboards/restaurant': typeof DashboardsRestaurantRoute
   '/dine/$token': typeof DineTokenRoute
+  '/kitchen/$slug': typeof KitchenSlugRoute
   '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
@@ -377,6 +386,7 @@ export interface FileRouteTypes {
     | '/dashboards/professional'
     | '/dashboards/restaurant'
     | '/dine/$token'
+    | '/kitchen/$slug'
     | '/queue/$key'
     | '/review/$token'
     | '/dine/order/$token'
@@ -415,6 +425,7 @@ export interface FileRouteTypes {
     | '/dashboards/professional'
     | '/dashboards/restaurant'
     | '/dine/$token'
+    | '/kitchen/$slug'
     | '/queue/$key'
     | '/review/$token'
     | '/dine/order/$token'
@@ -453,6 +464,7 @@ export interface FileRouteTypes {
     | '/dashboards/professional'
     | '/dashboards/restaurant'
     | '/dine/$token'
+    | '/kitchen/$slug'
     | '/queue/$key'
     | '/review/$token'
     | '/dine/order/$token'
@@ -492,6 +504,7 @@ export interface RootRouteChildren {
   DashboardsProfessionalRoute: typeof DashboardsProfessionalRoute
   DashboardsRestaurantRoute: typeof DashboardsRestaurantRoute
   DineTokenRoute: typeof DineTokenRoute
+  KitchenSlugRoute: typeof KitchenSlugRoute
   QueueKeyRoute: typeof QueueKeyRoute
   ReviewTokenRoute: typeof ReviewTokenRoute
   DineOrderTokenRoute: typeof DineOrderTokenRoute
@@ -654,6 +667,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof QueueKeyRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/kitchen/$slug': {
+      id: '/kitchen/$slug'
+      path: '/kitchen/$slug'
+      fullPath: '/kitchen/$slug'
+      preLoaderRoute: typeof KitchenSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/dine/$token': {
       id: '/dine/$token'
       path: '/dine/$token'
@@ -788,6 +808,7 @@ const rootRouteChildren: RootRouteChildren = {
   DashboardsProfessionalRoute: DashboardsProfessionalRoute,
   DashboardsRestaurantRoute: DashboardsRestaurantRoute,
   DineTokenRoute: DineTokenRoute,
+  KitchenSlugRoute: KitchenSlugRoute,
   QueueKeyRoute: QueueKeyRoute,
   ReviewTokenRoute: ReviewTokenRoute,
   DineOrderTokenRoute: DineOrderTokenRoute,

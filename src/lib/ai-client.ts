@@ -35,6 +35,10 @@ export interface AiRequest {
   temperature?: number;
   /** Log label, e.g. "AI Assist". */
   tag?: string;
+  /** Images or PDFs read along with the prompt. */
+  attachments?: { mimeType: string; base64: string }[];
+  /** Per-attempt timeout for slow work such as reading a document. */
+  timeoutMs?: number;
 }
 
 export interface AiResult {
@@ -107,6 +111,17 @@ async function anthropicModels(key: string): Promise<string[]> {
   return models;
 }
 
+function anthropicContent(req: AiRequest) {
+  if (!req.attachments?.length) return req.prompt;
+  return [
+    ...req.attachments.map((file) => ({
+      type: file.mimeType === "application/pdf" ? "document" : "image",
+      source: { type: "base64", media_type: file.mimeType, data: file.base64 },
+    })),
+    { type: "text", text: req.prompt },
+  ];
+}
+
 async function tryAnthropic(req: AiRequest, tag: string): Promise<AiResult | AiError> {
   const key = env("ANTHROPIC_API_KEY");
   if (!key) return new AiError("ANTHROPIC_API_KEY is not configured.", 401, "anthropic");
@@ -116,21 +131,25 @@ async function tryAnthropic(req: AiRequest, tag: string): Promise<AiResult | AiE
     .join("\n\n");
   for (const model of await anthropicModels(key)) {
     try {
-      const res = await fetchWithTimeout(`${ANTHROPIC_BASE}/messages`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": key,
-          "anthropic-version": ANTHROPIC_VERSION,
+      const res = await fetchWithTimeout(
+        `${ANTHROPIC_BASE}/messages`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": key,
+            "anthropic-version": ANTHROPIC_VERSION,
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: req.maxOutputTokens ?? 2048,
+            temperature: req.temperature ?? 0.4,
+            ...(system ? { system } : {}),
+            messages: [{ role: "user", content: anthropicContent(req) }],
+          }),
         },
-        body: JSON.stringify({
-          model,
-          max_tokens: req.maxOutputTokens ?? 2048,
-          temperature: req.temperature ?? 0.4,
-          ...(system ? { system } : {}),
-          messages: [{ role: "user", content: req.prompt }],
-        }),
-      });
+        req.timeoutMs,
+      );
       const data: any = await res.json().catch(() => null);
       if (!res.ok) {
         const message = String(data?.error?.message || res.statusText || "Anthropic error");
@@ -204,16 +223,30 @@ async function tryGemini(req: AiRequest, tag: string): Promise<AiResult | AiErro
     if (req.json) generationConfig.responseMimeType = "application/json";
     if (thinkingConfig) generationConfig.thinkingConfig = thinkingConfig;
     const body: Record<string, unknown> = {
-      contents: [{ role: "user", parts: [{ text: req.prompt }] }],
+      contents: [
+        {
+          role: "user",
+          parts: [
+            ...(req.attachments ?? []).map((file) => ({
+              inline_data: { mime_type: file.mimeType, data: file.base64 },
+            })),
+            { text: req.prompt },
+          ],
+        },
+      ],
       generationConfig,
     };
     if (req.system) body.systemInstruction = { parts: [{ text: req.system }] };
     try {
-      const res = await fetchWithTimeout(`${GEMINI_BASE}/${model}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-        body: JSON.stringify(body),
-      });
+      const res = await fetchWithTimeout(
+        `${GEMINI_BASE}/${model}:generateContent`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+          body: JSON.stringify(body),
+        },
+        req.timeoutMs,
+      );
       const data: any = await res.json().catch(() => null);
       if (!res.ok) {
         const message = String(data?.error?.message || res.statusText || "Gemini error");

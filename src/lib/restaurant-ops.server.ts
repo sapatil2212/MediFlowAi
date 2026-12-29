@@ -10,6 +10,7 @@ import { createServerFn } from "@tanstack/react-start";
 
 import { execute, query, queryOne, withTransaction } from "./db";
 import { isRestaurantProfession } from "./restaurant-availability";
+import { parseMenuDraft, type MenuDraftCategory } from "./restaurant-menu-draft";
 import {
   ACTIVE_ORDER_STATUSES,
   DEFAULT_TEMPLATES,
@@ -485,6 +486,9 @@ interface OrderView {
   readyAt: string | null;
   servedAt: string | null;
   completedAt: string | null;
+  delayMinutes: number | null;
+  paymentClaimRef: string;
+  paymentClaimedAt: string | null;
   lines: OrderLineView[];
   payments: PaymentView[];
   rated: boolean;
@@ -527,6 +531,9 @@ function mapOrder(
     readyAt: iso(row.readyAt),
     servedAt: iso(row.servedAt),
     completedAt: iso(row.completedAt),
+    delayMinutes: row.delayMinutes == null ? null : asNumber(row.delayMinutes),
+    paymentClaimRef: String(row.paymentClaimRef || ""),
+    paymentClaimedAt: iso(row.paymentClaimedAt),
     lines,
     payments,
     rated,
@@ -1061,9 +1068,13 @@ async function publicOrder(rawToken: unknown) {
         [row.tenantId, order.tableId],
       )
     : null;
+  const billQr = await queryOne<any>(
+    "SELECT (paymentQr IS NOT NULL) AS hasQr FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1",
+    [row.tenantId],
+  ).catch(() => null);
   const upiReady =
     settings.methods.includes("upi") &&
-    settings.upiId.trim().length > 0 &&
+    (settings.upiId.trim().length > 0 || asNumber(billQr?.hasQr) === 1) &&
     order.balanceMinor > 0 &&
     order.status !== "cancelled";
   return {
@@ -1414,6 +1425,7 @@ export const listFloorOrdersServerFn = createServerFn({ method: "POST" })
       const lines = await linesFor(rows.map((row) => String(row.id)));
       return {
         ok: true as const,
+        restaurantName: profile.name,
         orders: rows.map((row) => mapOrder(row, lines.get(String(row.id)) ?? [], [], false)),
       };
     } catch (err) {
@@ -2185,6 +2197,29 @@ function cleanPhoto(value: unknown): string | null | "bad" {
   return "bad";
 }
 
+/**
+ * Uploaded dish photos go to Cloudinary so the guest menu, which refreshes often,
+ * carries short links instead of the images themselves. Without Cloudinary the
+ * photo is kept in the database as before.
+ */
+async function hostPhoto(photo: string | null, tenantId: string): Promise<string | null> {
+  const cloudName = process.env["CLOUDINARY_CLOUD_NAME"];
+  if (!photo?.startsWith("data:") || !cloudName) return photo;
+  try {
+    const { v2 } = await import("cloudinary");
+    v2.config({
+      cloud_name: cloudName,
+      api_key: process.env["CLOUDINARY_API_KEY"],
+      api_secret: process.env["CLOUDINARY_API_SECRET"],
+    });
+    const uploaded = await v2.uploader.upload(photo, { folder: `restaurant-menu/${tenantId}` });
+    return uploaded.secure_url || photo;
+  } catch (err) {
+    console.warn("[restaurant-ops] dish photo upload failed:", (err as Error)?.message);
+    return photo;
+  }
+}
+
 export const saveMenuDishOpsServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
   .handler(async ({ data }) => {
@@ -2201,9 +2236,10 @@ export const saveMenuDishOpsServerFn = createServerFn({ method: "POST" })
       if (prep != null && (!Number.isInteger(prep) || prep < 0 || prep > 300)) {
         return { ok: false as const, error: "Prep minutes must be from 0 to 300" };
       }
-      const photo = cleanPhoto(data.photoUrl);
-      if (photo === "bad")
+      const checked = cleanPhoto(data.photoUrl);
+      if (checked === "bad")
         return { ok: false as const, error: "Use a PNG, JPEG, or WebP, or an https image link" };
+      const photo = await hostPhoto(checked, session.tenantId);
       const categoryId = String(data.categoryId ?? "").trim() || null;
       const categoryError = await categoryProblem(session.tenantId, categoryId);
       if (categoryError) return { ok: false as const, error: categoryError };
@@ -2993,6 +3029,385 @@ export const updateMyFloorAccountServerFn = createServerFn({ method: "POST" })
         ]);
       }
       return { ok: true as const };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+// ── Kitchen delay ──────────────────────────────────────────────────────────
+
+export const setOrderDelayServerFn = createServerFn({ method: "POST" })
+  .validator((data: { id?: string; minutes?: number }) => ({
+    id: String(data?.id ?? ""),
+    minutes: Number(data?.minutes),
+  }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("orders.write");
+      if (!Number.isInteger(data.minutes) || data.minutes < 0 || data.minutes > 180) {
+        return { ok: false as const, error: "Delay must be from 0 to 180 minutes" };
+      }
+      const result = await execute(
+        `UPDATE RestaurantOrder SET delayMinutes = ?
+         WHERE tenantId = ? AND id = ? AND status IN (${ACTIVE_SQL})`,
+        [data.minutes || null, session.tenantId, data.id, ...ACTIVE_ORDER_STATUSES],
+      );
+      if (result.affectedRows === 0) return { ok: false as const, error: "Order not found" };
+      return { ok: true as const };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+// ── Bill format and guest payment ──────────────────────────────────────────
+
+interface BillProfile {
+  businessName: string;
+  address: string;
+  contact: string;
+  taxId: string;
+  terms: string;
+  logo: string;
+  signature: string;
+  stamp: string;
+  paymentQr: string;
+}
+
+async function loadBillProfile(tenantId: string): Promise<BillProfile> {
+  const [row, profile] = await Promise.all([
+    queryOne<any>("SELECT * FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1", [tenantId]),
+    restaurantProfile(tenantId),
+  ]);
+  return {
+    businessName: String(row?.businessName || profile.name),
+    address: String(row?.address || ""),
+    contact: String(row?.contact || profile.phone),
+    taxId: String(row?.taxId || ""),
+    terms: String(row?.terms || ""),
+    logo: String(row?.logo || ""),
+    signature: String(row?.signature || ""),
+    stamp: String(row?.stamp || ""),
+    paymentQr: String(row?.paymentQr || ""),
+  };
+}
+
+export const getBillProfileServerFn = createServerFn({ method: "GET" }).handler(async () => {
+  try {
+    const session = await requireFloor("payments.record");
+    const [profile, settings] = await Promise.all([
+      loadBillProfile(session.tenantId),
+      loadSettings(session.tenantId),
+    ]);
+    return {
+      ok: true as const,
+      profile,
+      upiId: settings.upiId,
+      upiName: settings.upiName,
+      currency: settings.currency,
+    };
+  } catch (err) {
+    return fail(err);
+  }
+});
+
+export const saveBillProfileServerFn = createServerFn({ method: "POST" })
+  .validator((data: Record<string, unknown>) => data ?? {})
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("qrSettings");
+      const businessName = clip(data.businessName, 160);
+      if (!businessName) return { ok: false as const, error: "Type the business name" };
+      const images: (string | null)[] = [];
+      for (const key of ["logo", "signature", "stamp", "paymentQr"]) {
+        const image = cleanPhoto(data[key]);
+        if (image === "bad")
+          return {
+            ok: false as const,
+            error: "Images must be PNG, JPEG or WebP and not too large",
+          };
+        images.push(image);
+      }
+      const upiId = clip(data.upiId, 80);
+      if (upiId && !/^[\w.-]{2,}@[A-Za-z]{2,}$/.test(upiId))
+        return { ok: false as const, error: "A UPI ID looks like name@bank" };
+      await execute(
+        `INSERT INTO RestaurantBillProfile
+          (tenantId, businessName, address, contact, taxId, terms, logo, signature, stamp, paymentQr)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           businessName = VALUES(businessName), address = VALUES(address), contact = VALUES(contact),
+           taxId = VALUES(taxId), terms = VALUES(terms), logo = VALUES(logo),
+           signature = VALUES(signature), stamp = VALUES(stamp), paymentQr = VALUES(paymentQr)`,
+        [
+          session.tenantId,
+          businessName,
+          clip(data.address, 500),
+          clip(data.contact, 200),
+          clip(data.taxId, 40),
+          clip(data.terms, 1500),
+          ...images,
+        ],
+      );
+      await execute(
+        `INSERT INTO RestaurantOpsSettings (tenantId, upiId, upiName) VALUES (?, ?, ?)
+         ON DUPLICATE KEY UPDATE upiId = VALUES(upiId), upiName = VALUES(upiName)`,
+        [session.tenantId, upiId, clip(data.upiName, 80)],
+      );
+      return { ok: true as const };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+/**
+ * Bill letterhead for a guest's own order. The payment QR is sent while money is
+ * due; the signature and stamp only once the bill is paid.
+ */
+export const getDineBillProfileServerFn = createServerFn({ method: "GET" })
+  .validator((data: { token?: string }) => ({ token: String(data?.token ?? "") }))
+  .handler(async ({ data }) => {
+    try {
+      const tracking = cleanToken(data.token);
+      const row = tracking
+        ? await queryOne<any>(
+            "SELECT tenantId, paymentStatus FROM RestaurantOrder WHERE trackingToken = ? LIMIT 1",
+            [tracking],
+          )
+        : null;
+      if (!row) return { ok: false as const, error: "This order link is not valid" };
+      const profile = await loadBillProfile(String(row.tenantId));
+      const paid = row.paymentStatus === "paid";
+      return {
+        ok: true as const,
+        profile: {
+          ...profile,
+          signature: paid ? profile.signature : "",
+          stamp: paid ? profile.stamp : "",
+          paymentQr: paid ? "" : profile.paymentQr,
+        },
+      };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+/**
+ * The guest says they have paid. A UPI transfer goes straight to the
+ * restaurant's bank, so nothing here can verify it: staff confirm it in
+ * Payments, and only that marks the bill paid.
+ */
+export const claimDinePaymentServerFn = createServerFn({ method: "POST" })
+  .validator((data: { token?: string; reference?: string }) => ({
+    token: String(data?.token ?? ""),
+    reference: clip(data?.reference, 40),
+  }))
+  .handler(async ({ data }) => {
+    try {
+      const limited = publicLimitError("request", data.token);
+      if (limited) return { ok: false as const, error: limited };
+      const tracking = cleanToken(data.token);
+      const row = tracking
+        ? await queryOne<any>(
+            `SELECT id, tenantId, orderNo, tableName, status, totalMinor, paidMinor
+             FROM RestaurantOrder WHERE trackingToken = ? LIMIT 1`,
+            [tracking],
+          )
+        : null;
+      if (!row) return { ok: false as const, error: "This order link is not valid" };
+      if (
+        row.status === "cancelled" ||
+        balanceMinor(asNumber(row.totalMinor), asNumber(row.paidMinor)) <= 0
+      ) {
+        return { ok: false as const, error: "Nothing is due on this order" };
+      }
+      await execute(
+        "UPDATE RestaurantOrder SET paymentClaimRef = ?, paymentClaimedAt = NOW() WHERE tenantId = ? AND id = ?",
+        [data.reference, row.tenantId, row.id],
+      );
+      await notice(
+        String(row.tenantId),
+        `Payment to confirm: order #${asNumber(row.orderNo)} ${String(row.tableName || "")}`.trim(),
+        "Payments",
+        String(row.id),
+      );
+      return { ok: true as const };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+// ── One-time restaurant setup ──────────────────────────────────────────────
+
+export const getSetupStatusServerFn = createServerFn({ method: "GET" }).handler(async () => {
+  try {
+    const session = await requireFloor("qrSettings");
+    const count = async (table: string) =>
+      asNumber(
+        (
+          await queryOne<any>(`SELECT COUNT(*) AS total FROM ${table} WHERE tenantId = ?`, [
+            session.tenantId,
+          ])
+        )?.total,
+      );
+    const [done, hours, areas, tables, dishes] = await Promise.all([
+      count("RestaurantSetupState"),
+      count("RestaurantHours"),
+      count("RestaurantDiningArea"),
+      count("RestaurantTable"),
+      count("RestaurantMenuItem"),
+    ]);
+    return {
+      ok: true as const,
+      // Restaurants configured before the guide existed are not asked again.
+      complete: done > 0 || (hours > 0 && tables > 0),
+      hours,
+      areas,
+      tables,
+      dishes,
+    };
+  } catch (err) {
+    return fail(err);
+  }
+});
+
+export const completeSetupServerFn = createServerFn({ method: "POST" }).handler(async () => {
+  try {
+    const session = await requireFloor("qrSettings");
+    await execute(
+      "INSERT IGNORE INTO RestaurantSetupState (tenantId, completedAt) VALUES (?, NOW())",
+      [session.tenantId],
+    );
+    return { ok: true as const };
+  } catch (err) {
+    return fail(err);
+  }
+});
+
+// ── Menu card import (AI) ──────────────────────────────────────────────────
+
+const MENU_FILE_TYPES = ["image/png", "image/jpeg", "image/webp", "application/pdf"];
+
+const MENU_PROMPT = `Read this restaurant menu card and list every item on it.
+Return JSON: {"categories":[{"name":string,"dishes":[{"name":string,"price":number|null,"description":string,"diet":"veg"|"nonveg"|"egg"|"vegan"}]}]}
+Rules: copy names and prices exactly as printed. Use null when no price is printed. Never invent items.
+When an item has several sizes, make one entry per size, for example "Paneer Tikka (Half)".
+Description is empty when the card has none. Decide diet from the card's marks or the ingredients.`;
+
+export const importMenuCardServerFn = createServerFn({ method: "POST" })
+  .validator((data: { files?: { mimeType: string; base64: string }[] }) => ({
+    files: Array.isArray(data?.files) ? data.files : [],
+  }))
+  .handler(async ({ data }) => {
+    try {
+      await requireFloor("menu.write");
+      if (data.files.length < 1 || data.files.length > 4)
+        return { ok: false as const, error: "Choose between 1 and 4 pages" };
+      for (const file of data.files) {
+        if (!MENU_FILE_TYPES.includes(file.mimeType))
+          return { ok: false as const, error: "Use a JPEG, PNG, WebP or PDF menu card" };
+        if (String(file.base64).length > 7_000_000)
+          return { ok: false as const, error: "Each file must be under 5 MB" };
+      }
+      const { aiGenerate, aiUserMessage } = await import("./ai-client");
+      let text: string;
+      try {
+        text = (
+          await aiGenerate({
+            prompt: MENU_PROMPT,
+            json: true,
+            temperature: 0,
+            maxOutputTokens: 8000,
+            timeoutMs: 90_000,
+            attachments: data.files,
+            tag: "Menu import",
+          })
+        ).text;
+      } catch (err) {
+        return {
+          ok: false as const,
+          error: aiUserMessage(err, "The menu card could not be read. Try a sharper photo."),
+        };
+      }
+      const categories = parseMenuDraft(text);
+      if (!categories.length)
+        return { ok: false as const, error: "No dishes were found on that card" };
+      return { ok: true as const, categories };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+export const publishMenuDraftServerFn = createServerFn({ method: "POST" })
+  .validator((data: { categories?: MenuDraftCategory[] }) => ({
+    categories: Array.isArray(data?.categories) ? data.categories.slice(0, 60) : [],
+  }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("menu.write");
+      const items = data.categories.flatMap((category) => category.dishes ?? []);
+      if (!items.length) return { ok: false as const, error: "There is nothing to add" };
+      if (items.length > 500)
+        return { ok: false as const, error: "Add at most 500 dishes at a time" };
+      const unpriced = items.find((dish) => majorToMinor(dish.price) == null);
+      if (unpriced)
+        return { ok: false as const, error: `Enter a price for ${clip(unpriced.name, 120)}` };
+      let added = 0;
+      let skipped = 0;
+      await withTransaction(async (conn) => {
+        let order = 0;
+        for (const category of data.categories) {
+          const name = clip(category.name, 80) || "Menu";
+          order += 1;
+          const found = await conn.query(
+            "SELECT id FROM RestaurantMenuCategory WHERE tenantId = ? AND locationId <=> ? AND name = ? LIMIT 1",
+            [session.tenantId, session.locationId, name],
+          );
+          let categoryId = found?.[0]?.id ? String(found[0].id) : "";
+          if (!categoryId) {
+            categoryId = randomUUID();
+            await conn.query(
+              `INSERT INTO RestaurantMenuCategory
+                (id, tenantId, locationId, name, description, displayOrder, showOnQr, createdAt)
+               VALUES (?, ?, ?, ?, '', ?, 1, NOW())`,
+              [categoryId, session.tenantId, session.locationId, name, order],
+            );
+          }
+          let sort = 0;
+          for (const dish of category.dishes ?? []) {
+            const dishName = clip(dish.name, 120);
+            if (!dishName) continue;
+            sort += 1;
+            const exists = await conn.query(
+              "SELECT id FROM RestaurantMenuItem WHERE tenantId = ? AND categoryId = ? AND name = ? LIMIT 1",
+              [session.tenantId, categoryId, dishName],
+            );
+            if (exists?.length) {
+              skipped += 1;
+              continue;
+            }
+            const diet = DIET_TYPES.includes(dish.diet as DietType) ? dish.diet : "veg";
+            await conn.query(
+              `INSERT INTO RestaurantMenuItem
+                (id, tenantId, locationId, categoryId, name, priceMinor, description, displayOrder,
+                 state, dietType, prepMinutes, photoUrl, chefsPick, createdAt)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, NULL, NULL, 0, NOW())`,
+              [
+                randomUUID(),
+                session.tenantId,
+                session.locationId,
+                categoryId,
+                dishName,
+                majorToMinor(dish.price),
+                clip(dish.description, 1000),
+                sort,
+                diet,
+              ],
+            );
+            added += 1;
+          }
+        }
+      });
+      return { ok: true as const, added, skipped };
     } catch (err) {
       return fail(err);
     }
