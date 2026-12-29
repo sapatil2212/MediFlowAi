@@ -489,13 +489,13 @@ function AdminDashboardPage() {
 
   // Delete Modal States
   const [deletingTenant, setDeletingTenant] = useState<Tenant | null>(null);
-  const [deleteNote, setDeleteNote] = useState<ModalNote>(null);
+  const [deleteNote, setDeleteNote] = useState<ModalNote | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
   // Multi-select bulk delete state for the tenants table.
   const [selectedTenantIds, setSelectedTenantIds] = useState<Set<string>>(new Set());
   const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
-  const [bulkDeleteNote, setBulkDeleteNote] = useState<ModalNote>(null);
+  const [bulkDeleteNote, setBulkDeleteNote] = useState<ModalNote | null>(null);
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
 
   // Full Profile State
@@ -514,9 +514,10 @@ function AdminDashboardPage() {
   const [onboardMethod, setOnboardMethod] = useState("Cash");
   const [addReference, setAddReference] = useState("");
   const [addPassword, setAddPassword] = useState("");
-  const [editNote, setEditNote] = useState<ModalNote>(null);
-  const [provisionNote, setProvisionNote] = useState<ModalNote>(null);
-  const [paymentNote, setPaymentNote] = useState<ModalNote>(null);
+  const [creating, setCreating] = useState(false);
+  const [editNote, setEditNote] = useState<ModalNote | null>(null);
+  const [provisionNote, setProvisionNote] = useState<ModalNote | null>(null);
+  const [paymentNote, setPaymentNote] = useState<ModalNote | null>(null);
   const [createdResult, setCreatedResult] = useState<any>(null);
 
   // Full Tenant Edit Modal states — super admin can edit all tenant information.

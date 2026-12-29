@@ -91,6 +91,8 @@ async function loadMappings(): Promise<NotifyMappingRow[]> {
  * date/time formatting of appointment-notify via resolveTemplateField there.
  */
 async function resolveField(field: CatalogueField, ctx: AptNotifyContext): Promise<string | null> {
+  // Payment amount belongs to the custom-plan link, not an appointment.
+  if (field === "paymentAmount") return null;
   const { resolveTemplateField } = await import("./appointment-notify");
   return resolveTemplateField(field, ctx);
 }
