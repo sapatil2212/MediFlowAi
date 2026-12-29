@@ -51,6 +51,7 @@ import {
   CUSTOM_PLAN_PAID_METHOD,
   CUSTOM_PLAN_PENDING_METHOD,
   generatePaymentToken,
+  paymentLinkExpired,
   provisionCustomPlanWorkspace,
   reconcileCustomPlanOrder,
   recordManualCustomPlanPayment,
@@ -65,6 +66,7 @@ import {
 import { purgeTenantCompletely } from "./account-lifecycle";
 import { isKnownProfession, PRACTICE_SIZE_OPTIONS } from "./tenant-provisioning";
 import { isValidEmailShape, normalizePhone } from "./custom-plan";
+import { PLAN_BILLING } from "./feature-access";
 import { validateBusinessName } from "./restaurant-availability";
 
 /**
@@ -252,6 +254,292 @@ export const createCustomPlanRequestServerFn = createServerFn({ method: "POST" }
     }
 
     return { success: true as const, id, referenceId };
+  });
+
+const ONBOARD_METHODS = ["Cash", "UPI", "Card", "Internet banking"] as const;
+
+const PAYMENT_LINK_TEMPLATE = "bookmytime_payment_link";
+
+/** Creates the utility template if needed, submits it to Meta, and sends it once approved. */
+async function sendOnboardPaymentWhatsApp(input: {
+  phone: string;
+  name: string;
+  businessName: string;
+  amountLabel: string;
+  token: string;
+  actorId: string;
+}): Promise<"sent" | "pending" | "failed"> {
+  try {
+    const { getTemplateRepo } = await import("./wa-template-repo");
+    const { waCreateDraft, waSubmitTemplate } = await import("./wa-templates");
+    const { normalizeWaPhone, sendTemplateMessage } = await import("./whatsapp-cloud");
+    const repo = getTemplateRepo();
+    let row = await repo.getByNameLanguage(PAYMENT_LINK_TEMPLATE, "en_US");
+    if (!row) {
+      const created = await waCreateDraft(
+        {
+          name: PAYMENT_LINK_TEMPLATE,
+          language: "en_US",
+          parameterFormat: "POSITIONAL",
+          headerType: "NONE",
+          bodyText:
+            "Hello {{1}},\n\nYour BookMyTime workspace for {{2}} is ready. The amount to pay is {{3}}.\n\nThis payment link is valid for 24 hours. Use the button to pay.",
+          footerText: "Automated message. Reply STOP to opt out.",
+          buttons: [
+            { type: "URL", text: "Pay now", url: "https://bookmytime.tech/unlock?ref={{1}}" },
+          ],
+          sampleValues: {
+            "body.1": "Asha Patel",
+            "body.2": "Sunrise Clinic",
+            "body.3": "Rs 999",
+            "button.0.1":
+              "https://bookmytime.tech/unlock?ref=7a41ef0da9034c7743208ca5019c96e6aaac6479f83e8f72",
+          },
+          variableMappings: {
+            "body.1": "name",
+            "body.2": "clinicName",
+            "body.3": "paymentAmount",
+            "button.0.1": "queueKey",
+          },
+          displayTitle: "Workspace payment link",
+          description: "Sends a new tenant their 24-hour BookMyTime payment link.",
+          purpose: "Payment link for a workspace onboarded by Super Admin.",
+          notifyKind: null,
+        },
+        input.actorId,
+      );
+      if (!created.ok) return "failed";
+      row = await repo.getById(created.id);
+    }
+    if (!row) return "failed";
+    const approved = String(row.metaStatus || "").toUpperCase() === "APPROVED";
+    if (!approved && !row.metaTemplateId && row.localState !== "SUBMITTED") {
+      const submitted = await waSubmitTemplate(row.id, input.actorId);
+      return submitted.ok ? "pending" : "failed";
+    }
+    if (!approved) return "pending";
+    const to = normalizeWaPhone(input.phone);
+    if (!to) return "failed";
+    const sent = await sendTemplateMessage({
+      to,
+      templateName: PAYMENT_LINK_TEMPLATE,
+      language: "en_US",
+      parameterFormat: "POSITIONAL",
+      bodyParams: [
+        { text: input.name.slice(0, 60) },
+        { text: input.businessName.slice(0, 80) },
+        { text: input.amountLabel.slice(0, 30) },
+      ],
+      urlButtons: [{ index: 0, suffix: input.token }],
+    });
+    return sent.ok ? "sent" : "failed";
+  } catch (error) {
+    console.error(
+      "[Onboard] WhatsApp payment link failed:",
+      error instanceof Error ? error.message : error,
+    );
+    return "failed";
+  }
+}
+
+/** Super admin creates a workspace with the same fields as signup, then collects payment. */
+export const onboardTenantAdminServerFn = createServerFn({ method: "POST" })
+  .validator(
+    (data: {
+      name?: string;
+      email?: string;
+      phone?: string;
+      password?: string;
+      profession?: string;
+      businessName?: string;
+      plan?: string;
+      collection?: string;
+      method?: string;
+      reference?: string;
+    }) => {
+      const name = String(data?.name ?? "").trim();
+      const email = String(data?.email ?? "").trim().toLowerCase();
+      const phone = String(data?.phone ?? "").trim();
+      const password = String(data?.password ?? "");
+      const profession = String(data?.profession ?? "").trim();
+      const businessName = String(data?.businessName ?? "").trim();
+      const plan = (data?.plan === "Premium" ? "Premium" : data?.plan === "Basic" ? "Basic" : "") as
+        | "Basic"
+        | "Premium"
+        | "";
+      const collection = data?.collection === "link" ? "link" : data?.collection === "manual" ? "manual" : "";
+      if (!name || !email || !phone || !businessName) {
+        throw new Error("Name, email, phone, and business name are required");
+      }
+      if (!email.includes("@")) throw new Error("Enter a valid email");
+      if (password.length < 6) throw new Error("Password must be at least 6 characters");
+      if (!isKnownProfession(profession)) throw new Error("Choose a profession");
+      if (!plan) throw new Error("Choose Basic or Premium");
+      if (!collection) throw new Error("Choose how to collect the payment");
+      const chosenPlan: "Basic" | "Premium" = plan;
+      const named = validateBusinessName(businessName, profession);
+      if (!named.ok) throw new Error(named.errors[0].message);
+      const method = ONBOARD_METHODS.includes(data?.method as (typeof ONBOARD_METHODS)[number])
+        ? (data.method as (typeof ONBOARD_METHODS)[number])
+        : "Cash";
+      return {
+        name,
+        email,
+        phone,
+        password,
+        profession,
+        businessName,
+        plan: chosenPlan,
+        collection,
+        method,
+        reference: String(data?.reference ?? "").trim(),
+      };
+    },
+  )
+  .handler(async ({ data }) => {
+    const admin = await verifyAdminSession();
+    if (!admin) throw new Error("Unauthorized");
+    await assertEligible(data.email, data.phone);
+
+    const amount = PLAN_BILLING[data.plan].monthly;
+    const practiceSize =
+      data.plan === "Premium" ? PRACTICE_SIZE_OPTIONS[1] : PRACTICE_SIZE_OPTIONS[0];
+    const manualMethod =
+      data.method === "Card" ? "Card (POS)" : data.method === "Internet banking" ? "Bank Transfer" : data.method;
+    if (data.collection === "manual") {
+      const payment = validateManualPayment({
+        amount,
+        method: manualMethod,
+        reference: data.reference,
+      });
+      if (!payment.ok) throw new Error(payment.errors[0].message);
+    }
+
+    const id = generateId();
+    const referenceId = buildReferenceId(id);
+    const passwordHash = await bcrypt.hash(data.password, 10);
+    await execute(
+      `INSERT INTO CustomPlanRequest (
+         id, referenceId, name, email, phone, businessName, profession, practiceSize,
+         passwordHash, requirements, status, grantedPlan, grantedAmount, billingInterval,
+         termMonths, source, createdAt, updatedAt
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, 'monthly', 1, 'admin', NOW(), NOW())`,
+      [
+        id,
+        referenceId,
+        data.name,
+        data.email,
+        data.phone,
+        data.businessName,
+        data.profession,
+        practiceSize,
+        passwordHash,
+        "Onboarded by super admin",
+        data.plan,
+        amount,
+      ],
+    );
+    const row = await queryOne<CustomPlanRequestRecord>(
+      "SELECT * FROM CustomPlanRequest WHERE id = ? LIMIT 1",
+      [id],
+    );
+    if (!row) throw new Error("The workspace request could not be saved");
+    const terms: CustomPlanTerms = {
+      grantedPlan: data.plan,
+      grantedAmount: amount,
+      billingInterval: "monthly",
+      termMonths: 1,
+    };
+
+    if (data.collection === "link") {
+      const provisioned = await provisionCustomPlanWorkspace(row, terms, { locked: true });
+      const token = generatePaymentToken();
+      await execute(
+        `UPDATE CustomPlanRequest
+            SET tenantId = ?, userId = ?, collectionMode = 'online', status = 'PaymentPending',
+                paymentToken = ?, paymentLinkExpiresAt = DATE_ADD(NOW(), INTERVAL 24 HOUR),
+                reviewedBy = ?, reviewedAt = NOW(), updatedAt = NOW()
+          WHERE id = ?`,
+        [
+          provisioned.tenantId,
+          provisioned.userId,
+          token,
+          admin.email || admin.name || "SuperAdmin",
+          id,
+        ],
+      );
+      const paymentLink = buildPaymentLink(token);
+      let emailSent = false;
+      try {
+        await sendCustomPlanStatusEmail({
+          email: data.email,
+          subject: `Pay for your BookMyTime workspace • ${referenceId}`,
+          title: "Your workspace is ready — payment link inside",
+          message: `Hi ${data.name}, your BookMyTime workspace for ${data.businessName} is ready. This payment link is valid for 24 hours.`,
+          tone: "info",
+          details: [
+            { label: "Business", value: data.businessName },
+            { label: "Plan", value: data.plan },
+            { label: "Amount", value: `Rs ${amount}` },
+          ],
+          cta: { label: "Pay now", url: paymentLink },
+          footnote: "The link stops working 24 hours after it was created.",
+        });
+        emailSent = true;
+      } catch (error) {
+        console.error(
+          "[Onboard] Payment link email failed:",
+          error instanceof Error ? error.message : error,
+        );
+      }
+      const whatsapp = await sendOnboardPaymentWhatsApp({
+        phone: data.phone,
+        name: data.name,
+        businessName: data.businessName,
+        amountLabel: `Rs ${amount}`,
+        token,
+        actorId: admin.email || admin.name || "SuperAdmin",
+      });
+      return {
+        success: true as const,
+        tenantId: provisioned.tenantId,
+        email: data.email,
+        tempPassword: data.password,
+        paymentLink,
+        collection: "link" as const,
+        emailSent,
+        whatsapp,
+      };
+    }
+
+    const provisioned = await provisionCustomPlanWorkspace(row, terms, { locked: true });
+    row.tenantId = provisioned.tenantId;
+    row.userId = provisioned.userId;
+    await execute(
+      `UPDATE CustomPlanRequest
+          SET tenantId = ?, userId = ?, collectionMode = 'manual', reviewedBy = ?, reviewedAt = NOW(), updatedAt = NOW()
+        WHERE id = ?`,
+      [provisioned.tenantId, provisioned.userId, admin.email || admin.name || "SuperAdmin", id],
+    );
+    const payment = validateManualPayment({
+      amount,
+      method: manualMethod,
+      reference: data.reference,
+    });
+    if (!payment.ok) throw new Error(payment.errors[0].message);
+    await recordManualCustomPlanPayment(row, payment.value);
+    await execute(
+      "UPDATE CustomPlanRequest SET status = 'Active', paidAt = NOW(), updatedAt = NOW() WHERE id = ?",
+      [id],
+    );
+    return {
+      success: true as const,
+      tenantId: provisioned.tenantId,
+      email: data.email,
+      tempPassword: data.password,
+      paymentLink: null,
+      collection: "manual" as const,
+    };
   });
 
 // ---------------------------------------------------------------------------
@@ -881,9 +1169,11 @@ export const getWorkspaceUnlockContextServerFn = createServerFn({ method: "POST"
 
     const status = normalizeStatus(row.status);
     const terms = termsFromRow(row);
+    const expired = status === "PaymentPending" && paymentLinkExpired(row.paymentLinkExpiresAt);
     return {
       found: true as const,
-      locked: status === "PaymentPending",
+      locked: status === "PaymentPending" && !expired,
+      expired,
       status,
       role,
       referenceId: row.referenceId,
@@ -922,6 +1212,9 @@ export const createCustomPlanCheckoutServerFn = createServerFn({ method: "POST" 
 
     if (normalizeStatus(row.status) !== "PaymentPending") {
       throw new Error("This workspace is not awaiting payment.");
+    }
+    if (paymentLinkExpired(row.paymentLinkExpiresAt)) {
+      throw new Error("This payment link expired after 24 hours. Ask BookMyTime for a new link.");
     }
 
     const returnRef = data.token || row.paymentToken || "";
@@ -974,6 +1267,9 @@ export const createCustomPlanAutoPayServerFn = createServerFn({ method: "POST" }
     }
     if (normalizeStatus(row.status) !== "PaymentPending") {
       throw new Error("This workspace is not awaiting payment.");
+    }
+    if (paymentLinkExpired(row.paymentLinkExpiresAt)) {
+      throw new Error("This payment link expired after 24 hours. Ask BookMyTime for a new link.");
     }
     if (!row.userId || !row.tenantId) {
       throw new Error("This workspace is not fully provisioned yet. Please try again shortly.");

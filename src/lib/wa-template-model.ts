@@ -144,7 +144,8 @@ export type CatalogueField =
   | "serviceName"
   | "joinToken"
   | "queueKey"
-  | "absenceReason";
+  | "absenceReason"
+  | "paymentAmount";
 
 export interface CatalogueEntry {
   field: CatalogueField;
@@ -200,6 +201,11 @@ export const VARIABLE_CATALOGUE: readonly CatalogueEntry[] = [
     label: "Doctor Absence Reason",
     description:
       "The reason staff chose when declaring the doctor's urgent absence (e.g. a medical emergency).",
+  },
+  {
+    field: "paymentAmount",
+    label: "Payment amount",
+    description: "The amount due on a BookMyTime payment link, such as Rs 999.",
   },
 ];
 

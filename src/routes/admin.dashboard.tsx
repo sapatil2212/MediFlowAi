@@ -66,7 +66,6 @@ import {
   getSuperAdminSessionServerFn,
   getSuperAdminDashboardDataServerFn,
   updateTenantSaasServerFn,
-  createTenantAdminServerFn,
   logoutSuperAdminServerFn,
   controlWhatsAppServerFn,
   getSubscriptionHistoryServerFn,
@@ -81,6 +80,8 @@ import {
   deletePaymentServerFn,
   updateTenantFullServerFn,
 } from "../lib/admin";
+import { onboardTenantAdminServerFn } from "../lib/custom-plan-requests";
+import { PROFESSION_OPTIONS } from "../lib/tenant-provisioning";
 import {
   getAdminSubscriptionsServerFn,
   getAdminSubscriptionPaymentsServerFn,
@@ -222,6 +223,23 @@ const CustomPieTooltip = ({ active, payload }: any) => {
   }
   return null;
 };
+
+type ModalNote = { tone: "success" | "error" | "warning"; text: string };
+
+function ModalNoteBanner({ note }: { note: ModalNote | null }) {
+  if (!note) return null;
+  const tone =
+    note.tone === "success"
+      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+      : note.tone === "warning"
+        ? "border-amber-200 bg-amber-50 text-amber-800"
+        : "border-red-200 bg-red-50 text-red-800";
+  return (
+    <p className={`mb-4 rounded-xl border px-3 py-2 text-left text-xs font-semibold ${tone}`}>
+      {note.text}
+    </p>
+  );
+}
 
 /**
  * Branded custom checkbox — replaces the default browser checkbox everywhere.
@@ -471,11 +489,13 @@ function AdminDashboardPage() {
 
   // Delete Modal States
   const [deletingTenant, setDeletingTenant] = useState<Tenant | null>(null);
+  const [deleteNote, setDeleteNote] = useState<ModalNote>(null);
   const [isDeleting, setIsDeleting] = useState(false);
 
   // Multi-select bulk delete state for the tenants table.
   const [selectedTenantIds, setSelectedTenantIds] = useState<Set<string>>(new Set());
   const [showBulkDeleteConfirm, setShowBulkDeleteConfirm] = useState(false);
+  const [bulkDeleteNote, setBulkDeleteNote] = useState<ModalNote>(null);
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
 
   // Full Profile State
@@ -488,9 +508,15 @@ function AdminDashboardPage() {
   const [addEmail, setAddEmail] = useState("");
   const [addPhone, setAddPhone] = useState("");
   const [addClinicName, setAddClinicName] = useState("");
-  const [addPracticeSize, setAddPracticeSize] = useState("1-3 providers");
-  const [addPassword, setAddPassword] = useState("clinic123");
-  const [creating, setCreating] = useState(false);
+  const [addProfession, setAddProfession] = useState("Healthcare and medical");
+  const [addPlan, setAddPlan] = useState<"Basic" | "Premium">("Basic");
+  const [addCollection, setAddCollection] = useState<"manual" | "link">("manual");
+  const [onboardMethod, setOnboardMethod] = useState("Cash");
+  const [addReference, setAddReference] = useState("");
+  const [addPassword, setAddPassword] = useState("");
+  const [editNote, setEditNote] = useState<ModalNote>(null);
+  const [provisionNote, setProvisionNote] = useState<ModalNote>(null);
+  const [paymentNote, setPaymentNote] = useState<ModalNote>(null);
   const [createdResult, setCreatedResult] = useState<any>(null);
 
   // Full Tenant Edit Modal states — super admin can edit all tenant information.
@@ -560,6 +586,7 @@ function AdminDashboardPage() {
     e.preventDefault();
     if (!editTenantModal) return;
     setSavingTenantEdit(true);
+    setEditNote(null);
     try {
       await updateTenantFullServerFn({
         data: {
@@ -580,11 +607,10 @@ function AdminDashboardPage() {
           newPassword: etNewPassword || undefined,
         },
       });
-      toast.success("Tenant information updated successfully!");
-      setEditTenantModal(null);
+      setEditNote({ tone: "success", text: "Tenant information updated successfully." });
       fetchDashboardData();
     } catch (err: any) {
-      toast.error("Failed to update tenant: " + err.message);
+      setEditNote({ tone: "error", text: "Failed to update tenant: " + err.message });
     } finally {
       setSavingTenantEdit(false);
     }
@@ -743,7 +769,7 @@ function AdminDashboardPage() {
   const handleRecordPaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!addPayTenantId) {
-      toast.error("Please select a tenant clinic");
+      setPaymentNote({ tone: "error", text: "Please select a tenant clinic." });
       return;
     }
     try {
@@ -760,8 +786,7 @@ function AdminDashboardPage() {
           createdAt: addPayDate || undefined,
         },
       });
-      toast.success("Offline payment recorded successfully!");
-      setIsRecordPaymentOpen(false);
+      setPaymentNote({ tone: "success", text: "Offline payment recorded successfully." });
       fetchPaymentHistory();
       fetchDashboardData();
       // Reset state
@@ -772,7 +797,7 @@ function AdminDashboardPage() {
       setAddPayPhone("");
       setAddPayDate("");
     } catch (err: any) {
-      toast.error("Failed to record payment: " + err.message);
+      setPaymentNote({ tone: "error", text: "Failed to record payment: " + err.message });
     }
   };
 
@@ -1224,19 +1249,20 @@ function AdminDashboardPage() {
   };
 
   const handleDeleteTenant = (tenant: Tenant) => {
+    setDeleteNote(null);
     setDeletingTenant(tenant);
   };
 
   const executeDeleteTenant = async () => {
     if (!deletingTenant) return;
     setIsDeleting(true);
+    setDeleteNote(null);
     try {
       await deleteTenantServerFn({ data: { id: deletingTenant.id } });
-      toast.success("Tenant deleted successfully");
-      setDeletingTenant(null);
+      setDeleteNote({ tone: "success", text: "Tenant deleted successfully." });
       fetchDashboardData();
     } catch (error: any) {
-      toast.error(error.message || "Failed to delete tenant");
+      setDeleteNote({ tone: "error", text: error.message || "Failed to delete tenant." });
     } finally {
       setIsDeleting(false);
     }
@@ -1263,18 +1289,27 @@ function AdminDashboardPage() {
   const executeBulkDeleteTenants = async () => {
     if (selectedTenantIds.size === 0) return;
     setIsBulkDeleting(true);
+    setBulkDeleteNote(null);
     try {
       const res = await bulkDeleteTenantsServerFn({ data: { ids: Array.from(selectedTenantIds) } });
       if (res.failed > 0) {
-        toast.warning(`Deleted ${res.deleted} of ${res.total} tenants — ${res.failed} failed.`);
+        setBulkDeleteNote({
+          tone: "warning",
+          text: `Deleted ${res.deleted} of ${res.total} tenants. ${res.failed} failed.`,
+        });
       } else {
-        toast.success(`Deleted ${res.deleted} tenant${res.deleted === 1 ? "" : "s"} successfully.`);
+        setBulkDeleteNote({
+          tone: "success",
+          text: `Deleted ${res.deleted} tenant${res.deleted === 1 ? "" : "s"} successfully.`,
+        });
       }
       setSelectedTenantIds(new Set());
-      setShowBulkDeleteConfirm(false);
       fetchDashboardData();
     } catch (error: any) {
-      toast.error(error.message || "Failed to delete selected tenants");
+      setBulkDeleteNote({
+        tone: "error",
+        text: error.message || "Failed to delete selected tenants.",
+      });
     } finally {
       setIsBulkDeleting(false);
     }
@@ -1371,26 +1406,31 @@ function AdminDashboardPage() {
     e.preventDefault();
     setCreating(true);
     try {
-      const res = await createTenantAdminServerFn({
+      const res = await onboardTenantAdminServerFn({
         data: {
           name: addName,
           email: addEmail,
           phone: addPhone,
-          clinicName: addClinicName,
-          practiceSize: addPracticeSize,
           password: addPassword,
+          profession: addProfession,
+          businessName: addClinicName,
+          plan: addPlan,
+          collection: addCollection,
+          method: onboardMethod,
+          reference: addReference,
         },
       });
+      setProvisionNote(null);
       setCreatedResult(res);
-      toast.success("Tenant registered successfully!");
-      // Reset form
       setAddName("");
       setAddEmail("");
       setAddPhone("");
       setAddClinicName("");
+      setAddPassword("");
+      setAddReference("");
       fetchDashboardData();
     } catch (err: any) {
-      toast.error(err.message || "Failed to provision new tenant.");
+      setProvisionNote({ tone: "error", text: err.message || "Failed to provision new tenant." });
     } finally {
       setCreating(false);
     }
@@ -2326,6 +2366,17 @@ function AdminDashboardPage() {
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2 w-full lg:w-auto items-center justify-end">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreatedResult(null);
+                          setProvisionNote(null);
+                          setIsAddOpen(true);
+                        }}
+                        className="h-8.5 rounded-xl bg-zinc-950 px-3 text-xs font-extrabold text-white"
+                      >
+                        Onboard tenant
+                      </button>
                       {/* Expandable Search with animation */}
                       <div className="relative flex items-center">
                         <AnimatePresence initial={false}>
@@ -3529,7 +3580,10 @@ function AdminDashboardPage() {
                         </select>
                       </div>
                       <button
-                        onClick={() => setIsRecordPaymentOpen(true)}
+                        onClick={() => {
+                          setPaymentNote(null);
+                          setIsRecordPaymentOpen(true);
+                        }}
                         className="flex items-center gap-1.5 h-9 px-3.5 bg-zinc-950 text-white rounded-xl text-xs font-extrabold hover:bg-zinc-800 transition-colors active:scale-[0.98] cursor-pointer shadow-sm"
                       >
                         <Plus className="size-3.5" />
@@ -4667,7 +4721,7 @@ function AdminDashboardPage() {
               initial={{ opacity: 0, scale: 0.96 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.96 }}
-              className="bg-white border border-zinc-200 rounded-[2.5rem] w-full max-w-lg mx-4 shadow-2xl overflow-hidden"
+              className="bg-white border border-zinc-200 rounded-[2.5rem] w-full max-w-xl mx-4 shadow-2xl overflow-hidden max-h-[92vh] flex flex-col"
             >
               {/* Header */}
               <div className="flex items-center justify-between border-b border-zinc-150 p-6">
@@ -4687,7 +4741,7 @@ function AdminDashboardPage() {
               </div>
 
               {/* Form / Result Body */}
-              <div className="p-6">
+              <div className="p-6 overflow-y-auto">
                 {createdResult ? (
                   <div className="space-y-4">
                     <div className="flex flex-col items-center gap-2 py-4 text-center">
@@ -4728,6 +4782,42 @@ function AdminDashboardPage() {
                           </button>
                         </div>
                       </div>
+                      {createdResult.paymentLink ? (
+                        <>
+                          <div className="flex justify-between items-center gap-2 text-xs">
+                            <span className="text-zinc-400 font-bold uppercase tracking-wider text-[9px]">
+                              Payment link
+                            </span>
+                            <div className="flex min-w-0 items-center gap-2">
+                              <code className="max-w-[14rem] truncate text-zinc-900 font-mono text-[11px] font-bold select-all bg-zinc-100 border border-zinc-200 px-2 py-0.5 rounded">
+                                {createdResult.paymentLink}
+                              </code>
+                              <button
+                                type="button"
+                                onClick={() => copyToClipboard(createdResult.paymentLink, "pay")}
+                                className="p-1 hover:bg-zinc-200/50 rounded transition-colors text-zinc-500 hover:text-zinc-800"
+                              >
+                                {copiedField === "pay" ? (
+                                  <Check className="size-3.5 text-emerald-600" />
+                                ) : (
+                                  <Clipboard className="size-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                          <p className="text-[11px] leading-relaxed text-zinc-500">
+                            This link expires 24 hours after it was created.
+                            {createdResult.emailSent
+                              ? " It was emailed to the tenant."
+                              : " The email could not be sent."}{" "}
+                            {createdResult.whatsapp === "sent"
+                              ? "It was also sent on WhatsApp."
+                              : createdResult.whatsapp === "pending"
+                                ? "The WhatsApp template was submitted to Meta and will send after approval."
+                                : "WhatsApp was not sent. Check the template in Super Admin → WhatsApp."}
+                          </p>
+                        </>
+                      ) : null}
 
                       {/* Admin Email */}
                       <div className="flex justify-between items-center text-xs">
@@ -4785,6 +4875,7 @@ function AdminDashboardPage() {
                   </div>
                 ) : (
                   <form onSubmit={handleAddSubmit} className="space-y-4">
+                    <ModalNoteBanner note={provisionNote} />
                     <div className="space-y-1.5">
                       <label className="text-[10px] font-bold text-zinc-450 uppercase tracking-widest pl-1">
                         Tenant / Facility Name
@@ -4805,17 +4896,34 @@ function AdminDashboardPage() {
 
                     <div className="space-y-1.5">
                       <label className="text-[10px] font-bold text-zinc-450 uppercase tracking-widest pl-1">
-                        Practice Size
+                        Business profession
                       </label>
                       <select
-                        value={addPracticeSize}
-                        onChange={(e) => setAddPracticeSize(e.target.value)}
+                        value={addProfession}
+                        onChange={(e) => setAddProfession(e.target.value)}
                         className="w-full rounded-2xl border border-zinc-200 bg-zinc-50/50 px-3.5 py-3 text-xs text-zinc-850 focus:border-zinc-400 focus:bg-white focus:outline-none transition-all select-light font-extrabold"
                         disabled={creating}
                       >
-                        <option value="1-3 providers">1-3 providers (Small Clinic)</option>
-                        <option value="4-10 providers">4-10 providers (Medium Facility)</option>
-                        <option value="11+ providers">11+ providers (Hospital / Enterprise)</option>
+                        {PROFESSION_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-bold text-zinc-450 uppercase tracking-widest pl-1">
+                        Plan
+                      </label>
+                      <select
+                        value={addPlan}
+                        onChange={(e) => setAddPlan(e.target.value === "Premium" ? "Premium" : "Basic")}
+                        className="w-full rounded-2xl border border-zinc-200 bg-zinc-50/50 px-3.5 py-3 text-xs text-zinc-850 focus:border-zinc-400 focus:bg-white focus:outline-none transition-all select-light font-extrabold"
+                        disabled={creating}
+                      >
+                        <option value="Basic">Basic · ₹999 / month</option>
+                        <option value="Premium">Premium · ₹1,499 / month</option>
                       </select>
                     </div>
 
@@ -4871,15 +4979,72 @@ function AdminDashboardPage() {
 
                     <div className="space-y-1.5">
                       <label className="text-[10px] font-bold text-zinc-455 uppercase tracking-widest pl-1">
-                        Custom Temporary Password (Optional)
+                        Custom password
                       </label>
                       <input
                         type="text"
                         value={addPassword}
                         onChange={(e) => setAddPassword(e.target.value)}
+                        placeholder="At least 6 characters"
                         className="w-full rounded-2xl border border-zinc-200 bg-zinc-50/50 px-3.5 py-3 text-xs text-zinc-850 font-bold focus:border-zinc-405 focus:bg-white focus:outline-none transition-all shadow-inner"
+                        required
+                        minLength={6}
                         disabled={creating}
                       />
+                    </div>
+
+                    <div className="space-y-2 rounded-2xl border border-zinc-200 bg-zinc-50/60 p-3">
+                      <p className="text-[10px] font-bold uppercase tracking-widest text-zinc-450">
+                        Payment collection
+                      </p>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAddCollection("manual")}
+                          className={`flex-1 rounded-xl px-3 py-2 text-xs font-bold ${addCollection === "manual" ? "bg-zinc-950 text-white" : "bg-white text-zinc-600 border border-zinc-200"}`}
+                        >
+                          Collect now
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAddCollection("link")}
+                          className={`flex-1 rounded-xl px-3 py-2 text-xs font-bold ${addCollection === "link" ? "bg-zinc-950 text-white" : "bg-white text-zinc-600 border border-zinc-200"}`}
+                        >
+                          Payment link
+                        </button>
+                      </div>
+                      {addCollection === "manual" ? (
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <select
+                            value={onboardMethod}
+                            onChange={(e) => setOnboardMethod(e.target.value)}
+                            className="rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold"
+                            disabled={creating}
+                          >
+                            <option>Cash</option>
+                            <option>UPI</option>
+                            <option>Card</option>
+                            <option>Internet banking</option>
+                          </select>
+                          <input
+                            value={addReference}
+                            onChange={(e) => setAddReference(e.target.value)}
+                            placeholder={
+                              onboardMethod === "Cash"
+                                ? "Receipt number (optional)"
+                                : "Reference / transaction ID"
+                            }
+                            required={onboardMethod !== "Cash"}
+                            className="rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold"
+                            disabled={creating}
+                          />
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-zinc-500">
+                          The workspace stays locked until they pay. The link works for 24 hours and
+                          is emailed to the tenant. WhatsApp is sent once Meta approves the template.
+                        </p>
+                      )}
                     </div>
 
                     {/* Actions */}
@@ -4932,12 +5097,17 @@ function AdminDashboardPage() {
                   </div>
                 </div>
                 <button
-                  onClick={() => setEditTenantModal(null)}
+                  onClick={() => {
+                    setEditTenantModal(null);
+                    setEditNote(null);
+                  }}
                   className="p-2 rounded-lg hover:bg-zinc-100 text-zinc-500 transition-colors cursor-pointer"
                 >
                   <X className="size-4" />
                 </button>
               </div>
+
+              <ModalNoteBanner note={editNote} />
 
               {loadingTenantEdit ? (
                 <div className="flex items-center justify-center py-20 text-zinc-500 gap-2">
@@ -5128,7 +5298,10 @@ function AdminDashboardPage() {
                 <div className="flex gap-2.5 px-6 py-4 border-t border-zinc-150 shrink-0">
                   <button
                     type="button"
-                    onClick={() => setEditTenantModal(null)}
+                    onClick={() => {
+                      setEditTenantModal(null);
+                      setEditNote(null);
+                    }}
                     disabled={savingTenantEdit}
                     className="flex-1 rounded-xl border border-zinc-200 py-2.5 text-xs font-extrabold text-zinc-500 hover:text-zinc-800 hover:bg-zinc-50 transition-all cursor-pointer"
                   >
@@ -5163,6 +5336,20 @@ function AdminDashboardPage() {
                 <AlertCircle className="size-7 text-red-600" />
               </div>
               <h3 className="text-lg font-black text-zinc-950 mb-2">Delete Tenant Data?</h3>
+              <ModalNoteBanner note={deleteNote} />
+              {deleteNote?.tone === "success" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeletingTenant(null);
+                    setDeleteNote(null);
+                  }}
+                  className="w-full rounded-xl bg-zinc-950 py-2.5 text-xs font-extrabold text-white"
+                >
+                  Close
+                </button>
+              ) : (
+                <>
               <p className="text-xs text-zinc-500 leading-relaxed mb-6">
                 Are you sure you want to completely delete the tenant{" "}
                 <span className="font-bold text-zinc-800">"{deletingTenant.clinicName}"</span>? This
@@ -5188,6 +5375,8 @@ function AdminDashboardPage() {
                   Delete
                 </button>
               </div>
+                </>
+              )}
             </motion.div>
           </div>
         )}
@@ -5209,6 +5398,20 @@ function AdminDashboardPage() {
               <h3 className="text-lg font-black text-zinc-950 mb-2">
                 Delete {selectedTenantIds.size} Tenant{selectedTenantIds.size === 1 ? "" : "s"}?
               </h3>
+              <ModalNoteBanner note={bulkDeleteNote} />
+              {bulkDeleteNote?.tone === "success" || bulkDeleteNote?.tone === "warning" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowBulkDeleteConfirm(false);
+                    setBulkDeleteNote(null);
+                  }}
+                  className="w-full rounded-xl bg-zinc-950 py-2.5 text-xs font-extrabold text-white"
+                >
+                  Close
+                </button>
+              ) : (
+                <>
               <p className="text-xs text-zinc-500 leading-relaxed mb-6">
                 Are you sure you want to permanently delete{" "}
                 <span className="font-bold text-zinc-800">
@@ -5220,7 +5423,10 @@ function AdminDashboardPage() {
               <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setShowBulkDeleteConfirm(false)}
+                  onClick={() => {
+                    setShowBulkDeleteConfirm(false);
+                    setBulkDeleteNote(null);
+                  }}
                   disabled={isBulkDeleting}
                   className="flex-1 rounded-xl border border-zinc-200 py-2.5 text-xs font-extrabold text-zinc-500 hover:text-zinc-800 hover:bg-zinc-50 transition-all cursor-pointer"
                 >
@@ -5236,6 +5442,8 @@ function AdminDashboardPage() {
                   Delete All
                 </button>
               </div>
+                </>
+              )}
             </motion.div>
           </div>
         )}
@@ -5511,7 +5719,10 @@ function AdminDashboardPage() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setIsRecordPaymentOpen(false)}
+                  onClick={() => {
+                    setIsRecordPaymentOpen(false);
+                    setPaymentNote(null);
+                  }}
                   className="p-1.5 rounded-lg hover:bg-zinc-100 text-zinc-400 cursor-pointer"
                 >
                   <X className="h-4 w-4" />
@@ -5519,6 +5730,7 @@ function AdminDashboardPage() {
               </div>
 
               <form onSubmit={handleRecordPaymentSubmit} className="overflow-y-auto p-6 space-y-4">
+                <ModalNoteBanner note={paymentNote} />
                 <div className="space-y-1.5">
                   <label className="text-[10px] font-extrabold uppercase text-zinc-400 tracking-wider">
                     Select Clinic / Tenant *
@@ -5669,7 +5881,10 @@ function AdminDashboardPage() {
                 <div className="flex gap-2.5 pt-4">
                   <button
                     type="button"
-                    onClick={() => setIsRecordPaymentOpen(false)}
+                    onClick={() => {
+                    setIsRecordPaymentOpen(false);
+                    setPaymentNote(null);
+                  }}
                     className="flex-1 rounded-xl border border-zinc-200 py-3 text-xs font-extrabold text-zinc-500 hover:text-zinc-800 hover:bg-zinc-50 transition-all cursor-pointer"
                   >
                     Cancel

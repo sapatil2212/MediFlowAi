@@ -226,6 +226,18 @@ function UnlockPage() {
               Go to my dashboard
             </button>
           </div>
+        ) : ctx?.expired ? (
+          <div className="px-6 py-12 text-center">
+            <div className="mx-auto flex size-14 items-center justify-center rounded-full border border-zinc-150 bg-zinc-50">
+              <Lock className="size-6 text-zinc-400" />
+            </div>
+            <h1 className="mt-5 text-base font-bold tracking-tight text-zinc-900">
+              This payment link has expired
+            </h1>
+            <p className="mx-auto mt-2 max-w-sm text-xs leading-relaxed text-zinc-500">
+              Payment links are valid for 24 hours. Ask BookMyTime to send you a new one.
+            </p>
+          </div>
         ) : ctx?.found && ctx.locked ? (
           /* ── Locked — payment required ── */
           <div className="px-6 py-7">

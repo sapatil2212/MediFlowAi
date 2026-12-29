@@ -239,7 +239,12 @@ if (typeof window === "undefined") {
           }
           if (!cprColNames.includes("paymentOrderId")) {
             await conn.query(
-              "ALTER TABLE CustomPlanRequest ADD COLUMN paymentOrderId VARCHAR(255) NULL",
+              "ALTER TABLE CustomPlanRequest ADD COLUMN paymentOrderId VARCHAR(80) NULL",
+            );
+          }
+          if (!cprColNames.includes("paymentLinkExpiresAt")) {
+            await conn.query(
+              "ALTER TABLE CustomPlanRequest ADD COLUMN paymentLinkExpiresAt DATETIME(3) NULL",
             );
           }
           try {
@@ -1561,6 +1566,24 @@ if (typeof window === "undefined") {
         }
 
         try {
+          const orderCols: any[] = await conn.query("SHOW COLUMNS FROM RestaurantOrder");
+          const orderNames = orderCols.map((c: any) => c.Field || c.field || "");
+          if (!orderNames.includes("delayMinutes")) {
+            await conn.query("ALTER TABLE RestaurantOrder ADD COLUMN delayMinutes INT NULL");
+          }
+          if (!orderNames.includes("paymentClaimRef")) {
+            await conn.query(
+              "ALTER TABLE RestaurantOrder ADD COLUMN paymentClaimRef VARCHAR(40) NOT NULL DEFAULT ''",
+            );
+          }
+          if (!orderNames.includes("paymentClaimedAt")) {
+            await conn.query("ALTER TABLE RestaurantOrder ADD COLUMN paymentClaimedAt DATETIME NULL");
+          }
+        } catch (err: any) {
+          console.error("[DB] ❌ Could not extend RestaurantOrder:", err.message);
+        }
+
+        try {
           await conn.query(`
             CREATE TABLE IF NOT EXISTS RestaurantOrderLine (
               id             VARCHAR(64) PRIMARY KEY,
@@ -1719,6 +1742,34 @@ if (typeof window === "undefined") {
           }
         } catch (err: any) {
           console.error("[DB] ❌ Could not extend RestaurantTable for QR orders:", err.message);
+        }
+
+        // Restaurant billing profile, one-time setup marker, and the order
+        // columns for kitchen delays and guest payment claims. Additive only.
+        try {
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantBillProfile (
+              tenantId     VARCHAR(255) PRIMARY KEY,
+              businessName VARCHAR(160) NOT NULL DEFAULT '',
+              address      VARCHAR(500) NOT NULL DEFAULT '',
+              contact      VARCHAR(200) NOT NULL DEFAULT '',
+              taxId        VARCHAR(40) NOT NULL DEFAULT '',
+              terms        VARCHAR(1500) NOT NULL DEFAULT '',
+              logo         MEDIUMTEXT NULL,
+              signature    MEDIUMTEXT NULL,
+              stamp        MEDIUMTEXT NULL,
+              paymentQr    MEDIUMTEXT NULL,
+              updatedAt    TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+          await conn.query(`
+            CREATE TABLE IF NOT EXISTS RestaurantSetupState (
+              tenantId    VARCHAR(255) PRIMARY KEY,
+              completedAt DATETIME NOT NULL
+            ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+          `);
+        } catch (err: any) {
+          console.error("[DB] ❌ Failed to create restaurant billing tables:", err.message);
         }
 
         try {

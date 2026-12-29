@@ -77,6 +77,7 @@ export interface CustomPlanRow {
   reviewedAt: string | null;
   activatedAt: string | null;
   source: string;
+  paymentLinkExpiresAt?: string | Date | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -106,6 +107,15 @@ export function generatePaymentToken(): string {
 /** The tenant-facing unlock/pay URL for a request's payment token. */
 export function buildPaymentLink(token: string): string {
   return `${publicOrigin()}/unlock?ref=${encodeURIComponent(token)}`;
+}
+
+/** Admin onboard links stop working after this long. Older links with no expiry stay open. */
+export const PAYMENT_LINK_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function paymentLinkExpired(expiresAt: string | Date | null | undefined): boolean {
+  if (!expiresAt) return false;
+  const at = new Date(expiresAt).getTime();
+  return Number.isFinite(at) && at <= Date.now();
 }
 
 /**
