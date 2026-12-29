@@ -14,29 +14,31 @@ export function Nav() {
   const [scrolled, setScrolled] = useState(false);
   const [open, setOpen] = useState(false);
   const path = useRouterState({ select: (s) => s.location.pathname });
+  const onHome = path === "/";
 
   useEffect(() => {
-    const onScroll = () => setScrolled(window.scrollY > 20);
-    window.addEventListener("scroll", onScroll);
+    const onScroll = () => setScrolled(window.scrollY > 12);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
   }, []);
 
   useEffect(() => setOpen(false), [path]);
 
+  const solid = scrolled || open;
+
   return (
-    <div
-      className={`sticky top-0 z-50 transition-all duration-300 ${scrolled ? "px-4 pt-3 pb-1" : ""}`}
-    >
+    <div className={`z-50 ${onHome ? "fixed inset-x-0 top-0" : "sticky top-0"}`}>
       <nav
-        className={`transition-all duration-300 ${
-          scrolled
-            ? "mx-auto max-w-6xl rounded-2xl border border-zinc-200/70 bg-white/90 shadow-lg shadow-zinc-900/10 backdrop-blur-xl"
-            : "border-b border-zinc-950/5 bg-transparent"
+        className={`transition-colors duration-300 ${
+          solid
+            ? "border-b border-zinc-200/80 bg-white shadow-sm"
+            : onHome
+              ? "border-transparent bg-transparent"
+              : "border-b border-zinc-950/5 bg-transparent"
         }`}
       >
-        <div
-          className={`mx-auto flex items-center justify-between px-6 transition-all duration-300 ${scrolled ? "h-16 max-w-full" : "h-20 max-w-7xl"}`}
-        >
+        <div className="mx-auto flex h-20 max-w-7xl items-center justify-between px-6">
           {/* Left side: Logo */}
           <div className="flex flex-1 justify-start">
             <Link to="/" className="group flex items-center gap-2">
@@ -91,7 +93,7 @@ export function Nav() {
         </div>
         {open && (
           <div
-            className={`border-t border-zinc-950/5 bg-white px-6 py-4 md:hidden ${scrolled ? "rounded-b-2xl" : ""}`}
+            className="border-t border-zinc-950/5 bg-white px-6 py-4 md:hidden"
           >
             <div className="flex flex-col gap-1">
               {links.map((l) => (
