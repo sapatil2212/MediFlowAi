@@ -48,7 +48,10 @@ const steps = [
 
 export function HowItWorks() {
   return (
-    <section id="how-it-works" className="relative py-16 sm:py-20 lg:py-24 bg-white overflow-hidden">
+    <section
+      id="how-it-works"
+      className="relative py-16 sm:py-20 lg:py-24 bg-white overflow-hidden"
+    >
       {/* Subtle background grid */}
       <div className="pointer-events-none absolute inset-0 bg-grid bg-radial-fade opacity-30" />
 
@@ -68,7 +71,7 @@ export function HowItWorks() {
           <h2 className="text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-zinc-900 leading-[1.25]">
             From Setup to <span className="text-gradient-brand">First Booking</span> in Minutes
           </h2>
-          <p className="mt-3 text-xs sm:text-sm text-zinc-600 leading-relaxed max-w-xl mx-auto">
+          <p className="mt-3 text-sm text-zinc-600 leading-relaxed max-w-xl mx-auto">
             Six simple steps to automate your bookings and start growing your business.
           </p>
         </div>
@@ -103,8 +106,8 @@ export function HowItWorks() {
                 </div>
 
                 {/* Content */}
-                <h3 className="text-sm font-bold text-zinc-900 mb-1.5">{step.title}</h3>
-                <p className="text-xs text-zinc-500 leading-relaxed">{step.description}</p>
+                <h3 className="text-base font-bold text-zinc-900 mb-1.5">{step.title}</h3>
+                <p className="text-sm text-zinc-600 leading-relaxed">{step.description}</p>
 
                 {/* Connecting arrow for non-last items in each row */}
                 {i < steps.length - 1 && (

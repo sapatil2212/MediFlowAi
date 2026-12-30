@@ -174,7 +174,7 @@ export function PageHeader({
         </h1>
         {subtitle && (
           <p
-            className={`mx-auto mt-3 max-w-2xl text-xs sm:text-sm leading-relaxed ${dark ? "text-zinc-400" : "text-zinc-600"}`}
+            className={`mx-auto mt-3 max-w-2xl text-sm leading-relaxed ${dark ? "text-zinc-400" : "text-zinc-600"}`}
           >
             {subtitle}
           </p>
@@ -318,7 +318,7 @@ export function Hero() {
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ delay: 0.1 }}
-              className="text-xs sm:text-sm text-[#64748B] leading-relaxed max-w-[500px] mb-6 font-normal"
+              className="text-sm text-[#64748B] leading-relaxed max-w-[500px] mb-6 font-normal"
             >
               Guests book on your own page. A clinic calls the next token, a salon fills the chair,
               and a restaurant takes the order from the table QR. WhatsApp sends the reminder, the
@@ -333,11 +333,14 @@ export function Hero() {
             >
               <Link
                 to="/signup"
-                className="group inline-flex items-center gap-2 px-5 sm:px-6 py-2.5 rounded-lg text-xs sm:text-sm font-semibold text-white transition-all hover:-translate-y-[1px] shadow-sm"
+                className="group relative inline-flex h-10 items-center justify-center gap-1.5 overflow-hidden rounded-lg px-4 text-sm font-semibold text-white whitespace-nowrap shadow-sm transition-transform hover:scale-[1.02]"
                 style={{ background: "linear-gradient(135deg, #0059C6, #0D83FF)" }}
               >
-                Get Started Free{" "}
-                <ArrowRight className="size-3.5 sm:size-4 transition-transform group-hover:translate-x-1" />
+                <span className="relative z-10 flex items-center gap-1.5">
+                  Get Started Free
+                  <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
+                </span>
+                <span className="absolute inset-0 -translate-x-full bg-gradient-to-r from-transparent via-white/20 to-transparent transition-transform duration-700 group-hover:translate-x-full" />
               </Link>
             </motion.div>
           </div>
@@ -432,7 +435,7 @@ export function Stats() {
               <p className="text-2xl sm:text-3xl lg:text-4xl font-extrabold tracking-tight text-gradient-brand whitespace-nowrap">
                 {s.title}
               </p>
-              <p className="mt-1.5 text-xs sm:text-sm font-semibold text-zinc-700">{s.label}</p>
+              <p className="mt-1.5 text-sm font-semibold text-zinc-700">{s.label}</p>
             </motion.div>
           ))}
         </div>
@@ -511,7 +514,7 @@ export function BenefitsSection() {
                   whileInView={{ opacity: 1, x: 0 }}
                   viewport={{ once: true }}
                   transition={{ delay: i * 0.05 }}
-                  className="flex items-start gap-2.5 text-xs sm:text-sm text-zinc-700"
+                  className="flex items-start gap-2.5 text-sm text-zinc-700"
                 >
                   <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full bg-red-100 text-red-500 text-[10px] font-bold">
                     ✕
@@ -553,7 +556,7 @@ export function BenefitsSection() {
                   whileInView={{ opacity: 1, x: 0 }}
                   viewport={{ once: true }}
                   transition={{ delay: i * 0.05 }}
-                  className="flex items-start gap-2.5 text-xs sm:text-sm text-zinc-800"
+                  className="flex items-start gap-2.5 text-sm text-zinc-800"
                 >
                   <span
                     className="mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full text-white"
@@ -653,7 +656,7 @@ export function QRShowcase() {
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: true }}
               transition={{ delay: 0.1 }}
-              className="text-xs sm:text-sm leading-relaxed mb-6 max-w-lg"
+              className="text-sm leading-relaxed mb-6 max-w-lg"
               style={{ color: "rgba(167,211,255,0.75)" }}
             >
               One QR code. Infinite bookings. Print it, share it, pin it — and let customers
@@ -681,7 +684,7 @@ export function QRShowcase() {
                     >
                       <Icon className="size-3 sm:size-3.5" style={{ color: "#A7D3FF" }} />
                     </div>
-                    <span className="text-xs sm:text-sm text-white/90">{p.text}</span>
+                    <span className="text-sm text-white/90">{p.text}</span>
                   </motion.li>
                 );
               })}
@@ -693,7 +696,7 @@ export function QRShowcase() {
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: true }}
               transition={{ delay: 0.45 }}
-              className="inline-flex items-center gap-2 rounded-xl px-5 sm:px-6 py-2.5 sm:py-3 text-xs sm:text-sm font-semibold transition-all hover:-translate-y-[1px] shadow-sm"
+              className="group relative inline-flex h-10 items-center justify-center gap-1.5 overflow-hidden rounded-lg px-4 text-sm font-semibold text-white transition-transform hover:scale-[1.02]"
               style={{
                 background: "linear-gradient(135deg, #0059C6, #0D83FF)",
                 color: "#ffffff",
@@ -1074,7 +1077,7 @@ export function WhatsAppSection() {
               whileInView={{ opacity: 1, y: 0 }}
               viewport={{ once: true }}
               transition={{ delay: 0.1 }}
-              className="text-xs sm:text-sm text-zinc-600 leading-relaxed mb-5 max-w-xl"
+              className="text-sm text-zinc-600 leading-relaxed mb-5 max-w-xl"
             >
               BookMyTime sends automated WhatsApp messages at every stage — so you never follow up
               manually again.
@@ -1190,7 +1193,7 @@ export function BeforeAfter() {
                   whileInView={{ opacity: 1, x: 0 }}
                   viewport={{ once: true }}
                   transition={{ delay: 0.15 + i * 0.07 }}
-                  className="flex items-start gap-3 text-xs sm:text-sm text-zinc-600 font-medium"
+                  className="flex items-start gap-3 text-sm text-zinc-600 font-medium"
                 >
                   <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-400 text-[10px] font-black mt-0.5">
                     ✕
@@ -1233,7 +1236,7 @@ export function BeforeAfter() {
                   whileInView={{ opacity: 1, x: 0 }}
                   viewport={{ once: true }}
                   transition={{ delay: 0.2 + i * 0.07 }}
-                  className="flex items-start gap-3 text-xs sm:text-sm text-zinc-800 font-semibold"
+                  className="flex items-start gap-3 text-sm text-zinc-800 font-semibold"
                 >
                   <span
                     className="flex size-5 shrink-0 items-center justify-center rounded-full text-white text-[10px] shadow-sm mt-0.5"
@@ -1258,7 +1261,7 @@ export function BeforeAfter() {
         >
           <a
             href="/signup"
-            className="group relative inline-flex items-center gap-2.5 rounded-full px-6 sm:px-7 py-3 text-xs sm:text-sm font-semibold text-white overflow-hidden transition-transform hover:-translate-y-0.5 shadow-[0_4px_16px_rgba(0,89,198,0.25)]"
+            className="group relative inline-flex h-10 items-center justify-center gap-1.5 overflow-hidden rounded-lg px-4 text-sm font-semibold text-white transition-transform hover:scale-[1.02]"
             style={{ background: "linear-gradient(135deg, #0059C6, #0D83FF)" }}
           >
             <div className="absolute inset-0 bg-white/20 translate-y-full group-hover:translate-y-0 transition-transform duration-300 ease-out" />
@@ -1296,7 +1299,7 @@ export function AIFlowSection() {
             From scan to checkout:{" "}
             <span className="text-gradient-brand">Automated booking lifecycle</span>
           </h2>
-          <p className="mt-3 text-xs sm:text-sm text-zinc-600 leading-relaxed max-w-xl mx-auto">
+          <p className="mt-3 text-sm text-zinc-600 leading-relaxed max-w-xl mx-auto">
             The complete customer journey — automated, personalized, and synced across all your
             devices.
           </p>
@@ -1331,7 +1334,7 @@ export function AIFlowSection() {
                 </div>
 
                 {/* Content */}
-                <h3 className="text-xs sm:text-sm font-bold text-[#0F172A] leading-snug mb-1.5 transition-colors group-hover:text-[#0059C6]">
+                <h3 className="text-sm font-bold text-[#0F172A] leading-snug mb-1.5 transition-colors group-hover:text-[#0059C6]">
                   {s.label}
                 </h3>
                 <p className="text-[11px] text-[#64748B] leading-relaxed font-medium">{s.sub}</p>
@@ -1368,7 +1371,7 @@ export function AnalyticsSection() {
             <h2 className="mt-3 text-balance text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-zinc-900 leading-[1.25]">
               Every metric that matters, in <span className="text-gradient-brand">real time</span>
             </h2>
-            <p className="mt-3 text-xs sm:text-sm text-zinc-600 leading-relaxed max-w-lg">
+            <p className="mt-3 text-sm text-zinc-600 leading-relaxed max-w-lg">
               No more end-of-month spreadsheets. Watch revenue, occupancy, doctor productivity and
               patient satisfaction update live across every location.
             </p>
@@ -1379,7 +1382,7 @@ export function AnalyticsSection() {
                 "Insurance reimbursement aging & denial reasons",
                 "Patient lifetime value & retention cohorts",
               ].map((f) => (
-                <li key={f} className="flex items-center gap-2.5 text-xs sm:text-sm text-zinc-700">
+                <li key={f} className="flex items-center gap-2.5 text-sm text-zinc-700">
                   <div className="flex size-4.5 items-center justify-center rounded-full bg-brand/10 shrink-0">
                     <Check className="size-3 text-brand" />
                   </div>
@@ -1522,7 +1525,7 @@ export function SpecialtiesSection() {
           <h2 className="text-balance text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-zinc-900 leading-[1.25]">
             Built for <span className="text-gradient-brand">every industry</span>
           </h2>
-          <p className="mt-3 text-xs sm:text-sm text-zinc-600 leading-relaxed max-w-xl mx-auto">
+          <p className="mt-3 text-sm text-zinc-600 leading-relaxed max-w-xl mx-auto">
             Customized tenant portals, specialized booking flows, and templates that match how your
             specific business operates.
           </p>
@@ -1539,7 +1542,7 @@ export function SpecialtiesSection() {
                 >
                   <s.icon className="size-3.5 sm:size-4" />
                 </div>
-                <span className="whitespace-nowrap text-xs sm:text-sm font-semibold">{s.label}</span>
+                <span className="whitespace-nowrap text-sm font-semibold">{s.label}</span>
               </div>
             ))}
           </div>
@@ -1955,7 +1958,7 @@ export function Pricing() {
           <h2 className="mt-3 text-balance text-3xl font-bold tracking-tight text-zinc-900 sm:text-4xl md:text-5xl">
             Predictable as your <span className="text-gradient-brand">business grows</span>
           </h2>
-          <p className="mx-auto mt-3 max-w-xl text-xs sm:text-sm text-zinc-600">
+          <p className="mx-auto mt-3 max-w-xl text-sm text-zinc-600">
             No surprise overages. 7-day free trial on all plans. Switch or cancel anytime with one
             click.
           </p>
@@ -2257,7 +2260,7 @@ export function FAQ() {
                 onClick={() => setOpen(open === i ? null : i)}
                 className="flex w-full items-center justify-between gap-4 p-4 sm:p-5 text-left"
               >
-                <span className="text-xs sm:text-sm font-semibold text-zinc-900">{it.q}</span>
+                <span className="text-sm font-semibold text-zinc-900">{it.q}</span>
                 <span
                   className={`flex size-6 shrink-0 items-center justify-center rounded-full bg-white ring-1 ring-zinc-950/5 transition-transform ${
                     open === i ? "rotate-45" : ""
@@ -2272,7 +2275,7 @@ export function FAQ() {
                 transition={{ duration: 0.25 }}
                 className="overflow-hidden"
               >
-                <p className="px-4 pb-4 sm:px-5 sm:pb-5 text-xs sm:text-sm leading-relaxed text-zinc-600">{it.a}</p>
+                <p className="px-4 pb-4 sm:px-5 sm:pb-5 text-sm leading-relaxed text-zinc-600">{it.a}</p>
               </motion.div>
             </div>
           ))}
@@ -2295,25 +2298,26 @@ export function CTA() {
           initial={{ opacity: 0, y: 20 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: true }}
-          className="text-balance text-2xl sm:text-3xl lg:text-4xl font-bold tracking-tight text-white leading-[1.25]"
+          className="text-balance text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-white leading-[1.25]"
         >
           Ready to Simplify Your <span className="text-gradient-brand">Booking Process?</span>
         </motion.h2>
-        <p className="mt-4 text-xs sm:text-sm text-zinc-300 max-w-xl mx-auto leading-relaxed">
+        <p className="mt-4 text-sm text-zinc-300 max-w-xl mx-auto leading-relaxed">
           Automate scheduling, reduce no-shows, and deliver a seamless booking experience with
           BookMyTime. Let AI handle the bookings while you focus on growing your business.
         </p>
         <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
           <Link
             to="/signup"
-            className="w-full sm:w-auto group relative overflow-hidden rounded-xl bg-gradient-to-br from-brand to-brand-light px-6 py-3 text-xs sm:text-sm font-semibold text-white ring-1 ring-brand/40 shadow-lg shadow-brand/20 transition-transform hover:scale-105"
+            className="group relative inline-flex h-10 w-full items-center justify-center gap-1.5 overflow-hidden rounded-lg px-4 text-sm font-semibold text-white shadow-sm transition-transform hover:scale-[1.02] sm:w-auto whitespace-nowrap"
+            style={{ background: "linear-gradient(135deg, #0059C6, #0D83FF)" }}
           >
-            <span className="absolute inset-0 -translate-x-full bg-gradient-to-r from-transparent via-white/30 to-transparent transition-transform duration-700 group-hover:translate-x-full" />
-            Start your 7-day free trial
+            <span className="relative z-10">Start your 7-day free trial</span>
+            <span className="absolute inset-0 -translate-x-full bg-gradient-to-r from-transparent via-white/20 to-transparent transition-transform duration-700 group-hover:translate-x-full" />
           </Link>
           <Link
             to="/contact"
-            className="w-full sm:w-auto rounded-xl border border-white/15 bg-white/5 px-6 py-3 text-xs sm:text-sm font-semibold backdrop-blur transition-colors hover:bg-white/10"
+            className="inline-flex h-10 w-full items-center justify-center rounded-lg border border-white/15 bg-white/5 px-4 text-sm font-semibold backdrop-blur transition-colors hover:bg-white/10 sm:w-auto whitespace-nowrap"
           >
             Talk to sales
           </Link>
@@ -2353,7 +2357,7 @@ export function IntegrationsGrid() {
           <h2 className="mt-3 text-balance text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-zinc-900 leading-[1.25]">
             40+ <span className="text-gradient-brand">integrations</span>, zero rip & replace
           </h2>
-          <p className="mt-3 text-xs sm:text-sm text-zinc-600 max-w-xl mx-auto leading-relaxed">
+          <p className="mt-3 text-sm text-zinc-600 max-w-xl mx-auto leading-relaxed">
             FHIR R4, HL7 v2, REST and webhooks. Connect what you have. Replace only when you're
             ready.
           </p>
@@ -2439,7 +2443,7 @@ export function SolutionsGrid() {
                   <s.icon className="size-5" />
                 </div>
                 <h3 className="text-sm sm:text-base font-bold text-zinc-900">{s.title}</h3>
-                <p className="mt-2 text-xs sm:text-sm leading-relaxed text-zinc-600">{s.copy}</p>
+                <p className="mt-2 text-sm leading-relaxed text-zinc-600">{s.copy}</p>
                 <ul className="mt-3.5 space-y-1.5 border-t border-zinc-950/5 pt-3">
                   {s.bullets.map((b) => (
                     <li key={b} className="flex items-center gap-2 text-xs text-zinc-600">
@@ -2517,7 +2521,7 @@ export function BuiltForSection() {
           <h2 className="mt-3 text-balance text-2xl sm:text-3xl lg:text-[34px] font-bold tracking-tight text-white leading-[1.25]">
             Modern Businesses of Every Kind
           </h2>
-          <p className="mx-auto mt-3 max-w-xl text-xs sm:text-sm text-zinc-400 leading-relaxed">
+          <p className="mx-auto mt-3 max-w-xl text-sm text-zinc-400 leading-relaxed">
             BookMyTime adapts to your workflow and helps you deliver a better customer experience.
           </p>
         </div>
