@@ -35,7 +35,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
   claimDinePaymentServerFn,
@@ -155,8 +155,12 @@ export function GuestDine({ token }: { token: string }) {
   const [requestNote, setRequestNote] = useState("");
   const [game, setGame] = useState<"match" | "rush" | null>(null);
 
+  const scanned = useRef(false);
   const load = useCallback(async () => {
-    const res = await getDinePageServerFn({ data: { token } });
+    // The first load after opening the QR seats the guest; refreshes do not.
+    const scan = !scanned.current;
+    scanned.current = true;
+    const res = await getDinePageServerFn({ data: { token, scan } });
     if (!res.ok) {
       setError(res.error);
       return;

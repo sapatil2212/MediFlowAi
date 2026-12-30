@@ -461,18 +461,27 @@ async function serverForTable(table: TableRow): Promise<string | null> {
 }
 
 export const getDinePageServerFn = createServerFn({ method: "GET" })
-  .validator((data: { token?: string }) => ({ token: String(data?.token ?? "") }))
+  .validator((data: { token?: string; scan?: boolean }) => ({
+    token: String(data?.token ?? ""),
+    scan: data?.scan === true,
+  }))
   .handler(async ({ data }) => {
     try {
       const table = await tableByToken(data.token);
       if (!table || table.state !== "active") {
         return { ok: false as const, error: "This table code is not active" };
       }
-      if (table.floorStatus === "available" || table.floorStatus === "reserved") {
-        await execute(
-          "UPDATE RestaurantTable SET floorStatus = 'occupied' WHERE tenantId = ? AND id = ? AND floorStatus IN ('available', 'reserved')",
-          [table.tenantId, table.id],
-        );
+      // Only opening the page from the QR counts as a guest sitting down. The
+      // page's own refreshes must not take back a table a bill just freed.
+      if (data.scan) {
+        if (table.floorStatus === "available" || table.floorStatus === "reserved") {
+          await execute(
+            "UPDATE RestaurantTable SET floorStatus = 'occupied' WHERE tenantId = ? AND id = ? AND floorStatus IN ('available', 'reserved')",
+            [table.tenantId, table.id],
+          );
+        }
+        const { seatCalledGuestAtTable } = await import("./restaurant-wait.impl");
+        await seatCalledGuestAtTable(table.tenantId, table.id);
       }
       return await dinePayload(table);
     } catch (err) {
@@ -1286,6 +1295,9 @@ export const placeDineOrderServerFn = createServerFn({ method: "POST" })
       if (phoneText && !phone) return { ok: false as const, error: "Enter a valid mobile number" };
       if (settings.requirePhone && !phone)
         return { ok: false as const, error: "A mobile number is required" };
+      // Ordering from the table also means the called guest has sat down.
+      const { seatCalledGuestAtTable } = await import("./restaurant-wait.impl");
+      await seatCalledGuestAtTable(table.tenantId, table.id);
       const added = await appendDineItems(
         table,
         lines,
@@ -2028,13 +2040,15 @@ async function issueTableBill(table: TableRow, kind: BillKind, includeOrderId = 
     [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES],
   );
   const tableFreed = asNumber(still?.total) === 0;
+  const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
+  // The bill is out, so the guest from the line is done. This runs before the
+  // next guest is called, so that guest is not completed by mistake.
+  await completeTableGuests(table.tenantId, table.id);
   if (tableFreed) {
     await execute(
       "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
       [table.tenantId, table.id],
     );
-    const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
-    await completeTableGuests(table.tenantId, table.id);
     await seatNextGuest(table.tenantId);
   }
   const sent = await sendTableBill(table, bill);
@@ -2738,16 +2752,18 @@ async function settleTableIfPaid(tenantId: string, orderId: string): Promise<voi
           [tenantId, String(row.id), from],
         );
       }
-      if (cooking > 0) return null;
+      // Paid in full: the line guest is done even if a dish is still cooking.
+      if (cooking > 0) return { tableId, tableName: String(table.name || "A table"), freed: false };
       await conn.query(
         "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
         [tenantId, tableId],
       );
-      return { tableId, tableName: String(table.name || "A table") };
+      return { tableId, tableName: String(table.name || "A table"), freed: true };
     });
     if (!result) return;
     const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
     await completeTableGuests(tenantId, result.tableId);
+    if (!result.freed) return;
     const called = await seatNextGuest(tenantId);
     await notice(
       tenantId,

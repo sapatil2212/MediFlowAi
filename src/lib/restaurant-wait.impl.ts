@@ -678,6 +678,24 @@ export class WaitActionError extends Error {}
 
 const TICKET_STATUSES = ["waiting", "called", "seated", "skipped", "completed"] as const;
 
+/** The called guest scanned their table's QR, so they are seated. */
+export async function seatCalledGuestAtTable(tenantId: string, tableId: string): Promise<number> {
+  if (!tableId) return 0;
+  try {
+    await ensureSchema();
+    const result = await execute(
+      `UPDATE RestaurantWaitTicket SET status = 'seated'
+        WHERE ${cmp("tenantId")} AND ${cmp("assignedTableId")}
+          AND day = CURDATE() AND status = 'called'`,
+      [tenantId, tableId],
+    );
+    return Number(result?.affectedRows) || 0;
+  } catch (err) {
+    console.error("[Wait] guest was not marked seated", (err as Error).message);
+    return 0;
+  }
+}
+
 /**
  * The bill for a table was generated, so the guest from the line who was at
  * that table is done. Run this before calling the next guest, or the guest
