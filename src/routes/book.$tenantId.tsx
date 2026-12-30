@@ -2337,8 +2337,9 @@ export function RestaurantBookingForm({
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-zinc-50 px-3 sm:px-4 py-6 sm:py-8">
-      <div className="w-full max-w-lg rounded-2xl sm:rounded-[1.75rem] border border-zinc-200/60 bg-white p-4 sm:p-6 md:p-8">
+    <div className="min-h-screen bg-zinc-50 px-3 py-6 sm:px-4 sm:py-8">
+      <div className="mx-auto grid w-full max-w-6xl items-start gap-4 lg:grid-cols-2">
+        <div className="rounded-2xl border border-zinc-200/60 bg-white p-4 sm:rounded-[1.75rem] sm:p-6 md:p-8">
         <div className="text-center space-y-2">
           <div>
             <h1 className="text-base sm:text-lg font-bold text-zinc-900">Book a Table</h1>
@@ -2739,9 +2740,24 @@ export function RestaurantBookingForm({
             Book Table
           </button>
         </form>
-
-        {/* Req 6.9-6.11 — the read-only guest menu; omitted when no available item. */}
-        <PublicRestaurantMenu categories={menuCategories} />
+      </div>
+      <aside className="space-y-4">
+        <section className="rounded-2xl border border-zinc-200/60 bg-white p-5">
+          <h2 className="text-sm font-bold text-zinc-900">Contact</h2>
+          <p className="mt-2 text-sm font-semibold text-zinc-800">{venueName}</p>
+          {selectedBranch?.address ? (
+            <p className="mt-1 text-xs text-zinc-500">{selectedBranch.address}</p>
+          ) : null}
+          {selectedBranch?.city ? <p className="text-xs text-zinc-500">{selectedBranch.city}</p> : null}
+          <p className="mt-2 text-xs text-zinc-500">
+            Reservation updates are sent on WhatsApp. Reply STOP to opt out.
+          </p>
+        </section>
+        <section className="rounded-2xl border border-zinc-200/60 bg-white p-5">
+          <h2 className="mb-3 text-sm font-bold text-zinc-900">Menu</h2>
+          <PublicRestaurantMenu categories={menuCategories} />
+        </section>
+      </aside>
       </div>
     </div>
   );

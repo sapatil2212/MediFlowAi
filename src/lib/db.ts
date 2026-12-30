@@ -60,8 +60,13 @@ if (typeof window === "undefined") {
     globalForPool.dbPool = pool;
   }
 
+  let lastPoolErrorLog = 0;
   pool.on("error", (err: any) => {
-    console.error("[DB Pool] Error:", err.message);
+    const now = Date.now();
+    if (now - lastPoolErrorLog < 15000) return;
+    lastPoolErrorLog = now;
+    const cause = err?.cause?.code || err?.code || "";
+    console.error("[DB Pool] Error:", err.message, cause ? `(${cause})` : "");
   });
 
   // Non-blocking connectivity check

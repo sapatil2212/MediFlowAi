@@ -170,11 +170,12 @@ import AccountDangerZone from "../../components/settings/AccountDangerZone";
 import { DoctorVideoConsultPanel } from "../../components/video/DoctorVideoConsultPanel";
 import { DoctorDirectoryPanel } from "../../components/medical/DoctorDirectoryPanel";
 import {
+  AfterSaveQueuePrompt,
   ConsultQueueActions,
   LiveQueuePanel,
   QueueConsultStrip,
 } from "../../components/medical/LiveQueuePanel";
-import { callNextQueueFn, getQueueRoomFn, setQueueStatusFn } from "@/lib/live-queue.functions";
+import { getQueueRoomFn, setQueueStatusFn } from "@/lib/live-queue.functions";
 import { OverviewAnalytics } from "../../components/medical/OverviewAnalytics";
 import { resolveFeatureAccess, type FeatureId } from "@/lib/feature-access";
 import { canPerform, roleLabel } from "@/lib/staff-permissions";
@@ -4655,11 +4656,14 @@ function MedicalDashboardPage() {
   };
 
   // The consultation stays open after "Save & Record EHR" so the doctor can
-  // download or email the prescription. A second save of the same visit asks
-  // first, because it records the consultation again.
+  // download or email the prescription, unless they choose to call another
+  // patient. That choice calls the token and opens that patient's prescription.
+  // A second save of the same visit asks first, because it records the
+  // consultation again.
   const savedConsultationRef = useRef<{ aptId: string; followUpDate: string } | null>(null);
   const [savedConsultationAptId, setSavedConsultationAptId] = useState<string | null>(null);
   const [confirmResaveOpen, setConfirmResaveOpen] = useState(false);
+  const [afterSaveQueueOpen, setAfterSaveQueueOpen] = useState(false);
   const requestSaveConsultation = () => {
     const aptId = selectedAptForConsultation?.id;
     if (aptId && savedConsultationRef.current?.aptId === aptId) {
@@ -4735,20 +4739,19 @@ function MedicalDashboardPage() {
         },
       });
 
-      // 2. Save Prescription (if medications added)
-      if (prescriptionMedications.length > 0) {
-        await savePrescriptionServerFn({
-          data: {
-            patientId: targetId,
-            medications: prescriptionMedications,
-            notes: consultationAdvice,
-            // Everything else the PDF prints, so a past prescription re-exports in full.
-            details: buildRxDetails(),
-            // The visit: the patient is sent this prescription as a PDF on WhatsApp.
-            appointmentId: selectedAptForConsultation?.id || null,
-          },
-        });
-      }
+      // 2. Save the prescription even when no medicine was added, so the visit
+      // PDF (advice, diagnosis, vitals) is what WhatsApp attaches.
+      await savePrescriptionServerFn({
+        data: {
+          patientId: targetId,
+          medications: prescriptionMedications,
+          notes: consultationAdvice,
+          // Everything else the PDF prints, so a past prescription re-exports in full.
+          details: buildRxDetails(),
+          // The visit: the patient is sent this prescription as a PDF on WhatsApp.
+          appointmentId: selectedAptForConsultation?.id || null,
+        },
+      });
 
       // 3. Mark appointment as completed. Close this visit on the live queue
       // first, while it is still the open visit, so the next patient can be called.
@@ -4787,6 +4790,7 @@ function MedicalDashboardPage() {
             whatsapp: selectedAptForConsultation.whatsapp || undefined,
             appointmentType: selectedAptForConsultation.appointmentType || undefined,
             patientId: targetId,
+            sendVisitThanks: true,
           },
         });
       }
@@ -4862,25 +4866,9 @@ function MedicalDashboardPage() {
         );
       }
 
+      // Ask before calling anyone. Skip leaves this prescription open.
       if (selectedAptForConsultation?.doctorId && isTabAllowed("liveQueue")) {
-        try {
-          const called = await callNextQueueFn({
-            data: {
-              doctorId: selectedAptForConsultation.doctorId,
-              locationId: selectedAptForConsultation.locationId || null,
-              completeCurrent: false,
-              notify: true,
-            },
-          });
-          if (called?.called) {
-            showToast("success", `Called token ${called.called.token}.`);
-          }
-        } catch (queueErr: any) {
-          const queueMessage = String(queueErr?.message || "");
-          if (queueMessage && !/nobody is waiting/i.test(queueMessage)) {
-            showToast("error", queueMessage);
-          }
-        }
+        setAfterSaveQueueOpen(true);
       }
 
       // Stay on this prescription: the form keeps its values so the PDF can be
@@ -7366,6 +7354,32 @@ function MedicalDashboardPage() {
                                   setConfirmResaveOpen(false);
                                   await handleSaveConsultationAndPrescription();
                                 }}
+                              />
+                              <AfterSaveQueuePrompt
+                                open={afterSaveQueueOpen}
+                                doctorId={selectedAptForConsultation.doctorId}
+                                locationId={selectedAptForConsultation.locationId}
+                                onSkip={() => setAfterSaveQueueOpen(false)}
+                                onOpenVisit={(apt) => {
+                                  setAfterSaveQueueOpen(false);
+                                  const sameDoctor =
+                                    apt.doctorId &&
+                                    apt.doctorId === selectedAptForConsultation.doctorId;
+                                  startConsultation({
+                                    ...apt,
+                                    locationId: selectedAptForConsultation.locationId || null,
+                                    doctorName: sameDoctor
+                                      ? selectedAptForConsultation.doctorName
+                                      : undefined,
+                                    departmentName: sameDoctor
+                                      ? selectedAptForConsultation.departmentName
+                                      : undefined,
+                                    doctorQualifications: sameDoctor
+                                      ? selectedAptForConsultation.doctorQualifications
+                                      : undefined,
+                                  });
+                                }}
+                                onNotice={(tone, text) => showToast(tone, text)}
                               />
                             </div>
                           </div>

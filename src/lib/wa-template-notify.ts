@@ -274,6 +274,7 @@ async function urlButtonSuffix(
   let value = field ? await resolveField(field, ctx) : null;
   if (!value && /\/consult\//i.test(url)) value = extractJoinToken(ctx.joinLink);
   if (!value && /\/queue\/my\//i.test(url)) value = await resolveField("queueKey", ctx);
+  if (!value && /\/review\//i.test(url)) value = await resolveField("reviewToken", ctx);
   if (!value) return null;
   const staticPrefix = url.split(/\{\{/)[0];
   if (staticPrefix && value.startsWith(staticPrefix)) value = value.slice(staticPrefix.length);

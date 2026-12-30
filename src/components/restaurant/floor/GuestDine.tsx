@@ -41,9 +41,11 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import {
   claimDinePaymentServerFn,
   createDineRequestServerFn,
+  generateGuestBillServerFn,
   getDineBillProfileServerFn,
   getDineOrderServerFn,
   getDinePageServerFn,
+  listTableRequestsServerFn,
   placeDineOrderServerFn,
   submitDineFeedbackServerFn,
 } from "../../../lib/restaurant-ops.server";
@@ -148,6 +150,13 @@ export function GuestDine({ token }: { token: string }) {
   const [kitchenNote, setKitchenNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [billAsk, setBillAsk] = useState(false);
+  const [paper, setPaper] = useState<null | {
+    tableName: string;
+    lines: { name: string; quantity: number; lineTotalMinor: number }[];
+    totalMinor: number;
+    orderNo: number;
+  }>(null);
   const [tracked, setTracked] = useState<string[]>([]);
   const [requestNote, setRequestNote] = useState("");
   const [game, setGame] = useState<"match" | "rush" | null>(null);
@@ -367,7 +376,7 @@ export function GuestDine({ token }: { token: string }) {
       label: "Get the bill",
       icon: ReceiptText,
       tone: "border-amber-100 bg-amber-50 text-amber-600",
-      onClick: () => void callStaff("bill"),
+      onClick: () => setBillAsk(true),
     },
     {
       label: "Clean table",
@@ -437,6 +446,61 @@ export function GuestDine({ token }: { token: string }) {
             </motion.p>
           ) : null}
         </AnimatePresence>
+        <RequestWatch token={token} />
+        <BillDesk
+          open={billAsk}
+          paper={paper}
+          currency={menu.currency}
+          onClose={() => {
+            setBillAsk(false);
+            setPaper(null);
+          }}
+          onPrepare={async () => {
+            const res = await generateGuestBillServerFn({ data: { token } });
+            if (!res.ok) {
+              setNotice(res.error);
+              setBillAsk(false);
+              return;
+            }
+            setPaper({
+              tableName: res.tableName,
+              lines: res.lines,
+              totalMinor: res.totalMinor,
+              orderNo: res.orderNo,
+            });
+          }}
+          onSave={async () => {
+            const profile = await getDineBillProfileServerFn({ data: { token } });
+            if (!profile.ok || !paper) {
+              setNotice(!profile.ok ? profile.error : "The bill could not be saved");
+              return;
+            }
+            const order = await getDineOrderServerFn({ data: { token: tracked[0] || "" } });
+            if (order.ok) await downloadBillPdf(profile.profile, order.order, menu.currency);
+            else {
+              const { downloadBillPdf: save } = await import("./bill-pdf");
+              await save(
+                profile.profile,
+                {
+                  orderNo: paper.orderNo,
+                  tableName: paper.tableName,
+                  guestName: "",
+                  lines: paper.lines,
+                  subtotalMinor: paper.totalMinor,
+                  serviceMinor: 0,
+                  taxMinor: 0,
+                  discountMinor: 0,
+                  totalMinor: paper.totalMinor,
+                  paidMinor: 0,
+                },
+                menu.currency,
+              );
+            }
+            setNotice("Your bill is saved, and it was sent on WhatsApp when a number was on the order.");
+            setBillAsk(false);
+            setPaper(null);
+          }}
+        />
 
         {view === "home" ? (
           <div className="mt-5 grid grid-cols-2 gap-3">
@@ -1247,6 +1311,13 @@ export function GuestOrder({ token }: { token: string }) {
   const [data, setData] = useState<PublicOrder | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [billAsk, setBillAsk] = useState(false);
+  const [paper, setPaper] = useState<null | {
+    tableName: string;
+    lines: { name: string; quantity: number; lineTotalMinor: number }[];
+    totalMinor: number;
+    orderNo: number;
+  }>(null);
   const [stars, setStars] = useState(0);
   const [food, setFood] = useState(0);
   const [service, setService] = useState(0);
@@ -1439,7 +1510,11 @@ export function GuestOrder({ token }: { token: string }) {
                   key={type}
                   type="button"
                   className={btn}
-                  onClick={() =>
+                  onClick={() => {
+                    if (type === "bill") {
+                      setBillAsk(true);
+                      return;
+                    }
                     void createDineRequestServerFn({
                       data: { token: data.tableToken, orderToken: token, type, note: requestNote },
                     }).then((res) =>
@@ -1450,8 +1525,8 @@ export function GuestOrder({ token }: { token: string }) {
                             ? "Staff are already on the way."
                             : "Asked.",
                       ),
-                    )
-                  }
+                    );
+                  }}
                 >
                   <Icon className="h-4 w-4 text-brand" />
                   {label}
@@ -1461,6 +1536,58 @@ export function GuestOrder({ token }: { token: string }) {
           </div>
         ) : null}
         {notice ? <p className="mt-3 text-center text-sm font-semibold">{notice}</p> : null}
+        {data.tableToken ? <RequestWatch token={data.tableToken} /> : null}
+        <BillDesk
+          open={billAsk}
+          paper={paper}
+          currency={data.currency}
+          onClose={() => {
+            setBillAsk(false);
+            setPaper(null);
+          }}
+          onPrepare={async () => {
+            if (!data.tableToken) return;
+            const res = await generateGuestBillServerFn({ data: { token: data.tableToken } });
+            if (!res.ok) {
+              setNotice(res.error);
+              setBillAsk(false);
+              return;
+            }
+            setPaper({
+              tableName: res.tableName,
+              lines: res.lines,
+              totalMinor: res.totalMinor,
+              orderNo: res.orderNo,
+            });
+          }}
+          onSave={async () => {
+            if (!data.tableToken || !paper) return;
+            const profile = await getDineBillProfileServerFn({ data: { token: data.tableToken } });
+            if (!profile.ok) {
+              setNotice(profile.error);
+              return;
+            }
+            await downloadBillPdf(
+              profile.profile,
+              {
+                orderNo: paper.orderNo,
+                tableName: paper.tableName,
+                guestName: data.order.guestName,
+                lines: paper.lines,
+                subtotalMinor: paper.totalMinor,
+                serviceMinor: 0,
+                taxMinor: 0,
+                discountMinor: 0,
+                totalMinor: paper.totalMinor,
+                paidMinor: 0,
+              },
+              data.currency,
+            );
+            setNotice("Bill saved. It was also sent on WhatsApp when the order had a number.");
+            setBillAsk(false);
+            setPaper(null);
+          }}
+        />
         {data.feedbackEnabled &&
         (order.status === "served" || order.status === "completed") &&
         !data.rated &&
@@ -1547,6 +1674,127 @@ function StarPick({
           </motion.button>
         ))}
       </span>
+    </div>
+  );
+}
+
+function BillDesk({
+  open,
+  paper,
+  currency,
+  onClose,
+  onPrepare,
+  onSave,
+}: {
+  open: boolean;
+  paper: null | {
+    tableName: string;
+    lines: { name: string; quantity: number; lineTotalMinor: number }[];
+    totalMinor: number;
+    orderNo: number;
+  };
+  currency: string;
+  onClose: () => void;
+  onPrepare: () => Promise<void>;
+  onSave: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  if (!open) return null;
+  return (
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center">
+      <div className="w-full max-w-md rounded-3xl bg-[#fffdf8] p-5 shadow-2xl">
+        <h2 className="text-base font-bold text-zinc-900">
+          {paper ? "Your bill" : "Generate the bill?"}
+        </h2>
+        <p className="mt-1 text-xs text-zinc-500">
+          {paper
+            ? `${paper.tableName} · order #${paper.orderNo}`
+            : "This adds up the open orders on this table. You can save the PDF after you confirm."}
+        </p>
+        {paper ? (
+          <div className="mt-4 space-y-2 border-y border-dashed border-zinc-300 py-3 font-mono text-sm">
+            {paper.lines.map((line, index) => (
+              <div key={`${line.name}-${index}`} className="flex justify-between gap-3">
+                <span>
+                  {line.quantity} × {line.name}
+                </span>
+                <span>{formatMoney(line.lineTotalMinor, currency)}</span>
+              </div>
+            ))}
+            <div className="flex justify-between border-t border-zinc-300 pt-2 font-bold">
+              <span>Total</span>
+              <span>{formatMoney(paper.totalMinor, currency)}</span>
+            </div>
+          </div>
+        ) : null}
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-full border border-zinc-200 px-4 py-2 text-xs font-semibold"
+          >
+            Not now
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              void (paper ? onSave() : onPrepare()).finally(() => setBusy(false));
+            }}
+            className="rounded-full bg-zinc-950 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+          >
+            {paper ? "Confirm and save PDF" : "Yes, generate"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RequestWatch({ token }: { token: string }) {
+  const [popup, setPopup] = useState<string | null>(null);
+  const seen = useMemo(() => new Map<string, string>(), []);
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      const res = await listTableRequestsServerFn({ data: { token } });
+      if (stop || !res.ok) return;
+      for (const row of res.requests) {
+        const previous = seen.get(row.id);
+        if (previous && previous !== row.status) {
+          const label =
+            row.status === "acknowledged"
+              ? "Staff are on the way."
+              : row.status === "resolved"
+                ? "That request is done. You can ask again."
+                : `Request updated: ${row.status}`;
+          setPopup(label);
+        }
+        seen.set(row.id, row.status);
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 5000);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+    };
+  }, [seen, token]);
+  if (!popup) return null;
+  return (
+    <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/40 p-4">
+      <div className="w-full max-w-sm rounded-3xl bg-white p-5 text-center shadow-2xl">
+        <BellRing className="mx-auto h-8 w-8 text-orange-500" />
+        <p className="mt-2 text-sm font-semibold text-zinc-800">{popup}</p>
+        <button
+          type="button"
+          onClick={() => setPopup(null)}
+          className="mt-4 rounded-full bg-zinc-950 px-4 py-2 text-xs font-semibold text-white"
+        >
+          OK
+        </button>
+      </div>
     </div>
   );
 }

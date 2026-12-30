@@ -464,6 +464,12 @@ export const getDinePageServerFn = createServerFn({ method: "GET" })
       if (!table || table.state !== "active") {
         return { ok: false as const, error: "This table code is not active" };
       }
+      if (table.floorStatus === "available" || table.floorStatus === "reserved") {
+        await execute(
+          "UPDATE RestaurantTable SET floorStatus = 'occupied' WHERE tenantId = ? AND id = ? AND floorStatus IN ('available', 'reserved')",
+          [table.tenantId, table.id],
+        );
+      }
       return await dinePayload(table);
     } catch (err) {
       return { ok: false as const, error: schemaHint(err) || "The menu could not be loaded" };
@@ -1487,9 +1493,141 @@ export const createDineRequestServerFn = createServerFn({ method: "POST" })
         for (const phone of settings.staffPhones)
           await sendText(table.tenantId, "staff_request", phone, text);
       }
-      return { ok: true as const, already: false, waiterName };
+      return { ok: true as const, already: false, waiterName, id: requestId };
     } catch (err) {
       return { ok: false as const, error: schemaHint(err) || "The request could not be sent" };
+    }
+  });
+
+export const listTableRequestsServerFn = createServerFn({ method: "GET" })
+  .validator((data: { token?: string }) => ({ token: String(data?.token ?? "") }))
+  .handler(async ({ data }) => {
+    try {
+      const table = await tableByToken(data.token);
+      if (!table) return { ok: false as const, error: "This table code is not active" };
+      const rows = await query<any>(
+        `SELECT id, requestType, status, note
+           FROM RestaurantStaffRequest
+          WHERE tenantId = ? AND tableId = ? AND createdAt >= DATE_SUB(NOW(), INTERVAL 1 DAY)
+          ORDER BY createdAt DESC LIMIT 12`,
+        [table.tenantId, table.id],
+      );
+      return {
+        ok: true as const,
+        requests: rows.map((row) => ({
+          id: String(row.id),
+          type: String(row.requestType),
+          status: String(row.status),
+          note: String(row.note || ""),
+        })),
+      };
+    } catch (err) {
+      return { ok: false as const, error: schemaHint(err) || "Requests could not be loaded" };
+    }
+  });
+
+export const generateGuestBillServerFn = createServerFn({ method: "POST" })
+  .validator((data: { token?: string }) => ({ token: String(data?.token ?? "") }))
+  .handler(async ({ data }) => {
+    try {
+      const table = await tableByToken(data.token);
+      if (!table || table.state !== "active")
+        return { ok: false as const, error: "This table code is not active" };
+      const orders = await query<any>(
+        `SELECT id, orderNo, guestName, guestPhone, status, subtotalMinor, serviceMinor, taxMinor,
+                discountMinor, totalMinor, paidMinor, createdAt
+           FROM RestaurantOrder
+          WHERE tenantId = ? AND tableId = ? AND status NOT IN ('cancelled')
+            AND paymentStatus <> 'paid'
+          ORDER BY createdAt ASC`,
+        [table.tenantId, table.id],
+      );
+      if (!orders.length) return { ok: false as const, error: "There is no open order on this table" };
+      for (const order of orders) {
+        const from = String(order.status) as OrderStatus;
+        if (!canMoveOrder(from, "completed")) continue;
+        await execute(
+          `UPDATE RestaurantOrder SET status = 'completed', completedAt = NOW()
+            WHERE tenantId = ? AND id = ? AND status = ?`,
+          [table.tenantId, order.id, from],
+        );
+      }
+      const still = await queryOne<any>(
+        `SELECT COUNT(*) AS total FROM RestaurantOrder
+          WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+        [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES],
+      );
+      if (asNumber(still?.total) === 0) {
+        await execute(
+          "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
+          [table.tenantId, table.id],
+        );
+        const { seatNextGuest } = await import("./restaurant-wait.impl");
+        await seatNextGuest(table.tenantId);
+      }
+      const lines = await query<any>(
+        `SELECT name, quantity, lineTotalMinor FROM RestaurantOrderLine
+          WHERE orderId IN (${orders.map(() => "?").join(",")})`,
+        orders.map((order) => order.id),
+      );
+      const phone = String(orders.find((order) => order.guestPhone)?.guestPhone || "");
+      const totalMinor = orders.reduce((sum, order) => sum + asNumber(order.totalMinor), 0);
+      if (phone) {
+        try {
+          const settings = await loadSettings(table.tenantId);
+          const profile = await restaurantProfile(table.tenantId);
+          const { billPdfBytes } = await import("../components/restaurant/floor/bill-pdf");
+          const billProfile = await loadBillProfile(table.tenantId);
+          const bytes = await billPdfBytes(
+            billProfile,
+            {
+              orderNo: asNumber(orders[0].orderNo),
+              tableName: table.name,
+              guestName: String(orders[0].guestName || ""),
+              createdAt: orders[0].createdAt,
+              lines: lines.map((line) => ({
+                name: String(line.name),
+                quantity: asNumber(line.quantity),
+                lineTotalMinor: asNumber(line.lineTotalMinor),
+              })),
+              subtotalMinor: orders.reduce((sum, order) => sum + asNumber(order.subtotalMinor), 0),
+              serviceMinor: orders.reduce((sum, order) => sum + asNumber(order.serviceMinor), 0),
+              taxMinor: orders.reduce((sum, order) => sum + asNumber(order.taxMinor), 0),
+              taxLines: [],
+              discountMinor: orders.reduce((sum, order) => sum + asNumber(order.discountMinor), 0),
+              totalMinor,
+              paidMinor: orders.reduce((sum, order) => sum + asNumber(order.paidMinor), 0),
+              paymentClaimRef: undefined,
+            },
+            settings.currency,
+          );
+          await sendDocument(
+            table.tenantId,
+            "order_thanks",
+            phone,
+            bytes,
+            `bill-${table.name}.pdf`,
+            `Your bill from ${profile.name} for ${table.name} is ${formatMoney(totalMinor, settings.currency)}.`,
+          );
+        } catch {
+          /* the guest still gets the PDF on their phone from the page */
+        }
+      }
+      return {
+        ok: true as const,
+        tableName: table.name,
+        guestName: String(orders[0].guestName || ""),
+        phone,
+        lines: lines.map((line) => ({
+          name: String(line.name),
+          quantity: asNumber(line.quantity),
+          lineTotalMinor: asNumber(line.lineTotalMinor),
+        })),
+        totalMinor,
+        orderNo: asNumber(orders[0].orderNo),
+      };
+    } catch (err) {
+      return { ok: false as const, error: schemaHint(err) || "The bill could not be created" };
     }
   });
 
@@ -1884,10 +2022,22 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
             guestPhone: String(row.guestPhone || ""),
             reason: data.reason,
           } satisfies PlacedOrder & { reason: string },
+          tableId: row.tableId ? String(row.tableId) : null,
         };
       });
       const event = guestEventForMove(moved.from, next);
       if (event) await notifyOrder(session.tenantId, moved.order, event, data.reason);
+      if ((next === "completed" || next === "cancelled") && moved.tableId) {
+        const still = await queryOne<any>(
+          `SELECT COUNT(*) AS total FROM RestaurantOrder
+            WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+          [session.tenantId, moved.tableId, ...ACTIVE_ORDER_STATUSES],
+        );
+        if (asNumber(still?.total) === 0) {
+          const { seatNextGuest } = await import("./restaurant-wait.impl");
+          await seatNextGuest(session.tenantId);
+        }
+      }
       return { ok: true as const };
     } catch (err) {
       return fail(err);

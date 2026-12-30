@@ -143,6 +143,8 @@ export const CATEGORY_KINDS: Record<BusinessCategory, readonly AptNotifyKind[]> 
     "completed",
     "reminderDayBefore",
     "reminder2h",
+    "waitJoined",
+    "tableReady",
   ],
   professional: ["booked", "rescheduled", "cancelled", "reminderDayBefore", "reminder2h"],
 };
@@ -436,6 +438,28 @@ export function buildTemplateCatalog(
       samples: [S.name, S.clinic, S.date, S.doctor],
       purpose: "Sends the saved prescription PDF to the patient after the consultation.",
     }),
+    // Replaces clinic_prescription_issued once Meta approves it. Same PDF, plus
+    // the thank-you and one button. The button opens the clinic's review page,
+    // which already holds the Google review link and the social links. The body
+    // names no diagnosis; those details stay inside the attached PDF.
+    entry({
+      name: "clinic_visit_thanks",
+      language: "en_US",
+      appliesTo: ["clinic"],
+      kinds: ["prescriptionIssued"],
+      origin: "catalog_new",
+      supersedes: "clinic_prescription_issued",
+      headerType: "DOCUMENT",
+      bodyText:
+        "Hello {{1}},\n\nThank you for visiting {{2}}. Your consultation with {{3}} on {{4}} is now complete, and your prescription is attached to this message as a PDF.\n\nPlease follow the medicines and advice written in that prescription. The button below opens the clinic page, where you can leave a Google review and find the clinic's social links.\n\nContact the clinic if you have a question about this visit.",
+      fields: ["name", "clinicName", "doctorName", "date"],
+      samples: [S.name, S.clinic, S.doctor, S.date],
+      buttons: [{ type: "URL", text: "Review and social links", url: `${origin}/review/{{1}}` }],
+      extraMappings: { "button.0.1": "reviewToken" },
+      extraSamples: { "button.0.1": `${origin}/review/RxPageDemoToken123456` },
+      purpose:
+        "Thanks the patient after the consultation, attaches the prescription PDF, and links to the clinic page with the Google review and social links.",
+    }),
 
     // ── Salons, spas & beauty ──
     entry({
@@ -701,6 +725,33 @@ export function buildTemplateCatalog(
       purpose: "Sent when a table reservation is cancelled.",
     }),
     entry({
+      name: "restaurant_wait_joined",
+      language: "en_US",
+      appliesTo: ["restaurant"],
+      kinds: ["waitJoined"],
+      origin: "catalog_new",
+      bodyText:
+        "Hello {{1}},\n\nYou have joined the waiting line at {{2}}. Your queue no. is {{3}}.\n\nPlease keep your phone nearby. Use the button below to follow the line. We will message you when a table is ready for you.\n\nThank you for waiting with us.",
+      fields: ["name", "clinicName", "tokenNo"],
+      samples: [S.name, S.restaurant, "4"],
+      buttons: [{ type: "URL", text: "Follow the line", url: `${origin}/wait/my/{{1}}` }],
+      extraMappings: { "button.0.1": "queueKey" },
+      extraSamples: { "button.0.1": `${origin}/wait/my/AbCdEfGh1234567890wxyz` },
+      purpose: "Sends the waiting-line number and the live tracking page after a guest joins.",
+    }),
+    entry({
+      name: "restaurant_table_ready",
+      language: "en_US",
+      appliesTo: ["restaurant"],
+      kinds: ["tableReady"],
+      origin: "catalog_new",
+      bodyText:
+        "Hello {{1}},\n\nA table is now available at {{2}}. Your queue no. is {{3}}. Please come to table {{4}}.\n\nPlease come to the host desk now. If you do not arrive, the next guest in line may be seated instead.\n\nWe look forward to serving you.",
+      fields: ["name", "clinicName", "tokenNo", "tableName"],
+      samples: [S.name, S.restaurant, "4", S.table],
+      purpose: "Tells the next waiting guest that a table has become free.",
+    }),
+    entry({
       name: "restaurant_table_changed",
       language: "en_US",
       appliesTo: ["restaurant"],
@@ -813,10 +864,6 @@ export const EXCLUDED_CANDIDATES: ReadonlyArray<{ name: string; reason: string }
     reason:
       "Restaurant reservations cannot change date or time in the product (only table/status).",
   },
-  {
-    name: "restaurant_table_ready",
-    reason: "There is no waitlist or table-ready status that could trigger it reliably.",
-  },
 ];
 
 /** A (category, kind) → template route derived from the catalog. */
@@ -928,6 +975,8 @@ export const KIND_SWITCH: Record<AptNotifyKind, TenantNotifySwitch> = {
   queueLink: "confirmations",
   // The prescription is sent after the visit, so it follows "Visit completed messages".
   prescriptionIssued: "completions",
+  waitJoined: "confirmations",
+  tableReady: "queueUpdates",
 };
 
 export const TENANT_SWITCH_LABELS: Record<TenantNotifySwitch, string> = {

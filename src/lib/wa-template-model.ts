@@ -114,6 +114,8 @@ export const NOTIFY_KIND_LABELS: Record<AptNotifyKind, string> = {
   restaurantTableChanged: "Restaurant Table Changed",
   prescriptionIssued: "Prescription Issued (PDF)",
   queueLink: "Live Queue Link",
+  waitJoined: "Restaurant waiting line",
+  tableReady: "Restaurant table ready",
 };
 
 export const NOTIFY_KINDS: readonly AptNotifyKind[] = Object.keys(
@@ -144,6 +146,7 @@ export type CatalogueField =
   | "serviceName"
   | "joinToken"
   | "queueKey"
+  | "reviewToken"
   | "absenceReason"
   | "paymentAmount";
 
@@ -195,6 +198,12 @@ export const VARIABLE_CATALOGUE: readonly CatalogueEntry[] = [
     field: "queueKey",
     label: "Live Queue Link Key",
     description: "The patient's signed live-queue key, used only as the button URL suffix.",
+  },
+  {
+    field: "reviewToken",
+    label: "Review Page Token",
+    description:
+      "The clinic's public review-page token. The button opens that page, which has the Google review link and the social links.",
   },
   {
     field: "absenceReason",
@@ -311,7 +320,15 @@ export const KIND_RESOLVABLE_FIELDS: Record<AptNotifyKind, readonly CatalogueFie
     "bookingCode",
     "tokenNo",
   ],
-  prescriptionIssued: ["name", "clinicName", "doctorName", "date", "time", "bookingCode"],
+  prescriptionIssued: [
+    "name",
+    "clinicName",
+    "doctorName",
+    "date",
+    "time",
+    "bookingCode",
+    "reviewToken",
+  ],
   queueLink: [
     "name",
     "clinicName",
@@ -322,6 +339,8 @@ export const KIND_RESOLVABLE_FIELDS: Record<AptNotifyKind, readonly CatalogueFie
     "tokenNo",
     "queueKey",
   ],
+  waitJoined: ["name", "clinicName", "tokenNo", "queueKey"],
+  tableReady: ["name", "clinicName", "tokenNo", "tableName"],
   restaurantTableChanged: [
     "name",
     "clinicName",

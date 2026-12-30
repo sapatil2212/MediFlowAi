@@ -23,6 +23,24 @@ export function generateReviewToken(): string {
   return randomBytes(18).toString("base64url");
 }
 
+/**
+ * The public token of the clinic's review page (Google review and social links).
+ * Prefers a business that has a Google review link. Null when the clinic has
+ * not added one.
+ */
+export async function reviewPageTokenForTenant(tenantId: string): Promise<string | null> {
+  const row = await queryOne<any>(
+    `SELECT publicToken
+       FROM ReviewBusiness
+      WHERE tenantId = ? AND deletedAt IS NULL AND status <> 'inactive'
+      ORDER BY (googleReviewUrl IS NOT NULL AND googleReviewUrl <> '') DESC, createdAt ASC
+      LIMIT 1`,
+    [tenantId],
+  );
+  const token = String(row?.publicToken || "").trim();
+  return /^[A-Za-z0-9_-]{16,40}$/.test(token) ? token : null;
+}
+
 const parseJson = <T>(v: unknown, fallback: T): T => {
   if (v == null) return fallback;
   if (typeof v === "object") return v as T;

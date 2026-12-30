@@ -59,6 +59,7 @@ import { KitchenBoard } from "./KitchenBoard";
 import { MenuBoard } from "./MenuBoard";
 import { QrSheet } from "./QrCodes";
 import { QrSettings } from "./QrSettings";
+import { WaitingArea } from "./WaitingArea";
 
 type OrderCard = {
   id: string;
@@ -339,6 +340,7 @@ export function RestaurantServiceTab({
   if (tab === "Kitchen") return <KitchenBoard role={role} />;
   if (tab === "Requests")
     return <RequestsDesk role={role} userId={userId} focusId={focusRef ?? null} />;
+  if (tab === "Waiting Area") return <WaitingArea />;
   if (tab === "Menu") return <MenuBoard role={role} />;
   if (tab === "Payments") return <PaymentsBoard role={role} />;
   if (tab === "Billing Setup") return <BillingSetup />;
@@ -1072,21 +1074,26 @@ function RequestsDesk({
         return (
         <article
           key={row.id}
-          className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-3 ${tone} ${
+          className={`rounded-3xl border p-4 shadow-sm ${tone} ${
             row.id === focusId ? "ring-2 ring-orange-300" : ""
           }`}
         >
-          <div>
-            <p className="text-sm font-semibold">
-              {row.tableName} · {requestLabel(row.type)}
-              {row.orderNo ? ` · #${row.orderNo}` : ""}
-            </p>
-            <p className="text-xs text-zinc-500">
-              {[row.guestName, row.guestPhone].filter(Boolean).join(" · ")}
-              {row.note ? ` · ${row.note}` : ""}
-              {row.assigneeName ? ` · ${row.assigneeName}` : ""} · {row.status}
-            </p>
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">{row.type}</p>
+              <p className="text-base font-bold text-zinc-900">{row.tableName}</p>
+              <p className="text-xs text-zinc-600">{row.note || "No note"}</p>
+            </div>
+            <span className="rounded-full bg-white px-2 py-1 text-[10px] font-bold uppercase">{row.status}</span>
           </div>
+          <p className="mt-2 text-xs text-zinc-500">
+            {requestLabel(row.type)}
+            {row.orderNo ? ` · #${row.orderNo}` : ""}
+            {[row.guestName, row.guestPhone].filter(Boolean).length
+              ? ` · ${[row.guestName, row.guestPhone].filter(Boolean).join(" · ")}`
+              : ""}
+            {row.assigneeName ? ` · ${row.assigneeName}` : ""}
+          </p>
           {floorAllows(role, "requests.resolveOne") && row.status !== "resolved" ? (
             <div className="flex gap-2">
               {row.status === "open" ? (
@@ -1358,6 +1365,7 @@ function PaymentsBoard({ role }: { role: string }) {
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [range, setRange] = useState("today");
+  const [billQuery, setBillQuery] = useState("");
   const [payments, setPayments] = useState<Awaited<
     ReturnType<typeof listFloorPaymentsServerFn>
   > | null>(null);
@@ -1377,6 +1385,11 @@ function PaymentsBoard({ role }: { role: string }) {
     (order) =>
       order.status !== "cancelled" &&
       (order.paymentStatus === "unpaid" || order.paymentStatus === "partial"),
+  );
+  const visibleBills = open.filter((order) =>
+    `${order.orderNo} ${order.tableName} ${order.guestName || ""}`
+      .toLowerCase()
+      .includes(billQuery.trim().toLowerCase()),
   );
   const claimed = open.filter((order) => order.paymentClaimedAt);
 
@@ -1433,8 +1446,14 @@ function PaymentsBoard({ role }: { role: string }) {
         </div>
       ))}
       <h2 className="text-sm font-semibold">Open bills</h2>
-      {open.length === 0 ? <p className="text-xs text-zinc-400">No balance is due.</p> : null}
-      {open.map((order) => (
+      <input
+        value={billQuery}
+        onChange={(event) => setBillQuery(event.target.value)}
+        placeholder="Search bill, table or guest"
+        className="w-full max-w-sm rounded-full border border-zinc-200 px-4 py-2 text-xs"
+      />
+      {visibleBills.length === 0 ? <p className="text-xs text-zinc-400">No balance is due.</p> : null}
+      {visibleBills.map((order) => (
         <button
           key={order.id}
           type="button"
@@ -1559,7 +1578,7 @@ function saveBlob(filename: string, blob: Blob) {
   URL.revokeObjectURL(link.href);
 }
 
-async function exportTable(filename: string, rows: ExportRow[], kind: "csv" | "xlsx" | "pdf" | "doc") {
+async function exportTable(filename: string, rows: ExportRow[], kind: "csv" | "xlsx" | "pdf" | "doc" | "txt") {
   const keys = rows[0] ? Object.keys(rows[0]) : ["note"];
   const safe = rows.length ? rows : [{ note: "No rows" }];
   if (kind === "csv") {
@@ -1600,6 +1619,14 @@ async function exportTable(filename: string, rows: ExportRow[], kind: "csv" | "x
     doc.save(`${filename}.pdf`);
     return;
   }
+  if (kind === "txt") {
+    const lines = [
+      keys.join("\t"),
+      ...safe.map((row) => keys.map((key) => String(row[key] ?? "")).join("\t")),
+    ];
+    saveBlob(`${filename}.txt`, new Blob([lines.join("\n")], { type: "text/plain" }));
+    return;
+  }
   const header = keys.map((key) => `<th>${key}</th>`).join("");
   const body = safe
     .map(
@@ -1620,6 +1647,7 @@ function ExportButtons({ filename, rows }: { filename: string; rows: ExportRow[]
     ["pdf", "PDF"],
     ["xlsx", "Excel"],
     ["csv", "CSV"],
+    ["txt", "TXT"],
     ["doc", "Word"],
   ] as const;
   return (

@@ -29,6 +29,7 @@ import { Route as CookiesRouteImport } from './routes/cookies'
 import { Route as ContactRouteImport } from './routes/contact'
 import { Route as AboutRouteImport } from './routes/about'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as WaitSlugRouteImport } from './routes/wait.$slug'
 import { Route as ReviewTokenRouteImport } from './routes/review.$token'
 import { Route as QueueKeyRouteImport } from './routes/queue.$key'
 import { Route as KitchenSlugRouteImport } from './routes/kitchen.$slug'
@@ -43,7 +44,9 @@ import { Route as ConsultTokenRouteImport } from './routes/consult.$token'
 import { Route as BookTenantIdRouteImport } from './routes/book.$tenantId'
 import { Route as AdminLoginRouteImport } from './routes/admin.login'
 import { Route as AdminDashboardRouteImport } from './routes/admin.dashboard'
+import { Route as SlugWaitingAreaRouteImport } from './routes/$slug.waiting-area'
 import { Route as ClinicSlugWaitingRoomRouteImport } from './routes/$clinicSlug.waiting-room'
+import { Route as WaitMyKeyRouteImport } from './routes/wait.my.$key'
 import { Route as QueueMyKeyRouteImport } from './routes/queue.my.$key'
 import { Route as DineOrderTokenRouteImport } from './routes/dine.order.$token'
 
@@ -147,6 +150,11 @@ const IndexRoute = IndexRouteImport.update({
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const WaitSlugRoute = WaitSlugRouteImport.update({
+  id: '/wait/$slug',
+  path: '/wait/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ReviewTokenRoute = ReviewTokenRouteImport.update({
   id: '/review/$token',
   path: '/review/$token',
@@ -217,9 +225,19 @@ const AdminDashboardRoute = AdminDashboardRouteImport.update({
   path: '/admin/dashboard',
   getParentRoute: () => rootRouteImport,
 } as any)
+const SlugWaitingAreaRoute = SlugWaitingAreaRouteImport.update({
+  id: '/$slug/waiting-area',
+  path: '/$slug/waiting-area',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ClinicSlugWaitingRoomRoute = ClinicSlugWaitingRoomRouteImport.update({
   id: '/$clinicSlug/waiting-room',
   path: '/$clinicSlug/waiting-room',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const WaitMyKeyRoute = WaitMyKeyRouteImport.update({
+  id: '/wait/my/$key',
+  path: '/wait/my/$key',
   getParentRoute: () => rootRouteImport,
 } as any)
 const QueueMyKeyRoute = QueueMyKeyRouteImport.update({
@@ -255,6 +273,7 @@ export interface FileRoutesByFullPath {
   '/terms': typeof TermsRoute
   '/unlock': typeof UnlockRoute
   '/$clinicSlug/waiting-room': typeof ClinicSlugWaitingRoomRoute
+  '/$slug/waiting-area': typeof SlugWaitingAreaRoute
   '/admin/dashboard': typeof AdminDashboardRoute
   '/admin/login': typeof AdminLoginRoute
   '/book/$tenantId': typeof BookTenantIdRoute
@@ -269,8 +288,10 @@ export interface FileRoutesByFullPath {
   '/kitchen/$slug': typeof KitchenSlugRoute
   '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
+  '/wait/$slug': typeof WaitSlugRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
   '/queue/my/$key': typeof QueueMyKeyRoute
+  '/wait/my/$key': typeof WaitMyKeyRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -294,6 +315,7 @@ export interface FileRoutesByTo {
   '/terms': typeof TermsRoute
   '/unlock': typeof UnlockRoute
   '/$clinicSlug/waiting-room': typeof ClinicSlugWaitingRoomRoute
+  '/$slug/waiting-area': typeof SlugWaitingAreaRoute
   '/admin/dashboard': typeof AdminDashboardRoute
   '/admin/login': typeof AdminLoginRoute
   '/book/$tenantId': typeof BookTenantIdRoute
@@ -308,8 +330,10 @@ export interface FileRoutesByTo {
   '/kitchen/$slug': typeof KitchenSlugRoute
   '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
+  '/wait/$slug': typeof WaitSlugRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
   '/queue/my/$key': typeof QueueMyKeyRoute
+  '/wait/my/$key': typeof WaitMyKeyRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -334,6 +358,7 @@ export interface FileRoutesById {
   '/terms': typeof TermsRoute
   '/unlock': typeof UnlockRoute
   '/$clinicSlug/waiting-room': typeof ClinicSlugWaitingRoomRoute
+  '/$slug/waiting-area': typeof SlugWaitingAreaRoute
   '/admin/dashboard': typeof AdminDashboardRoute
   '/admin/login': typeof AdminLoginRoute
   '/book/$tenantId': typeof BookTenantIdRoute
@@ -348,8 +373,10 @@ export interface FileRoutesById {
   '/kitchen/$slug': typeof KitchenSlugRoute
   '/queue/$key': typeof QueueKeyRoute
   '/review/$token': typeof ReviewTokenRoute
+  '/wait/$slug': typeof WaitSlugRoute
   '/dine/order/$token': typeof DineOrderTokenRoute
   '/queue/my/$key': typeof QueueMyKeyRoute
+  '/wait/my/$key': typeof WaitMyKeyRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -375,6 +402,7 @@ export interface FileRouteTypes {
     | '/terms'
     | '/unlock'
     | '/$clinicSlug/waiting-room'
+    | '/$slug/waiting-area'
     | '/admin/dashboard'
     | '/admin/login'
     | '/book/$tenantId'
@@ -389,8 +417,10 @@ export interface FileRouteTypes {
     | '/kitchen/$slug'
     | '/queue/$key'
     | '/review/$token'
+    | '/wait/$slug'
     | '/dine/order/$token'
     | '/queue/my/$key'
+    | '/wait/my/$key'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -414,6 +444,7 @@ export interface FileRouteTypes {
     | '/terms'
     | '/unlock'
     | '/$clinicSlug/waiting-room'
+    | '/$slug/waiting-area'
     | '/admin/dashboard'
     | '/admin/login'
     | '/book/$tenantId'
@@ -428,8 +459,10 @@ export interface FileRouteTypes {
     | '/kitchen/$slug'
     | '/queue/$key'
     | '/review/$token'
+    | '/wait/$slug'
     | '/dine/order/$token'
     | '/queue/my/$key'
+    | '/wait/my/$key'
   id:
     | '__root__'
     | '/'
@@ -453,6 +486,7 @@ export interface FileRouteTypes {
     | '/terms'
     | '/unlock'
     | '/$clinicSlug/waiting-room'
+    | '/$slug/waiting-area'
     | '/admin/dashboard'
     | '/admin/login'
     | '/book/$tenantId'
@@ -467,8 +501,10 @@ export interface FileRouteTypes {
     | '/kitchen/$slug'
     | '/queue/$key'
     | '/review/$token'
+    | '/wait/$slug'
     | '/dine/order/$token'
     | '/queue/my/$key'
+    | '/wait/my/$key'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -493,6 +529,7 @@ export interface RootRouteChildren {
   TermsRoute: typeof TermsRoute
   UnlockRoute: typeof UnlockRoute
   ClinicSlugWaitingRoomRoute: typeof ClinicSlugWaitingRoomRoute
+  SlugWaitingAreaRoute: typeof SlugWaitingAreaRoute
   AdminDashboardRoute: typeof AdminDashboardRoute
   AdminLoginRoute: typeof AdminLoginRoute
   BookTenantIdRoute: typeof BookTenantIdRoute
@@ -507,8 +544,10 @@ export interface RootRouteChildren {
   KitchenSlugRoute: typeof KitchenSlugRoute
   QueueKeyRoute: typeof QueueKeyRoute
   ReviewTokenRoute: typeof ReviewTokenRoute
+  WaitSlugRoute: typeof WaitSlugRoute
   DineOrderTokenRoute: typeof DineOrderTokenRoute
   QueueMyKeyRoute: typeof QueueMyKeyRoute
+  WaitMyKeyRoute: typeof WaitMyKeyRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -653,6 +692,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof IndexRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/wait/$slug': {
+      id: '/wait/$slug'
+      path: '/wait/$slug'
+      fullPath: '/wait/$slug'
+      preLoaderRoute: typeof WaitSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/review/$token': {
       id: '/review/$token'
       path: '/review/$token'
@@ -751,11 +797,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminDashboardRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/$slug/waiting-area': {
+      id: '/$slug/waiting-area'
+      path: '/$slug/waiting-area'
+      fullPath: '/$slug/waiting-area'
+      preLoaderRoute: typeof SlugWaitingAreaRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/$clinicSlug/waiting-room': {
       id: '/$clinicSlug/waiting-room'
       path: '/$clinicSlug/waiting-room'
       fullPath: '/$clinicSlug/waiting-room'
       preLoaderRoute: typeof ClinicSlugWaitingRoomRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/wait/my/$key': {
+      id: '/wait/my/$key'
+      path: '/wait/my/$key'
+      fullPath: '/wait/my/$key'
+      preLoaderRoute: typeof WaitMyKeyRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/queue/my/$key': {
@@ -797,6 +857,7 @@ const rootRouteChildren: RootRouteChildren = {
   TermsRoute: TermsRoute,
   UnlockRoute: UnlockRoute,
   ClinicSlugWaitingRoomRoute: ClinicSlugWaitingRoomRoute,
+  SlugWaitingAreaRoute: SlugWaitingAreaRoute,
   AdminDashboardRoute: AdminDashboardRoute,
   AdminLoginRoute: AdminLoginRoute,
   BookTenantIdRoute: BookTenantIdRoute,
@@ -811,8 +872,10 @@ const rootRouteChildren: RootRouteChildren = {
   KitchenSlugRoute: KitchenSlugRoute,
   QueueKeyRoute: QueueKeyRoute,
   ReviewTokenRoute: ReviewTokenRoute,
+  WaitSlugRoute: WaitSlugRoute,
   DineOrderTokenRoute: DineOrderTokenRoute,
   QueueMyKeyRoute: QueueMyKeyRoute,
+  WaitMyKeyRoute: WaitMyKeyRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

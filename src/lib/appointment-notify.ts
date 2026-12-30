@@ -31,7 +31,9 @@ export type AptNotifyKind =
   | "restaurantBooked"
   | "restaurantTableChanged"
   | "prescriptionIssued"
-  | "queueLink";
+  | "queueLink"
+  | "waitJoined"
+  | "tableReady";
 
 export interface AptNotifyContext {
   name: string;
@@ -47,6 +49,8 @@ export interface AptNotifyContext {
   joinLink?: string | null;
   /** Signed live-queue key (`appointmentId.signature`) for the button URL only. */
   queueKey?: string | null;
+  /** Public review-page token. The button opens Google review and social links. */
+  reviewToken?: string | null;
   /**
    * The appointment id, threaded through for the template notification gate.
    * Used to derive the patient-visible bookingCode (DP-08: first 8 chars,
@@ -178,6 +182,8 @@ export const TEMPLATE_VAR_SPEC: Record<
   ],
   prescriptionIssued: ["name", "clinicName", "date", "doctorName"],
   queueLink: ["name", "clinicName", "doctorName", "date", "time", "tokenNo"],
+  waitJoined: ["name", "clinicName", "tokenNo"],
+  tableReady: ["name", "clinicName", "tokenNo", "tableName"],
 };
 
 /** Number of positional body variables an approved template for `kind` must carry. */
@@ -249,6 +255,7 @@ export function resolveTemplateField(
     | "serviceName"
     | "joinToken"
     | "queueKey"
+    | "reviewToken"
     | "absenceReason",
   ctx: AptNotifyContext,
 ): string | null {
@@ -308,6 +315,8 @@ export function resolveTemplateField(
     }
     case "queueKey":
       return text(ctx.queueKey);
+    case "reviewToken":
+      return text(ctx.reviewToken);
     case "absenceReason":
       return text(ctx.absenceReason);
     default:

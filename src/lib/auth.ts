@@ -1842,6 +1842,8 @@ export const updateAppointmentServerFn = createServerFn({ method: "POST" })
       appointmentType?: string;
       patientId?: string | null;
       consultationMode?: string;
+      /** Consultation save: send the visit thank-you even though the queue already closed it. */
+      sendVisitThanks?: boolean;
     }) => {
       // Email is optional; phone is the required contact channel.
       if (!data.id || !data.name || !data.phone || !data.dateTime || !data.reason || !data.status) {
@@ -2010,12 +2012,13 @@ export const updateAppointmentServerFn = createServerFn({ method: "POST" })
       console.error("[Tokens] Daily renumber failed (update still succeeds):", tokErr?.message);
     }
 
-    // Lifecycle notifications through the durable engine. Only real changes
-    // produce events (re-saving notes sends nothing), and each event is unique,
-    // so a repeated request cannot notify twice.
+    // Lifecycle notifications through the durable engine. Each event is unique,
+    // so a repeated save cannot notify twice. Closing a visit from the
+    // consultation screen marks it completed on the queue first, so the status
+    // here often has not "changed"; the thank-you is still sent once.
     if (typeof window === "undefined") {
       try {
-        const { emitBookingEvent, dispatchSoon, scheduleReminders } =
+        const { emitBookingEvent, dispatchSoon, scheduleReminders, plainCompletionNoticeNeeded } =
           await import("./notify-engine");
         const statusType: Record<
           string,
@@ -2025,7 +2028,16 @@ export const updateAppointmentServerFn = createServerFn({ method: "POST" })
           Cancelled: "booking.cancelled",
           Completed: "booking.completed",
         };
-        const type = statusChanged ? statusType[data.status] : undefined;
+        let type = statusChanged ? statusType[data.status] : undefined;
+        if (!type && data.status === "Completed" && data.sendVisitThanks) {
+          type = "booking.completed";
+        }
+        if (
+          type === "booking.completed" &&
+          !(await plainCompletionNoticeNeeded(user.tenantId as string, data.id))
+        ) {
+          type = undefined;
+        }
         const active = !RELEASED_STATUSES.has(data.status) && data.status !== "Completed";
         if (type) {
           const r = await emitBookingEvent({

@@ -173,7 +173,10 @@ async function insertEvent(input: {
 }
 
 function graphBodies(): Array<Record<string, any>> {
-  return fetchMock.mock.calls.map((call) => JSON.parse(String(call[1]?.body)));
+  return fetchMock.mock.calls
+    .map((call) => call[1]?.body)
+    .filter((body): body is string => body != null)
+    .map((body) => JSON.parse(String(body)));
 }
 
 function graphBodyParams(body: Record<string, any>): string[] {

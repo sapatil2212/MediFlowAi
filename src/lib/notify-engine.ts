@@ -537,6 +537,61 @@ export async function requeueUndelivered(eventId: string): Promise<boolean> {
   }
 }
 
+const PRESCRIPTION_COVERS_THANKS = new Set([
+  "pending",
+  "retry",
+  "processing",
+  "submitted",
+  "sent",
+  "delivered",
+  "read",
+  "ambiguous",
+]);
+
+/**
+ * The short "visit completed" note is not needed when the prescription message
+ * already thanks the patient. That only happens once Meta has approved
+ * clinic_visit_thanks and a prescription message for this visit is still going
+ * out (or already went). Until then the short note stays, because the approved
+ * prescription template does not say thank you and has no review link.
+ */
+export async function plainCompletionNoticeNeeded(
+  tenantId: string,
+  appointmentId: string,
+): Promise<boolean> {
+  try {
+    const { getTemplateRepo } = await import("./wa-template-repo");
+    const repo = getTemplateRepo();
+    const mappings = await repo.listMappings();
+    const mapping =
+      mappings.find(
+        (row) =>
+          row.notifyKind === "prescriptionIssued" &&
+          row.businessCategory === "clinic" &&
+          row.isEnabled,
+      ) ??
+      mappings.find(
+        (row) =>
+          row.notifyKind === "prescriptionIssued" &&
+          row.businessCategory === "*" &&
+          row.isEnabled,
+      ) ??
+      null;
+    if (!mapping) return true;
+    const template = await repo.getById(mapping.templateId);
+    if (template?.name !== "clinic_visit_thanks") return true;
+    const d = await deps();
+    const events = await d.repo.listEventsForAppointment(tenantId, appointmentId);
+    const covered = events.some(
+      (event) =>
+        event.notifyKind === "prescriptionIssued" && PRESCRIPTION_COVERS_THANKS.has(event.status),
+    );
+    return !covered;
+  } catch {
+    return true;
+  }
+}
+
 /** Hold applied to confirmations whose final values are set after commit. */
 export const POST_COMMIT_HOLD_MS = 30_000;
 

@@ -1064,7 +1064,7 @@ describe("The branch picker", () => {
     fireEvent.click(screen.getByTestId("branch-option-br-warje"));
     await flushMenu();
     expect(menuCalls.at(-1)).toEqual({ tenantId: TENANT_ID, locationId: "br-warje" });
-    expect(screen.getByText(`${RESTAURANT_NAME} · Warje Branch`)).toBeTruthy();
+    expect(screen.getAllByText(`${RESTAURANT_NAME} · Warje Branch`).length).toBeGreaterThan(0);
 
     fireEvent.change(screen.getByLabelText("Guest name"), { target: { value: "Asha" } });
     fireEvent.change(screen.getByLabelText("Phone"), { target: { value: "9876543210" } });

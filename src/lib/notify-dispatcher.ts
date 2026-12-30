@@ -530,7 +530,21 @@ export async function processEvent(
         console.error("[Notify] live queue key failed", (err as Error).message);
       }
     }
-    const ctx = buildNotifyContext(booking, tenant, { joinLink, absenceReason, queueKey });
+    let reviewToken: string | null = null;
+    if (ev.notifyKind === "prescriptionIssued") {
+      try {
+        const { reviewPageTokenForTenant } = await import("./reviews.server");
+        reviewToken = await reviewPageTokenForTenant(ev.tenantId);
+      } catch (err) {
+        console.error("[Notify] review page token failed", (err as Error).message);
+      }
+    }
+    const ctx = buildNotifyContext(booking, tenant, {
+      joinLink,
+      absenceReason,
+      queueKey,
+      reviewToken,
+    });
     const cloudAvailable = await d.isCloudAvailable();
     const resolution = await d.resolvePlan(
       ev.notifyKind,

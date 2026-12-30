@@ -220,7 +220,12 @@ export function bookingWallClock(b: Pick<BookingSnapshot, "wallClock">): WallClo
 export function buildNotifyContext(
   booking: BookingSnapshot,
   tenant: TenantSnapshot,
-  extra: { joinLink?: string | null; absenceReason?: string | null; queueKey?: string | null } = {},
+  extra: {
+    joinLink?: string | null;
+    absenceReason?: string | null;
+    queueKey?: string | null;
+    reviewToken?: string | null;
+  } = {},
 ): AptNotifyContext {
   const w = parseWallClock(booking.wallClock);
   const dateTime = w
@@ -241,6 +246,7 @@ export function buildNotifyContext(
     tableName: booking.tableName,
     joinLink: extra.joinLink ?? null,
     queueKey: extra.queueKey ?? null,
+    reviewToken: extra.reviewToken ?? null,
     appointmentId: booking.appointmentId,
     serviceName: booking.appointmentType || DEFAULT_SERVICE[tenant.category],
     dateText: w ? formatTemplateDate(w) : null,

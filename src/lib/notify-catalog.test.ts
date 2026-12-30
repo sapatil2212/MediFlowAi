@@ -132,6 +132,9 @@ describe("template catalog", () => {
       "appointment_reminder_day_before",
     );
     expect(catalogRouteFor("salon", "completed")?.templateName).toBe("salon_service_completed");
+    expect(catalogRouteFor("clinic", "prescriptionIssued")?.templateName).toBe(
+      "clinic_visit_thanks",
+    );
     // v2 names the table and replaces v1 once Meta approves it.
     const booked = catalogRouteFor("restaurant", "restaurantBooked");
     expect(booked?.templateName).toBe("restaurant_reservation_confirmed_v2");
@@ -141,6 +144,19 @@ describe("template catalog", () => {
     expect(catalogRouteFor("restaurant", "reminderDayBefore")?.templateName).toBe(
       "restaurant_reservation_reminder_v2",
     );
+  });
+
+  it("attaches the prescription and points the button at the review page", () => {
+    const visit = TEMPLATE_CATALOG.find((t) => t.name === "clinic_visit_thanks");
+    expect(visit?.supersedes).toBe("clinic_prescription_issued");
+    expect(visit?.headerType).toBe("DOCUMENT");
+    expect(visit?.buttons[0]).toMatchObject({
+      type: "URL",
+      text: "Review and social links",
+      url: "https://bookmytime.tech/review/{{1}}",
+    });
+    expect(visit?.variableMappings["button.0.1"]).toBe("reviewToken");
+    expect(visit && validateDraft(catalogEntryToDraft(visit), "prescriptionIssued").ok).toBe(true);
   });
 
   it("keeps new templates transactional: no promotional wording", () => {
@@ -156,10 +172,14 @@ describe("template catalog", () => {
     // The prescription message names the attached document, but its text
     // still carries no diagnosis, treatment, result or symptom.
     const prescriptionClinical = /diagnos|treatment|test result|report|symptom/i;
+    const prescriptionTemplates = new Set([
+      "clinic_prescription_issued",
+      "clinic_visit_thanks",
+    ]);
     for (const t of TEMPLATE_CATALOG.filter(
       (x) => x.appliesTo.includes("clinic") && x.origin === "catalog_new",
     )) {
-      const rule = t.name === "clinic_prescription_issued" ? prescriptionClinical : clinical;
+      const rule = prescriptionTemplates.has(t.name) ? prescriptionClinical : clinical;
       expect(t.bodyText, t.name).not.toMatch(rule);
     }
   });
@@ -184,8 +204,8 @@ describe("template catalog", () => {
   it("documents why workflow-less candidates are not submitted", () => {
     const names = EXCLUDED_CANDIDATES.map((x) => x.name).join(" ");
     expect(names).toContain("gym_membership_payment_received");
-    expect(names).toContain("restaurant_table_ready");
     expect(names).toContain("payment_received");
+    expect(TEMPLATE_CATALOG.some((t) => t.name === "restaurant_table_ready")).toBe(true);
     for (const x of EXCLUDED_CANDIDATES) {
       expect(TEMPLATE_CATALOG.some((t) => t.name === x.name)).toBe(false);
     }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronLeft,
   ChevronRight,
@@ -1194,5 +1195,274 @@ export function ConsultQueueActions({
         }}
       />
     </>
+  );
+}
+
+/**
+ * Shown after Save & Record EHR. The visit is already saved. The doctor
+ * chooses whether to call the next waiting patient, pick someone else, or
+ * stay on the prescription they just saved. A call updates the waiting room
+ * and the patient's phone, then opens that patient's prescription.
+ */
+export function AfterSaveQueuePrompt({
+  open,
+  doctorId,
+  locationId,
+  onSkip,
+  onOpenVisit,
+  onNotice,
+}: {
+  open: boolean;
+  doctorId?: string | null;
+  locationId?: string | null;
+  onSkip: () => void;
+  onOpenVisit: (appointment: Payload["handoff"][string]) => void;
+  onNotice?: (tone: "success" | "error", text: string) => void;
+}) {
+  const [mode, setMode] = useState<"ask" | "pick">("ask");
+  const [busy, setBusy] = useState(false);
+  const [payload, setPayload] = useState<Payload | null>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    setMode("ask");
+    setError("");
+    setPayload(null);
+    setBusy(false);
+    let cancelled = false;
+    void getLiveQueueFn({
+      data: {
+        doctorId: doctorId || null,
+        date: null,
+        locationId: locationId || null,
+      },
+    })
+      .then((next) => {
+        if (!cancelled) setPayload(next);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Could not load the queue.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, doctorId, locationId]);
+
+  if (!open || typeof document === "undefined") return null;
+
+  const nextWaiting = payload?.board.upNext[0] ?? null;
+  const choices =
+    payload?.board.cells.filter(
+      (cell) => cell.appointment && (cell.state === "waiting" || cell.state === "no_show"),
+    ) ?? [];
+
+  const close = () => {
+    if (busy) return;
+    onSkip();
+  };
+
+  const openCalled = (queue: Payload, appointmentId: string | null | undefined) => {
+    const apt = appointmentId ? queue.handoff[appointmentId] : undefined;
+    if (!apt) {
+      const text = "The patient was called, but their prescription could not be opened.";
+      setError(text);
+      onNotice?.("error", text);
+      return;
+    }
+    onOpenVisit(apt);
+  };
+
+  const callNext = async () => {
+    const doctor = payload?.doctorId || doctorId;
+    if (!doctor) {
+      const text = "Choose a doctor on the live queue first.";
+      setError(text);
+      onNotice?.("error", text);
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const result = await callNextQueueFn({
+        data: {
+          doctorId: doctor,
+          locationId: payload?.locationId || locationId || null,
+          completeCurrent: false,
+          notify: true,
+        },
+      });
+      const queue = await getLiveQueueFn({
+        data: {
+          doctorId: doctor,
+          date: null,
+          locationId: payload?.locationId || locationId || null,
+        },
+      });
+      if (!result.called) {
+        const text = "Nobody else is waiting.";
+        setError(text);
+        onNotice?.("error", text);
+        return;
+      }
+      onNotice?.("success", `Called token ${result.called.token}.`);
+      openCalled(queue, result.called.appointmentId);
+    } catch (err) {
+      const text = err instanceof Error ? err.message : "Could not call the next patient.";
+      setError(text);
+      onNotice?.("error", text);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const callToken = async (cell: QueueCell) => {
+    if (!cell.appointment) return;
+    setBusy(true);
+    setError("");
+    try {
+      await setQueueStatusFn({
+        data: { appointmentId: cell.appointment.id, status: "in_progress", notify: true },
+      });
+      const queue = await getLiveQueueFn({
+        data: {
+          doctorId: payload?.doctorId || doctorId || null,
+          date: null,
+          locationId: payload?.locationId || locationId || null,
+        },
+      });
+      onNotice?.("success", `Called token ${cell.token}.`);
+      openCalled(queue, cell.appointment.id);
+    } catch (err) {
+      const text = err instanceof Error ? err.message : "Could not call that patient.";
+      setError(text);
+      onNotice?.("error", text);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[170] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      onClick={close}
+    >
+      <div
+        className="relative w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 text-left shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <button
+          type="button"
+          onClick={close}
+          aria-label="Close"
+          className="absolute right-4 top-4 cursor-pointer rounded-full p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-600"
+        >
+          <X className="h-4 w-4" />
+        </button>
+        {mode === "ask" ? (
+          <div className="space-y-4">
+            <h3 className="pr-8 text-sm font-extrabold text-zinc-900">Call the next patient?</h3>
+            <p className="text-xs font-medium leading-relaxed text-zinc-500">
+              This visit is saved. Call the next waiting patient, choose someone else, or stay on
+              this prescription.
+            </p>
+            {payload ? (
+              <p className="text-xs font-semibold text-zinc-700">
+                {nextWaiting?.appointment
+                  ? `Next is token ${nextWaiting.token}, ${nextWaiting.appointment.name}.`
+                  : "Nobody is waiting."}
+              </p>
+            ) : error ? null : (
+              <p className="text-xs font-medium text-zinc-400">Checking the queue…</p>
+            )}
+            {error ? <p className="text-[11px] font-bold text-red-600">{error}</p> : null}
+            <div className="flex flex-col gap-2 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                onClick={close}
+                disabled={busy}
+                className="cursor-pointer rounded-full border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+              >
+                Skip
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setError("");
+                  setMode("pick");
+                }}
+                disabled={busy}
+                className="cursor-pointer rounded-full border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-800 hover:bg-zinc-50 disabled:opacity-50"
+              >
+                Custom call
+              </button>
+              <button
+                type="button"
+                onClick={() => void callNext()}
+                disabled={busy || (!!payload && !nextWaiting?.appointment)}
+                className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-full bg-zinc-950 px-4 py-2 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50"
+              >
+                {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                Call next patient
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <h3 className="pr-8 text-sm font-extrabold text-zinc-900">Custom call</h3>
+            <p className="text-xs font-medium leading-relaxed text-zinc-500">
+              Pick a waiting patient. The waiting room and their phone follow the call, and their
+              prescription opens here.
+            </p>
+            {error ? <p className="text-[11px] font-bold text-red-600">{error}</p> : null}
+            <div className="max-h-80 space-y-2 overflow-y-auto">
+              {choices.length === 0 ? (
+                <p className="text-xs font-medium text-zinc-500">Nobody else is waiting.</p>
+              ) : (
+                choices.map((cell) => (
+                  <button
+                    key={`${cell.token}-${cell.time}`}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void callToken(cell)}
+                    className="flex w-full cursor-pointer items-center gap-3 rounded-2xl border border-zinc-200 px-3 py-2 text-left hover:bg-zinc-50 disabled:opacity-50"
+                  >
+                    <span className="w-10 text-xl font-black text-zinc-950">{cell.token}</span>
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-semibold text-zinc-800">
+                        {cell.appointment?.name}
+                      </span>
+                      <span className="text-xs text-zinc-500">
+                        {cell.time}–{formatHHMM(cell.endMinutes)}
+                        {cell.state === "no_show" ? " · missed" : ""}
+                      </span>
+                    </span>
+                  </button>
+                ))
+              )}
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  if (busy) return;
+                  setError("");
+                  setMode("ask");
+                }}
+                disabled={busy}
+                className="cursor-pointer rounded-full border border-zinc-200 px-4 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 disabled:opacity-50"
+              >
+                Back
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>,
+    document.body,
   );
 }
