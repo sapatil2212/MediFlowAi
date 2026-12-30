@@ -282,9 +282,12 @@ export function GuestDine({ token }: { token: string }) {
     }
     localStorage.setItem(guestKey(token), JSON.stringify({ name, phone }));
     const previous = readJson<string[]>(ordersKey(token), []);
+    // Dishes added to an open order keep the same tracking link.
     localStorage.setItem(
       ordersKey(token),
-      JSON.stringify([res.trackingToken, ...previous].slice(0, 10)),
+      JSON.stringify(
+        [res.trackingToken, ...previous.filter((item) => item !== res.trackingToken)].slice(0, 10),
+      ),
     );
     setCart([]);
     window.location.assign(`/dine/order/${res.trackingToken}`);
@@ -1162,6 +1165,8 @@ function PayCard({
   const [image, setImage] = useState("");
   const [reference, setReference] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // The QR and the UPI app button stay hidden until the guest taps Pay now.
+  const [showPay, setShowPay] = useState(false);
   const vpa = upi?.vpa ?? "";
   const link = vpa
     ? upiPayLink({
@@ -1173,6 +1178,7 @@ function PayCard({
     : "";
 
   useEffect(() => {
+    if (!showPay) return;
     let cancelled = false;
     void (async () => {
       const res = await getDineBillProfileServerFn({ data: { token } });
@@ -1186,7 +1192,7 @@ function PayCard({
     return () => {
       cancelled = true;
     };
-  }, [link, token]);
+  }, [link, token, showPay]);
 
   return (
     <motion.section
@@ -1195,28 +1201,43 @@ function PayCard({
       className="mt-4 rounded-3xl bg-white p-5 text-center shadow-sm"
     >
       <h2 className="text-base font-bold">Pay {formatMoney(order.balanceMinor, currency)}</h2>
-      <p className="text-xs text-zinc-500">Scan with any UPI app</p>
-      {image ? (
-        <img
-          src={image}
-          alt="Payment QR code"
-          className="mx-auto mt-3 h-52 w-52 rounded-2xl border border-zinc-200 object-contain p-1"
-        />
-      ) : null}
-      {link ? (
-        <a
-          href={link}
-          className="mt-3 block rounded-full bg-brand py-3 text-sm font-semibold text-white"
+      {!showPay && !order.paymentClaimedAt ? (
+        <button
+          type="button"
+          onClick={() => setShowPay(true)}
+          className="mt-3 w-full cursor-pointer rounded-full bg-brand py-3 text-sm font-semibold text-white"
         >
-          Open my UPI app
-        </a>
+          Pay now
+        </button>
+      ) : null}
+      {showPay && !order.paymentClaimedAt ? (
+        <>
+          <p className="mt-1 text-xs text-zinc-500">Scan with any UPI app</p>
+          {image ? (
+            <img
+              src={image}
+              alt="Payment QR code"
+              className="mx-auto mt-3 h-52 w-52 rounded-2xl border border-zinc-200 object-contain p-1"
+            />
+          ) : (
+            <div className="mx-auto mt-3 h-52 w-52 animate-pulse rounded-2xl bg-zinc-100" aria-hidden />
+          )}
+          {link ? (
+            <a
+              href={link}
+              className="mt-3 block rounded-full bg-brand py-3 text-sm font-semibold text-white"
+            >
+              Open my UPI app
+            </a>
+          ) : null}
+        </>
       ) : null}
       {order.paymentClaimedAt ? (
         <p className="mt-3 flex items-start gap-2 rounded-2xl bg-amber-50 px-4 py-3 text-left text-xs font-semibold text-amber-700">
           <Hourglass className="h-4 w-4 shrink-0" />
           Waiting for the restaurant to confirm your payment. Your bill appears here once they do.
         </p>
-      ) : (
+      ) : !showPay ? null : (
         <form
           className="mt-3 space-y-2"
           onSubmit={(event) => {
@@ -1313,22 +1334,9 @@ export function GuestOrder({ token }: { token: string }) {
   return (
     <main className="mx-auto min-h-screen max-w-md bg-slate-50 pb-8 text-zinc-800">
       <header className={`rounded-b-[2rem] px-5 pb-7 pt-7 text-center ${art.tone}`}>
-        <p className="text-xs font-semibold uppercase tracking-widest">{data.restaurantName}</p>
         {data.logo ? (
-          <img src={data.logo} alt="" className="mx-auto mt-3 h-14 w-14 rounded-2xl bg-white object-contain p-1" />
+          <img src={data.logo} alt="" className="mx-auto h-14 w-14 rounded-2xl bg-white object-contain p-1" />
         ) : null}
-        <motion.p
-          key={order.status}
-          initial={{ scale: 0.3, rotate: -20 }}
-          animate={{ scale: 1, rotate: 0, y: active ? [0, -8, 0] : 0 }}
-          transition={{
-            type: "spring",
-            y: { repeat: Infinity, duration: 1.8, type: "tween" },
-          }}
-          className="mx-auto mt-3 flex h-20 w-20 items-center justify-center rounded-full bg-white shadow-xs"
-        >
-          <art.icon className="h-9 w-9" />
-        </motion.p>
         <h1 className="mt-3 text-2xl font-bold text-zinc-800">Order #{order.orderNo}</h1>
         <p className="text-sm text-zinc-500">{order.tableName}</p>
         <p className="mt-2 text-sm font-semibold">
@@ -1416,11 +1424,6 @@ export function GuestOrder({ token }: { token: string }) {
         {data.tableToken ? (
           <a href={`/dine/${data.tableToken}`} className={`${btn} mt-4`}>
             <HandPlatter className="h-4 w-4 text-brand" /> Order something more
-          </a>
-        ) : null}
-        {wa ? (
-          <a href={wa} className={`${btn} mt-2`}>
-            <MessageCircle className="h-4 w-4 text-emerald-500" /> Get updates on WhatsApp
           </a>
         ) : null}
         {data.tableToken ? (

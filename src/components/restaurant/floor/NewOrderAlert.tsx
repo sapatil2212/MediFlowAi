@@ -70,7 +70,7 @@ export function NewOrderAlert({ onView }: { onView?: () => void }) {
   }, []);
   useFloorPoll(load, 4000);
 
-  const fresh = orders.filter((order) => !seen.includes(order.id));
+  const fresh = orders.filter((order) => !seen.includes(order.alertKey));
 
   useEffect(() => {
     if (fresh.length === 0) return;
@@ -94,7 +94,7 @@ export function NewOrderAlert({ onView }: { onView?: () => void }) {
         setError(res.error);
         return;
       }
-      dismiss([order.id]);
+      dismiss([order.alertKey]);
       await load();
     } catch {
       setError("Could not reach the server. Try again.");
@@ -121,7 +121,7 @@ export function NewOrderAlert({ onView }: { onView?: () => void }) {
           </span>
           <div className="min-w-0 flex-1">
             <h2 id="new-order-title" className="text-lg font-bold text-zinc-900">
-              {fresh.length === 1 ? "New order" : `${fresh.length} new orders`}
+              {fresh.every((order) => order.added) ? (fresh.length === 1 ? "Items added" : `Items added to ${fresh.length} orders`) : fresh.length === 1 ? "New order" : `${fresh.length} new orders`}
             </h2>
             <p className="text-xs text-emerald-800">Placed by a guest from the table QR.</p>
           </div>
@@ -163,7 +163,7 @@ export function NewOrderAlert({ onView }: { onView?: () => void }) {
                       order.status === "placed" ? "text-amber-600" : "text-emerald-600"
                     }`}
                   >
-                    {order.status === "placed" ? "Needs accepting" : "Accepted"}
+                    {order.added ? "Added items" : order.status === "placed" ? "Needs accepting" : "Accepted"}
                   </p>
                 </div>
               </div>
@@ -193,7 +193,7 @@ export function NewOrderAlert({ onView }: { onView?: () => void }) {
                 ) : null}
                 <button
                   type="button"
-                  onClick={() => dismiss([order.id])}
+                  onClick={() => dismiss([order.alertKey])}
                   className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2 text-xs font-bold text-zinc-700"
                 >
                   Got it
@@ -207,7 +207,7 @@ export function NewOrderAlert({ onView }: { onView?: () => void }) {
             <button
               type="button"
               onClick={() => {
-                dismiss(fresh.map((order) => order.id));
+                dismiss(fresh.map((order) => order.alertKey));
                 onView();
               }}
               className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-bold text-white"
@@ -218,7 +218,7 @@ export function NewOrderAlert({ onView }: { onView?: () => void }) {
           {fresh.length > 1 ? (
             <button
               type="button"
-              onClick={() => dismiss(fresh.map((order) => order.id))}
+              onClick={() => dismiss(fresh.map((order) => order.alertKey))}
               className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-xs font-bold text-zinc-700"
             >
               Dismiss all
@@ -252,7 +252,10 @@ function waLine(alert: BillAlertRow) {
   if (alert.waState === "no_phone")
     return { text: "No WhatsApp number on this order. The guest saved the PDF.", tone: "bg-zinc-50 text-zinc-600" };
   if (alert.waState === "blocked")
-    return { text: `${alert.phone} is not on the local test allow-list, so WhatsApp was not sent.`, tone: "bg-violet-50 text-violet-800" };
+    return {
+      text: `WhatsApp was not sent to ${alert.phone}${alert.waDetail ? `: ${alert.waDetail}` : ""}.`,
+      tone: "bg-violet-50 text-violet-800",
+    };
   return {
     text: `WhatsApp to ${alert.phone || "the guest"} was not sent${alert.waDetail ? `: ${alert.waDetail}` : ""}.`,
     tone: "bg-amber-50 text-amber-800",
@@ -313,9 +316,17 @@ export function BillAlert({ onView }: { onView?: () => void }) {
           </span>
           <div>
             <h2 id="bill-alert-title" className="text-lg font-bold text-zinc-900">
-              {fresh.length === 1 ? "Bill generated" : `${fresh.length} bills generated`}
+              {fresh.length > 1
+                ? `${fresh.length} bills`
+                : fresh[0].kind === "paid"
+                  ? "Bill paid by the guest"
+                  : "Bill generated"}
             </h2>
-            <p className="text-xs text-violet-800">The guest generated the bill from the table.</p>
+            <p className="text-xs text-violet-800">
+              {fresh.every((alert) => alert.kind === "paid")
+                ? "The guest tapped I have paid. The payment is recorded as collected."
+                : "From the guest's table page."}
+            </p>
           </div>
         </div>
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
@@ -325,7 +336,16 @@ export function BillAlert({ onView }: { onView?: () => void }) {
               <article key={alert.id} className="rounded-2xl border border-zinc-200 p-3">
                 <div className="flex items-start justify-between gap-3">
                   <div>
-                    <p className="text-base font-bold text-zinc-900">{alert.tableName || "Table"}</p>
+                    <p className="text-base font-bold text-zinc-900">
+                      {alert.tableName || "Table"}
+                      <span
+                        className={`ml-2 rounded-full px-2 py-0.5 align-middle text-[10px] font-bold uppercase ${
+                          alert.kind === "paid" ? "bg-emerald-50 text-emerald-700" : "bg-violet-50 text-violet-700"
+                        }`}
+                      >
+                        {alert.kind === "paid" ? "Paid" : "Bill"}
+                      </span>
+                    </p>
                     <p className="text-xs text-zinc-500">
                       {alert.orderNos}
                       {alert.guestName ? ` · ${alert.guestName}` : ""}

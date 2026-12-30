@@ -38,7 +38,7 @@ type Ticket = {
   kitchenNote: string;
   delayMinutes: number | null;
   createdAt: string | null;
-  lines: { quantity: number; name: string; diet: string; note: string }[];
+  lines: { quantity: number; name: string; diet: string; note: string; batch?: number }[];
 };
 type Lane = "all" | "new" | "preparing" | "ready";
 
@@ -293,6 +293,11 @@ export function KitchenBoard({ role, fullScreen }: { role?: string; fullScreen?:
                           <li key={index} className="flex gap-2 text-sm font-semibold">
                             <span className="w-7 shrink-0 font-bold">{line.quantity}×</span>
                             <span>
+                              {line.batch ? (
+                                <span className="mr-1.5 rounded-full bg-emerald-100 px-1.5 py-0.5 align-middle text-[9px] font-bold uppercase text-emerald-700">
+                                  Added
+                                </span>
+                              ) : null}
                               {line.name}
                               {line.note ? (
                                 <span className="block text-xs font-medium text-amber-700">

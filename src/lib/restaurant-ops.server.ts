@@ -489,6 +489,8 @@ interface OrderLineView {
   note: string;
   unitMinor: number;
   lineTotalMinor: number;
+  /** 0 for the first round; higher for dishes the guest added later. */
+  batch: number;
 }
 
 interface PaymentView {
@@ -616,6 +618,7 @@ function mapLine(row: any): OrderLineView {
     note: String(row.note || ""),
     unitMinor: asNumber(row.unitMinor),
     lineTotalMinor: asNumber(row.lineTotalMinor),
+    batch: asNumber(row.batch),
   };
 }
 
@@ -633,8 +636,9 @@ function mapPayment(row: any): PaymentView {
 async function linesFor(orderIds: string[]): Promise<Map<string, OrderLineView[]>> {
   const grouped = new Map<string, OrderLineView[]>();
   if (orderIds.length === 0) return grouped;
+  await ensureOrderColumns();
   const rows = await query<any>(
-    `SELECT * FROM RestaurantOrderLine WHERE orderId IN (${orderIds.map(() => "?").join(", ")}) ORDER BY name`,
+    `SELECT * FROM RestaurantOrderLine WHERE orderId IN (${orderIds.map(() => "?").join(", ")}) ORDER BY batch, name`,
     orderIds,
   );
   for (const row of rows) {
@@ -1163,12 +1167,15 @@ async function reviewPageLink(tenantId: string, fallback: string): Promise<strin
 }
 
 /** Bill PDF plus the Reviews page, which drafts the guest's words with AI. */
-async function notifyPaidBill(tenantId: string, orderId: string) {
+async function notifyPaidBill(tenantId: string, orderId: string): Promise<BillWaOutcome | null> {
   try {
     const order = await readOrder(tenantId, orderId);
-    if (!order?.guestPhone || order.paymentStatus !== "paid") return;
+    if (!order || order.paymentStatus !== "paid") return null;
+    if (!order.guestPhone) return { state: "no_phone", detail: "No WhatsApp number on this bill" };
     const settings = await loadSettings(tenantId);
-    if (!settings.guestNotify) return;
+    if (!settings.guestNotify) {
+      return { state: "blocked", detail: "Guest WhatsApp messages are turned off in QR Settings" };
+    }
     const [profile, restaurant] = await Promise.all([
       loadBillProfile(tenantId),
       restaurantProfile(tenantId),
@@ -1220,8 +1227,10 @@ async function notifyPaidBill(tenantId: string, orderId: string) {
     if (outcome.state !== "accepted") {
       console.error("[restaurant-ops] bill PDF not sent", outcome.state, outcome.detail);
     }
+    return outcome;
   } catch (err) {
     console.error("[restaurant-ops] bill notify failed", err instanceof Error ? err.message : err);
+    return { state: "failed", detail: err instanceof Error ? err.message : "Bill notify failed" };
   }
 }
 
@@ -1277,6 +1286,26 @@ export const placeDineOrderServerFn = createServerFn({ method: "POST" })
       if (phoneText && !phone) return { ok: false as const, error: "Enter a valid mobile number" };
       if (settings.requirePhone && !phone)
         return { ok: false as const, error: "A mobile number is required" };
+      const added = await appendDineItems(
+        table,
+        lines,
+        { name: clip(data.name, 120), phone: phone || "", kitchenNote: clip(data.kitchenNote, 500) },
+        settings.autoAccept,
+      );
+      if (added) {
+        await notice(
+          table.tenantId,
+          `Items added to order #${added.orderNo} · ${table.name}`,
+          "Live Orders",
+          added.id,
+        );
+        return {
+          ok: true as const,
+          orderNo: added.orderNo,
+          trackingToken: added.trackingToken,
+          added: true,
+        };
+      }
       const placed = await placeWithRetry({
         tenantId: table.tenantId,
         locationId: table.locationId,
@@ -1296,7 +1325,12 @@ export const placeDineOrderServerFn = createServerFn({ method: "POST" })
         "",
         true,
       );
-      return { ok: true as const, orderNo: placed.orderNo, trackingToken: placed.trackingToken };
+      return {
+        ok: true as const,
+        orderNo: placed.orderNo,
+        trackingToken: placed.trackingToken,
+        added: false,
+      };
     } catch (err) {
       if (err instanceof FloorError)
         return { ok: false as const, error: err.message, soldOut: err.soldOut ?? [] };
@@ -1726,15 +1760,26 @@ interface TableBill {
   dueMinor: number;
 }
 
-/** Every order of the current sitting: still active, or not yet paid, from the last 18 hours. */
-async function tableBill(table: TableRow): Promise<TableBill | null> {
+/**
+ * The current sitting: orders not yet billed that are still active or not yet
+ * paid, from the last 18 hours. `includeOrderId` keeps an order the guest
+ * just paid in the bill even when it is already closed.
+ */
+async function tableBill(table: TableRow, includeOrderId = ""): Promise<TableBill | null> {
+  await ensureOrderColumns();
   const orders = await query<any>(
     `SELECT * FROM RestaurantOrder
-      WHERE tenantId = ? AND tableId = ? AND status <> 'cancelled'
-        AND (status IN (${ACTIVE_SQL}) OR paymentStatus <> 'paid')
+      WHERE tenantId = ? AND tableId = ? AND status <> 'cancelled' AND billedAt IS NULL
+        AND (status IN (${ACTIVE_SQL}) OR paymentStatus <> 'paid' OR id = ?)
         AND createdAt >= ?
       ORDER BY createdAt ASC`,
-    [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES, new Date(Date.now() - 18 * 3600000)],
+    [
+      table.tenantId,
+      table.id,
+      ...ACTIVE_ORDER_STATUSES,
+      includeOrderId,
+      new Date(Date.now() - 18 * 3600000),
+    ],
   );
   if (!orders.length) return null;
   const ids = orders.map((order) => String(order.id));
@@ -1808,30 +1853,211 @@ function billForGuest(bill: TableBill, currency: string) {
 let billAlertTable: Promise<void> | null = null;
 function ensureBillAlertTable(): Promise<void> {
   if (!billAlertTable) {
-    billAlertTable = execute(`
-      CREATE TABLE IF NOT EXISTS RestaurantBillAlert (
-        id VARCHAR(64) PRIMARY KEY,
-        tenantId VARCHAR(255) NOT NULL,
-        locationId VARCHAR(64) NULL,
-        tableName VARCHAR(120) NOT NULL DEFAULT '',
-        orderNos VARCHAR(120) NOT NULL DEFAULT '',
-        guestName VARCHAR(160) NOT NULL DEFAULT '',
-        phone VARCHAR(32) NOT NULL DEFAULT '',
-        totalMinor INT NOT NULL DEFAULT 0,
-        dueMinor INT NOT NULL DEFAULT 0,
-        waState VARCHAR(20) NOT NULL DEFAULT '',
-        waDetail VARCHAR(190) NOT NULL DEFAULT '',
-        createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        KEY idx_bill_alert (tenantId, createdAt)
-      ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-    `)
-      .then(() => undefined)
-      .catch((err) => {
-        billAlertTable = null;
-        throw err;
-      });
+    billAlertTable = (async () => {
+      await execute(`
+        CREATE TABLE IF NOT EXISTS RestaurantBillAlert (
+          id VARCHAR(64) PRIMARY KEY,
+          tenantId VARCHAR(255) NOT NULL,
+          locationId VARCHAR(64) NULL,
+          tableName VARCHAR(120) NOT NULL DEFAULT '',
+          orderNos VARCHAR(120) NOT NULL DEFAULT '',
+          guestName VARCHAR(160) NOT NULL DEFAULT '',
+          phone VARCHAR(32) NOT NULL DEFAULT '',
+          totalMinor INT NOT NULL DEFAULT 0,
+          dueMinor INT NOT NULL DEFAULT 0,
+          waState VARCHAR(20) NOT NULL DEFAULT '',
+          waDetail VARCHAR(190) NOT NULL DEFAULT '',
+          kind VARCHAR(20) NOT NULL DEFAULT 'generated',
+          createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          KEY idx_bill_alert (tenantId, createdAt)
+        ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+      try {
+        await execute(
+          "ALTER TABLE RestaurantBillAlert ADD COLUMN kind VARCHAR(20) NOT NULL DEFAULT 'generated'",
+        );
+      } catch {
+        /* column already exists */
+      }
+    })().catch((err) => {
+      billAlertTable = null;
+      throw err;
+    });
   }
   return billAlertTable;
+}
+
+type BillKind = "generated" | "paid";
+
+async function recordBillAlert(input: {
+  tenantId: string;
+  locationId: string | null;
+  tableName: string;
+  orderNos: number[];
+  guestName: string;
+  phone: string;
+  totalMinor: number;
+  dueMinor: number;
+  whatsapp: BillWaOutcome;
+  kind: BillKind;
+}) {
+  try {
+    await ensureBillAlertTable();
+    await execute(
+      `INSERT INTO RestaurantBillAlert
+        (id, tenantId, locationId, tableName, orderNos, guestName, phone, totalMinor, dueMinor, waState, waDetail, kind, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+      [
+        randomUUID(),
+        input.tenantId,
+        input.locationId,
+        input.tableName.slice(0, 120),
+        input.orderNos.map((no) => `#${no}`).join(", ").slice(0, 120),
+        input.guestName.slice(0, 160),
+        input.phone.slice(0, 32),
+        input.totalMinor,
+        input.dueMinor,
+        input.whatsapp.state,
+        input.whatsapp.detail.slice(0, 190),
+        input.kind,
+      ],
+    );
+  } catch (err) {
+    console.error("[restaurant-ops] bill alert not saved", err instanceof Error ? err.message : err);
+  }
+}
+
+/** Builds the bill PDF in the saved format and sends it to the guest. */
+async function sendTableBill(
+  table: TableRow,
+  bill: TableBill,
+): Promise<{ whatsapp: BillWaOutcome; currency: string; amountLabel: string }> {
+  const [settings, restaurant, billProfile] = await Promise.all([
+    loadSettings(table.tenantId),
+    restaurantProfile(table.tenantId),
+    loadBillProfile(table.tenantId),
+  ]);
+  const amountLabel = formatMoney(bill.totalMinor, settings.currency);
+  if (!bill.phone) {
+    return {
+      whatsapp: { state: "no_phone", detail: "No WhatsApp number on this bill" },
+      currency: settings.currency,
+      amountLabel,
+    };
+  }
+  if (!settings.guestNotify) {
+    return {
+      whatsapp: { state: "blocked", detail: "Guest WhatsApp messages are turned off in QR Settings" },
+      currency: settings.currency,
+      amountLabel,
+    };
+  }
+  try {
+    const { billPdfBytes } = await import("../components/restaurant/floor/bill-pdf");
+    const bytes = await billPdfBytes(
+      billProfile,
+      {
+        orderNo: bill.orderNos[0] ?? 0,
+        tableName: bill.tableName,
+        guestName: bill.guestName,
+        createdAt: bill.createdAt,
+        lines: bill.lines,
+        subtotalMinor: bill.subtotalMinor,
+        serviceMinor: bill.serviceMinor,
+        taxMinor: bill.taxMinor,
+        taxLines: bill.taxLines,
+        discountMinor: bill.discountMinor,
+        totalMinor: bill.totalMinor,
+        paidMinor: bill.paidMinor,
+      },
+      settings.currency,
+    );
+    const name = billProfile.businessName || restaurant.name;
+    const whatsapp = await deliverBillPdf({
+      tenantId: table.tenantId,
+      phone: bill.phone,
+      guestName: bill.guestName,
+      restaurantName: name,
+      tableName: bill.tableName,
+      amountLabel,
+      bytes,
+      filename: `bill-${bill.tableName.replace(/[^A-Za-z0-9-]+/g, "") || "table"}-${bill.orderNos[0] ?? ""}.pdf`,
+      caption: `Your bill from ${name} for ${bill.tableName} is ${amountLabel}.`,
+    });
+    return { whatsapp, currency: settings.currency, amountLabel };
+  } catch (err) {
+    return {
+      whatsapp: { state: "failed", detail: err instanceof Error ? err.message : "The PDF could not be made" },
+      currency: settings.currency,
+      amountLabel,
+    };
+  }
+}
+
+/**
+ * Issues the bill for a table's current sitting. The orders are marked billed
+ * (so a later order becomes a new invoice), served orders close, the table is
+ * freed when nothing is still cooking, the next waiting guest is called, the
+ * PDF goes to the guest on WhatsApp, and staff get a pop-up.
+ */
+async function issueTableBill(table: TableRow, kind: BillKind, includeOrderId = "") {
+  const bill = await tableBill(table, includeOrderId);
+  if (!bill) return null;
+  await execute(
+    `UPDATE RestaurantOrder SET billedAt = COALESCE(billedAt, NOW())
+      WHERE tenantId = ? AND id IN (${bill.orderIds.map(() => "?").join(", ")})`,
+    [table.tenantId, ...bill.orderIds],
+  );
+  const open = await query<any>(
+    `SELECT id, status FROM RestaurantOrder
+      WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+    [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES],
+  );
+  for (const order of open) {
+    const from = String(order.status) as OrderStatus;
+    if (!canMoveOrder(from, "completed")) continue;
+    await execute(
+      `UPDATE RestaurantOrder SET status = 'completed', completedAt = NOW()
+        WHERE tenantId = ? AND id = ? AND status = ?`,
+      [table.tenantId, order.id, from],
+    );
+  }
+  const still = await queryOne<any>(
+    `SELECT COUNT(*) AS total FROM RestaurantOrder
+      WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+    [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES],
+  );
+  const tableFreed = asNumber(still?.total) === 0;
+  if (tableFreed) {
+    await execute(
+      "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
+      [table.tenantId, table.id],
+    );
+    const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
+    await completeTableGuests(table.tenantId, table.id);
+    await seatNextGuest(table.tenantId);
+  }
+  const sent = await sendTableBill(table, bill);
+  await recordBillAlert({
+    tenantId: table.tenantId,
+    locationId: table.locationId,
+    tableName: bill.tableName,
+    orderNos: bill.orderNos,
+    guestName: bill.guestName,
+    phone: bill.phone,
+    totalMinor: bill.totalMinor,
+    dueMinor: bill.dueMinor,
+    whatsapp: sent.whatsapp,
+    kind,
+  });
+  await notice(
+    table.tenantId,
+    `${kind === "paid" ? "Bill paid" : "Bill generated"}: ${bill.tableName} · ${sent.amountLabel}${
+      sent.whatsapp.state === "accepted" ? " · sent on WhatsApp" : ""
+    }`,
+    "Payments",
+  );
+  return { bill, currency: sent.currency, tableFreed, whatsapp: sent.whatsapp };
 }
 
 /** Shows the bill now, with no side effects. */
@@ -1843,7 +2069,12 @@ export const previewGuestBillServerFn = createServerFn({ method: "GET" })
       if (!table || table.state !== "active")
         return { ok: false as const, error: "This table code is not active" };
       const bill = await tableBill(table);
-      if (!bill) return { ok: false as const, error: "There is no open order on this table yet." };
+      if (!bill) {
+        return {
+          ok: false as const,
+          error: "There is no open order on this table, or its bill was already generated.",
+        };
+      }
       const settings = await loadSettings(table.tenantId);
       return { ok: true as const, bill: billForGuest(bill, settings.currency) };
     } catch (err) {
@@ -1851,11 +2082,7 @@ export const previewGuestBillServerFn = createServerFn({ method: "GET" })
     }
   });
 
-/**
- * The guest confirmed the bill: served orders close, the table is freed when
- * nothing is still cooking, the next guest in line is called, the PDF goes to
- * the guest on WhatsApp, and staff get a pop-up.
- */
+/** The guest confirmed the bill on the table page. */
 export const generateGuestBillServerFn = createServerFn({ method: "POST" })
   .validator((data: { token?: string }) => ({ token: String(data?.token ?? "") }))
   .handler(async ({ data }) => {
@@ -1865,117 +2092,18 @@ export const generateGuestBillServerFn = createServerFn({ method: "POST" })
       const table = await tableByToken(data.token);
       if (!table || table.state !== "active")
         return { ok: false as const, error: "This table code is not active" };
-      const bill = await tableBill(table);
-      if (!bill) return { ok: false as const, error: "There is no open order on this table yet." };
-
-      const open = await query<any>(
-        `SELECT id, status FROM RestaurantOrder
-          WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
-        [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES],
-      );
-      for (const order of open) {
-        const from = String(order.status) as OrderStatus;
-        if (!canMoveOrder(from, "completed")) continue;
-        await execute(
-          `UPDATE RestaurantOrder SET status = 'completed', completedAt = NOW()
-            WHERE tenantId = ? AND id = ? AND status = ?`,
-          [table.tenantId, order.id, from],
-        );
+      const issued = await issueTableBill(table, "generated");
+      if (!issued) {
+        return {
+          ok: false as const,
+          error: "There is no open order on this table, or its bill was already generated.",
+        };
       }
-      const still = await queryOne<any>(
-        `SELECT COUNT(*) AS total FROM RestaurantOrder
-          WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
-        [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES],
-      );
-      const tableFreed = asNumber(still?.total) === 0;
-      if (tableFreed) {
-        await execute(
-          "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
-          [table.tenantId, table.id],
-        );
-        const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
-        await completeTableGuests(table.tenantId, table.id);
-        await seatNextGuest(table.tenantId);
-      }
-
-      const [settings, restaurant, billProfile] = await Promise.all([
-        loadSettings(table.tenantId),
-        restaurantProfile(table.tenantId),
-        loadBillProfile(table.tenantId),
-      ]);
-      const amountLabel = formatMoney(bill.totalMinor, settings.currency);
-      let whatsapp: BillWaOutcome = { state: "no_phone", detail: "No WhatsApp number on this bill" };
-      if (bill.phone) {
-        try {
-          const { billPdfBytes } = await import("../components/restaurant/floor/bill-pdf");
-          const bytes = await billPdfBytes(
-            billProfile,
-            {
-              orderNo: bill.orderNos[0] ?? 0,
-              tableName: bill.tableName,
-              guestName: bill.guestName,
-              createdAt: bill.createdAt,
-              lines: bill.lines,
-              subtotalMinor: bill.subtotalMinor,
-              serviceMinor: bill.serviceMinor,
-              taxMinor: bill.taxMinor,
-              taxLines: bill.taxLines,
-              discountMinor: bill.discountMinor,
-              totalMinor: bill.totalMinor,
-              paidMinor: bill.paidMinor,
-            },
-            settings.currency,
-          );
-          whatsapp = await deliverBillPdf({
-            tenantId: table.tenantId,
-            phone: bill.phone,
-            guestName: bill.guestName,
-            restaurantName: billProfile.businessName || restaurant.name,
-            tableName: bill.tableName,
-            amountLabel,
-            bytes,
-            filename: `bill-${bill.tableName.replace(/[^A-Za-z0-9-]+/g, "") || "table"}-${bill.orderNos[0] ?? ""}.pdf`,
-            caption: `Your bill from ${billProfile.businessName || restaurant.name} for ${bill.tableName} is ${amountLabel}.`,
-          });
-        } catch (err) {
-          whatsapp = { state: "failed", detail: err instanceof Error ? err.message : "The PDF could not be made" };
-        }
-      }
-
-      try {
-        await ensureBillAlertTable();
-        await execute(
-          `INSERT INTO RestaurantBillAlert
-            (id, tenantId, locationId, tableName, orderNos, guestName, phone, totalMinor, dueMinor, waState, waDetail, createdAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-          [
-            randomUUID(),
-            table.tenantId,
-            table.locationId,
-            bill.tableName.slice(0, 120),
-            bill.orderNos.map((no) => `#${no}`).join(", ").slice(0, 120),
-            bill.guestName.slice(0, 160),
-            bill.phone.slice(0, 32),
-            bill.totalMinor,
-            bill.dueMinor,
-            whatsapp.state,
-            whatsapp.detail.slice(0, 190),
-          ],
-        );
-      } catch (err) {
-        console.error("[restaurant-ops] bill alert not saved", err instanceof Error ? err.message : err);
-      }
-      await notice(
-        table.tenantId,
-        `Bill generated: ${bill.tableName} · ${amountLabel}${whatsapp.state === "accepted" ? " · sent on WhatsApp" : ""}`,
-        "Payments",
-      );
-
       return {
         ok: true as const,
-        bill: billForGuest(bill, settings.currency),
-        tableFreed,
-        whatsapp: whatsapp.state,
+        bill: billForGuest(issued.bill, issued.currency),
+        tableFreed: issued.tableFreed,
+        whatsapp: issued.whatsapp.state,
       };
     } catch (err) {
       return { ok: false as const, error: schemaHint(err) || "The bill could not be created" };
@@ -2008,6 +2136,7 @@ export const listBillAlertsServerFn = createServerFn({ method: "GET" }).handler(
         dueMinor: asNumber(row.dueMinor),
         waState: String(row.waState || ""),
         waDetail: String(row.waDetail || ""),
+        kind: String(row.kind || "generated"),
         createdAt: iso(row.createdAt),
       })),
     };
@@ -2318,6 +2447,217 @@ export const createStaffOrderServerFn = createServerFn({ method: "POST" })
     }
   });
 
+let orderColumns: Promise<void> | null = null;
+/** Bill and add-on markers on orders and lines. Added once, on first use. */
+function ensureOrderColumns(): Promise<void> {
+  if (!orderColumns) {
+    orderColumns = (async () => {
+      for (const sql of [
+        "ALTER TABLE RestaurantOrder ADD COLUMN billedAt DATETIME NULL",
+        "ALTER TABLE RestaurantOrder ADD COLUMN lastAddedAt DATETIME NULL",
+        "ALTER TABLE RestaurantOrderLine ADD COLUMN batch INT NOT NULL DEFAULT 0",
+      ]) {
+        try {
+          await execute(sql);
+        } catch {
+          /* column already exists */
+        }
+      }
+    })();
+  }
+  return orderColumns;
+}
+
+/**
+ * Prices menu items onto an order that is already locked FOR UPDATE, using the
+ * current rates for the new dishes only. `batch` marks the lines as a later
+ * round so the kitchen can see what was added.
+ */
+async function appendLinesLocked(
+  conn: { query: (sql: string, params?: unknown[]) => Promise<any> },
+  tenantId: string,
+  row: any,
+  lines: { itemId: string; quantity: number; note: string }[],
+  locationId: string | null,
+  batch: boolean,
+): Promise<void> {
+  const orderId = String(row.id);
+  const existing = await conn.query(
+    "SELECT COUNT(*) AS total, COALESCE(MAX(batch), 0) AS lastBatch FROM RestaurantOrderLine WHERE orderId = ?",
+    [orderId],
+  );
+  if (asNumber(existing?.[0]?.total) + lines.length > 40) {
+    throw new FloorError("An order can have at most 40 dishes");
+  }
+  const lineBatch = batch ? asNumber(existing?.[0]?.lastBatch) + 1 : 0;
+  const ids = [...new Set(lines.map((line) => line.itemId))];
+  const locked = await conn.query(
+    `SELECT i.id, i.name, i.priceMinor, i.state, i.dietType, c.showOnQr
+     FROM RestaurantMenuItem i
+     LEFT JOIN RestaurantMenuCategory c ON c.id = i.categoryId AND c.tenantId = i.tenantId
+     WHERE i.tenantId = ? AND i.locationId <=> ? AND i.id IN (${ids.map(() => "?").join(", ")})
+     FOR UPDATE`,
+    [tenantId, locationId, ...ids],
+  );
+  const lockedRows = (Array.isArray(locked) ? locked : []) as {
+    id: unknown;
+    name: unknown;
+    priceMinor: unknown;
+    state: unknown;
+    dietType: unknown;
+    showOnQr: unknown;
+  }[];
+  const lockedById = new Map(lockedRows.map((item) => [String(item.id), item]));
+  const soldOut: string[] = [];
+  const priced: {
+    itemId: string;
+    name: string;
+    diet: string;
+    unit: number;
+    quantity: number;
+    note: string;
+  }[] = [];
+  for (const line of lines) {
+    const item = lockedById.get(line.itemId);
+    if (!item) throw new FloorError("A dish is no longer on the menu");
+    const hidden = item.showOnQr != null && asNumber(item.showOnQr) === 0;
+    if (String(item.state) !== "available" || hidden) soldOut.push(String(item.name));
+    priced.push({
+      itemId: line.itemId,
+      name: String(item.name),
+      diet: String(item.dietType || "veg"),
+      unit: asNumber(item.priceMinor),
+      quantity: line.quantity,
+      note: line.note,
+    });
+  }
+  if (soldOut.length) throw new FloorError(soldOutMessage(soldOut), [...new Set(soldOut)]);
+  const settings = mapSettings(
+    (await conn.query("SELECT * FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1", [tenantId]))?.[0],
+  );
+  let taxes: ReturnType<typeof parseGstLines> = [];
+  try {
+    const saved = await conn.query("SELECT taxes FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1", [
+      tenantId,
+    ]);
+    taxes = parseGstLines(saved?.[0]?.taxes);
+  } catch {
+    taxes = [];
+  }
+  const addedSubtotal = priced.reduce((sum, line) => sum + line.unit * line.quantity, 0);
+  const next = extrasOnBill({
+    subtotalMinor: asNumber(row.subtotalMinor),
+    serviceMinor: asNumber(row.serviceMinor),
+    taxMinor: asNumber(row.taxMinor),
+    discountMinor: asNumber(row.discountMinor),
+    totalMinor: asNumber(row.totalMinor),
+    paidMinor: asNumber(row.paidMinor),
+    taxLines: parseTaxDetail(row.taxDetail),
+    addedSubtotalMinor: addedSubtotal,
+    serviceHundredths: settings.serviceHundredths,
+    taxHundredths: settings.taxHundredths,
+    taxes,
+  });
+  if (typeof next === "string") throw new FloorError(next);
+  const refunds = await conn.query(
+    "SELECT COUNT(*) AS total FROM RestaurantOrderPayment WHERE orderId = ? AND refunded = 1",
+    [orderId],
+  );
+  const status = paymentStatusFrom(next.totalMinor, asNumber(row.paidMinor), asNumber(refunds?.[0]?.total) > 0);
+  await conn.query(
+    `UPDATE RestaurantOrder
+       SET subtotalMinor = ?, serviceMinor = ?, taxMinor = ?, discountMinor = ?, totalMinor = ?, paymentStatus = ?
+     WHERE tenantId = ? AND id = ?`,
+    [next.subtotalMinor, next.serviceMinor, next.taxMinor, next.discountMinor, next.totalMinor, status, tenantId, orderId],
+  );
+  try {
+    await conn.query("UPDATE RestaurantOrder SET taxDetail = ? WHERE id = ?", [
+      JSON.stringify(next.taxLines),
+      orderId,
+    ]);
+  } catch {
+    /* The tax breakdown column is added the next time the app starts. */
+  }
+  for (const line of priced) {
+    await conn.query(
+      `INSERT INTO RestaurantOrderLine
+        (id, orderId, tenantId, itemId, name, dietType, unitMinor, quantity, note, lineTotalMinor, batch)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        randomUUID(),
+        orderId,
+        tenantId,
+        line.itemId,
+        line.name,
+        line.diet,
+        line.unit,
+        line.quantity,
+        line.note,
+        line.unit * line.quantity,
+        lineBatch,
+      ],
+    );
+  }
+}
+
+/**
+ * A guest orders more from the table while their bill is still open: the
+ * dishes join that open order instead of starting a new one. Once the bill is
+ * generated or paid, the next order is a new invoice. Returns null when there
+ * is no open order to add to.
+ */
+async function appendDineItems(
+  table: TableRow,
+  lines: { itemId: string; quantity: number; note: string }[],
+  guest: { name: string; phone: string; kitchenNote: string },
+  autoAccept: boolean,
+): Promise<{ id: string; orderNo: number; trackingToken: string } | null> {
+  await ensureOrderColumns();
+  return withTransaction(async (conn) => {
+    const rows = await conn.query(
+      `SELECT * FROM RestaurantOrder
+        WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})
+          AND billedAt IS NULL AND paymentStatus IN ('unpaid', 'partial')
+          AND createdAt >= ?
+        ORDER BY createdAt DESC LIMIT 1 FOR UPDATE`,
+      [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES, new Date(Date.now() - 18 * 3600000)],
+    );
+    const row = rows?.[0];
+    if (!row) return null;
+    await appendLinesLocked(conn, table.tenantId, row, lines, row.locationId ? String(row.locationId) : table.locationId, true);
+    // A finished ticket goes back to the kitchen so the new dishes get cooked.
+    const status = String(row.status);
+    const reopen = status === "ready" || status === "served" ? (autoAccept ? "accepted" : "placed") : status;
+    const sets = ["lastAddedAt = NOW()", "status = ?"];
+    const params: unknown[] = [reopen];
+    if (reopen !== status) sets.push("readyAt = NULL", "servedAt = NULL");
+    if (guest.phone && !row.guestPhone) {
+      sets.push("guestPhone = ?");
+      params.push(guest.phone);
+    }
+    if (guest.name && !row.guestName) {
+      sets.push("guestName = ?");
+      params.push(guest.name);
+    }
+    if (guest.kitchenNote) {
+      sets.push("kitchenNote = ?");
+      params.push(
+        [String(row.kitchenNote || "").trim(), guest.kitchenNote].filter(Boolean).join(" · ").slice(0, 500),
+      );
+    }
+    await conn.query(`UPDATE RestaurantOrder SET ${sets.join(", ")} WHERE tenantId = ? AND id = ?`, [
+      ...params,
+      table.tenantId,
+      String(row.id),
+    ]);
+    return {
+      id: String(row.id),
+      orderNo: asNumber(row.orderNo),
+      trackingToken: String(row.trackingToken),
+    };
+  });
+}
+
 export const addOrderItemsServerFn = createServerFn({ method: "POST" })
   .validator((data: { id?: string; lines?: unknown }) => ({
     id: String(data?.id ?? ""),
@@ -2328,6 +2668,7 @@ export const addOrderItemsServerFn = createServerFn({ method: "POST" })
       const session = await requireFloor("orders.write");
       const lines = normaliseCart(data.lines);
       if (typeof lines === "string") return { ok: false as const, error: lines };
+      await ensureOrderColumns();
       await withTransaction(async (conn) => {
         const rows = await conn.query(
           "SELECT * FROM RestaurantOrder WHERE tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
@@ -2339,139 +2680,14 @@ export const addOrderItemsServerFn = createServerFn({ method: "POST" })
         if (session.locationId && row.locationId && String(row.locationId) !== session.locationId) {
           throw new FloorError("That order is not at your branch");
         }
-        const existing = await conn.query(
-          "SELECT COUNT(*) AS total FROM RestaurantOrderLine WHERE orderId = ?",
-          [data.id],
+        await appendLinesLocked(
+          conn,
+          session.tenantId,
+          row,
+          lines,
+          row.locationId ? String(row.locationId) : session.locationId,
+          false,
         );
-        if (asNumber(existing?.[0]?.total) + lines.length > 40) {
-          throw new FloorError("An order can have at most 40 dishes");
-        }
-        const locationId = row.locationId ? String(row.locationId) : session.locationId;
-        const ids = [...new Set(lines.map((line) => line.itemId))];
-        const locked = await conn.query(
-          `SELECT i.id, i.name, i.priceMinor, i.state, i.dietType, c.showOnQr
-           FROM RestaurantMenuItem i
-           LEFT JOIN RestaurantMenuCategory c ON c.id = i.categoryId AND c.tenantId = i.tenantId
-           WHERE i.tenantId = ? AND i.locationId <=> ? AND i.id IN (${ids.map(() => "?").join(", ")})
-           FOR UPDATE`,
-          [session.tenantId, locationId, ...ids],
-        );
-        const lockedRows = (Array.isArray(locked) ? locked : []) as {
-          id: unknown;
-          name: unknown;
-          priceMinor: unknown;
-          state: unknown;
-          dietType: unknown;
-          showOnQr: unknown;
-        }[];
-        const lockedById = new Map(lockedRows.map((item) => [String(item.id), item]));
-        const soldOut: string[] = [];
-        const priced: {
-          itemId: string;
-          name: string;
-          diet: string;
-          unit: number;
-          quantity: number;
-          note: string;
-        }[] = [];
-        for (const line of lines) {
-          const item = lockedById.get(line.itemId);
-          if (!item) throw new FloorError("A dish is no longer on the menu");
-          const hidden = item.showOnQr != null && asNumber(item.showOnQr) === 0;
-          if (String(item.state) !== "available" || hidden) soldOut.push(String(item.name));
-          priced.push({
-            itemId: line.itemId,
-            name: String(item.name),
-            diet: String(item.dietType || "veg"),
-            unit: asNumber(item.priceMinor),
-            quantity: line.quantity,
-            note: line.note,
-          });
-        }
-        if (soldOut.length) throw new FloorError(soldOutMessage(soldOut), [...new Set(soldOut)]);
-        const settings = mapSettings(
-          (
-            await conn.query("SELECT * FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1", [
-              session.tenantId,
-            ])
-          )?.[0],
-        );
-        let taxes: ReturnType<typeof parseGstLines> = [];
-        try {
-          const saved = await conn.query(
-            "SELECT taxes FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1",
-            [session.tenantId],
-          );
-          taxes = parseGstLines(saved?.[0]?.taxes);
-        } catch {
-          taxes = [];
-        }
-        const addedSubtotal = priced.reduce((sum, line) => sum + line.unit * line.quantity, 0);
-        const next = extrasOnBill({
-          subtotalMinor: asNumber(row.subtotalMinor),
-          serviceMinor: asNumber(row.serviceMinor),
-          taxMinor: asNumber(row.taxMinor),
-          discountMinor: asNumber(row.discountMinor),
-          totalMinor: asNumber(row.totalMinor),
-          paidMinor: asNumber(row.paidMinor),
-          taxLines: parseTaxDetail(row.taxDetail),
-          addedSubtotalMinor: addedSubtotal,
-          serviceHundredths: settings.serviceHundredths,
-          taxHundredths: settings.taxHundredths,
-          taxes,
-        });
-        if (typeof next === "string") throw new FloorError(next);
-        const refunds = await conn.query(
-          "SELECT COUNT(*) AS total FROM RestaurantOrderPayment WHERE orderId = ? AND refunded = 1",
-          [data.id],
-        );
-        const status = paymentStatusFrom(
-          next.totalMinor,
-          asNumber(row.paidMinor),
-          asNumber(refunds?.[0]?.total) > 0,
-        );
-        await conn.query(
-          `UPDATE RestaurantOrder
-             SET subtotalMinor = ?, serviceMinor = ?, taxMinor = ?, discountMinor = ?, totalMinor = ?, paymentStatus = ?
-           WHERE tenantId = ? AND id = ?`,
-          [
-            next.subtotalMinor,
-            next.serviceMinor,
-            next.taxMinor,
-            next.discountMinor,
-            next.totalMinor,
-            status,
-            session.tenantId,
-            data.id,
-          ],
-        );
-        try {
-          await conn.query("UPDATE RestaurantOrder SET taxDetail = ? WHERE id = ?", [
-            JSON.stringify(next.taxLines),
-            data.id,
-          ]);
-        } catch {
-          /* The tax breakdown column is added the next time the app starts. */
-        }
-        for (const line of priced) {
-          await conn.query(
-            `INSERT INTO RestaurantOrderLine
-              (id, orderId, tenantId, itemId, name, dietType, unitMinor, quantity, note, lineTotalMinor)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              randomUUID(),
-              data.id,
-              session.tenantId,
-              line.itemId,
-              line.name,
-              line.diet,
-              line.unit,
-              line.quantity,
-              line.note,
-              line.unit * line.quantity,
-            ],
-          );
-        }
       });
       const order = await readOrder(session.tenantId, data.id);
       if (!order) return { ok: false as const, error: "Order not found" };
@@ -2733,6 +2949,12 @@ export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
         if (status === "paid") becamePaid = true;
       });
       if (becamePaid) {
+        // A paid bill is closed: the guest's next order starts a new invoice.
+        await ensureOrderColumns();
+        await execute(
+          "UPDATE RestaurantOrder SET billedAt = COALESCE(billedAt, NOW()) WHERE tenantId = ? AND id = ?",
+          [session.tenantId, data.id],
+        );
         await settleTableIfPaid(session.tenantId, data.id);
         await notifyPaidBill(session.tenantId, data.id);
       }
@@ -4014,36 +4236,50 @@ export const listNotifyLogServerFn = createServerFn({ method: "GET" }).handler(a
 export const listOrderAlertsServerFn = createServerFn({ method: "GET" }).handler(async () => {
   try {
     const session = await requireFloor(["orders.read", "kitchen.read", "requests.read"]);
+    await ensureOrderColumns();
     const scope = scopeSql(session, "locationId");
+    const since = new Date(Date.now() - 15 * 60000);
     const rows = await query<any>(
-      `SELECT id, orderNo, tableName, service, status, guestName, totalMinor, kitchenNote, createdAt
+      `SELECT id, orderNo, tableName, service, status, guestName, totalMinor, kitchenNote, createdAt, lastAddedAt
          FROM RestaurantOrder
         WHERE tenantId = ? ${scope.sql}
-          AND source = 'qr' AND status IN ('placed', 'accepted')
-          AND createdAt >= ?
-        ORDER BY createdAt ASC
+          AND source = 'qr'
+          AND (
+            (status IN ('placed', 'accepted') AND createdAt >= ?)
+            OR (status IN (${ACTIVE_SQL}) AND lastAddedAt >= ?)
+          )
+        ORDER BY COALESCE(lastAddedAt, createdAt) ASC
         LIMIT 20`,
-      [session.tenantId, ...scope.params, new Date(Date.now() - 15 * 60000)],
+      [session.tenantId, ...scope.params, since, ...ACTIVE_ORDER_STATUSES, since],
     );
     const lines = await linesFor(rows.map((row) => String(row.id)));
     return {
       ok: true as const,
       canAccept: floorAllows(session.role, "orders.write"),
-      orders: rows.map((row) => ({
-        id: String(row.id),
-        orderNo: asNumber(row.orderNo),
-        tableName: tableDisplay(row.tableName, row.service),
-        status: String(row.status),
-        guestName: String(row.guestName || ""),
-        totalMinor: asNumber(row.totalMinor),
-        kitchenNote: String(row.kitchenNote || ""),
-        createdAt: iso(row.createdAt),
-        lines: (lines.get(String(row.id)) ?? []).map((line) => ({
-          quantity: line.quantity,
-          name: line.name,
-          note: line.note,
-        })),
-      })),
+      orders: rows.map((row) => {
+        const all = lines.get(String(row.id)) ?? [];
+        const round = all.reduce((max, line) => Math.max(max, line.batch), 0);
+        const added = round > 0 && Boolean(row.lastAddedAt);
+        const shown = added ? all.filter((line) => line.batch === round) : all;
+        return {
+          id: String(row.id),
+          /** Changes with each round of added dishes, so each round alerts once. */
+          alertKey: `${String(row.id)}:${round}`,
+          added,
+          orderNo: asNumber(row.orderNo),
+          tableName: tableDisplay(row.tableName, row.service),
+          status: String(row.status),
+          guestName: String(row.guestName || ""),
+          totalMinor: asNumber(row.totalMinor),
+          kitchenNote: String(row.kitchenNote || ""),
+          createdAt: iso(added ? row.lastAddedAt : row.createdAt),
+          lines: shown.map((line) => ({
+            quantity: line.quantity,
+            name: line.name,
+            note: line.note,
+          })),
+        };
+      }),
     };
   } catch (err) {
     return fail(err);
@@ -4579,6 +4815,7 @@ export const claimDinePaymentServerFn = createServerFn({ method: "POST" })
       if (balanceMinor(asNumber(row.totalMinor), asNumber(row.paidMinor)) <= 0) {
         return { ok: true as const, paid: true };
       }
+      await ensureOrderColumns();
       const markedPaid = await withTransaction(async (conn) => {
         const rows = await conn.query(
           "SELECT * FROM RestaurantOrder WHERE trackingToken = ? LIMIT 1 FOR UPDATE",
@@ -4587,7 +4824,7 @@ export const claimDinePaymentServerFn = createServerFn({ method: "POST" })
         const locked = rows?.[0];
         if (!locked) throw new FloorError("This order link is not valid");
         const due = balanceMinor(asNumber(locked.totalMinor), asNumber(locked.paidMinor));
-        if (locked.status === "cancelled" || due <= 0) return false;
+        if (locked.status === "cancelled" || due <= 0) return null;
         const reference = data.reference || "UPI";
         await conn.query(
           `INSERT INTO RestaurantOrderPayment
@@ -4601,17 +4838,54 @@ export const claimDinePaymentServerFn = createServerFn({ method: "POST" })
            WHERE id = ?`,
           [asNumber(locked.paidMinor) + due, reference, locked.id],
         );
-        return true;
+        return {
+          tableId: locked.tableId ? String(locked.tableId) : "",
+          wasBilled: Boolean(locked.billedAt),
+        };
       });
       if (markedPaid) {
-        await notice(
-          String(row.tenantId),
-          `Payment received: order #${asNumber(row.orderNo)} ${String(row.tableName || "")}`.trim(),
-          "Payments",
-          String(row.id),
-        );
-        await settleTableIfPaid(String(row.tenantId), String(row.id));
-        await notifyPaidBill(String(row.tenantId), String(row.id));
+        const tenantId = String(row.tenantId);
+        const orderId = String(row.id);
+        // Paying counts as the bill: issue it (PDF on WhatsApp, staff pop-up)
+        // unless the guest already generated it, then send the paid copy.
+        let issued = false;
+        if (markedPaid.tableId && !markedPaid.wasBilled) {
+          const tableRow = await queryOne<any>(
+            `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken, assignedStaffId
+               FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1`,
+            [tenantId, markedPaid.tableId],
+          );
+          if (tableRow) issued = Boolean(await issueTableBill(mapTable(tableRow), "paid", orderId));
+        }
+        if (!issued) {
+          await execute(
+            "UPDATE RestaurantOrder SET billedAt = COALESCE(billedAt, NOW()) WHERE tenantId = ? AND id = ?",
+            [tenantId, orderId],
+          );
+          await settleTableIfPaid(tenantId, orderId);
+          const whatsapp = await notifyPaidBill(tenantId, orderId);
+          const paidOrder = await readOrder(tenantId, orderId);
+          if (paidOrder) {
+            await recordBillAlert({
+              tenantId,
+              locationId: null,
+              tableName: paidOrder.tableName,
+              orderNos: [paidOrder.orderNo],
+              guestName: paidOrder.guestName,
+              phone: paidOrder.guestPhone,
+              totalMinor: paidOrder.totalMinor,
+              dueMinor: paidOrder.balanceMinor,
+              whatsapp: whatsapp ?? { state: "no_phone", detail: "No WhatsApp number on this bill" },
+              kind: "paid",
+            });
+          }
+          await notice(
+            tenantId,
+            `Payment received: order #${asNumber(row.orderNo)} ${String(row.tableName || "")}`.trim(),
+            "Payments",
+            orderId,
+          );
+        }
       }
       return { ok: true as const, paid: true };
     } catch (err) {
