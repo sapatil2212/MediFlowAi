@@ -1,5 +1,16 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Bell } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  Bell,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Eye,
+  FileText,
+  Pencil,
+  Search,
+  Trash2,
+} from "lucide-react";
 
 import {
   addOrderItemsServerFn,
@@ -24,6 +35,7 @@ import {
   markFloorNoticeReadServerFn,
   recordOrderPaymentServerFn,
   refundOrderPaymentServerFn,
+  updateOrderPaymentServerFn,
   resolveAllStaffRequestsServerFn,
   saveFloorTableServerFn,
   saveNotifyTemplateServerFn,
@@ -49,6 +61,7 @@ import {
   nextOrderStatus,
   noticeRecordMissing,
   orderColumn,
+  PAYMENT_METHODS,
   requestLabel,
   type NotifyEvent,
   type OrderStatus,
@@ -521,11 +534,13 @@ function OrderDrawer({
   role,
   onClose,
   missingCopy,
+  centered,
 }: {
   id: string;
   role: string;
   onClose: () => void;
   missingCopy?: string | null;
+  centered?: boolean;
 }) {
   const [order, setOrder] = useState<
     | (OrderCard & {
@@ -571,7 +586,7 @@ function OrderDrawer({
   }
   if (!order)
     return (
-      <Overlay onClose={onClose}>
+      <Overlay onClose={onClose} centered={centered}>
         <Note text={error || "Loading…"} />
       </Overlay>
     );
@@ -659,7 +674,7 @@ function OrderDrawer({
     popup.print();
   }
   return (
-    <Overlay onClose={onClose}>
+    <Overlay onClose={onClose} centered={centered}>
       <div className="space-y-4">
         <div>
           <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
@@ -864,7 +879,40 @@ function labelFor(status: OrderStatus) {
   return status;
 }
 
-function Overlay({ children, onClose }: { children: ReactNode; onClose: () => void }) {
+function Overlay({
+  children,
+  onClose,
+  centered,
+}: {
+  children: ReactNode;
+  onClose: () => void;
+  centered?: boolean;
+}) {
+  if (centered) {
+    return (
+      <div
+        className="fixed inset-0 z-[140] flex items-end justify-center bg-zinc-950/40 p-4 sm:items-center"
+        onClick={onClose}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl bg-white p-5 shadow-xl"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="mb-4 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-zinc-200 text-sm font-bold text-zinc-500"
+          >
+            ×
+          </button>
+          {children}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="fixed inset-0 z-[140] flex justify-end bg-zinc-950/30" onClick={onClose}>
       <div
@@ -1747,6 +1795,8 @@ function PaymentsBoard({ role }: { role: string }) {
   const [openId, setOpenId] = useState<string | null>(null);
   const [collectId, setCollectId] = useState<string | null>(null);
   const [range, setRange] = useState("today");
+  const [fromDate, setFromDate] = useState(todayLocalIso);
+  const [toDate, setToDate] = useState(todayLocalIso);
   const [billQuery, setBillQuery] = useState("");
   const [payments, setPayments] = useState<Awaited<
     ReturnType<typeof listFloorPaymentsServerFn>
@@ -1758,10 +1808,13 @@ function PaymentsBoard({ role }: { role: string }) {
   }, []);
   useFloorPoll(loadBills, 8000);
   const loadPayments = useCallback(async () => {
-    const res = await listFloorPaymentsServerFn({ data: { range } });
+    const res = await listFloorPaymentsServerFn({ data: { range, from: fromDate, to: toDate } });
     if (!res.ok) setError(res.error);
-    else setPayments(res);
-  }, [range]);
+    else {
+      setError(null);
+      setPayments(res);
+    }
+  }, [range, fromDate, toDate]);
   useEffect(() => {
     void loadPayments();
   }, [loadPayments]);
@@ -1897,37 +1950,24 @@ function PaymentsBoard({ role }: { role: string }) {
         ))}
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {[
-          ["today", "Today"],
-          ["7", "7 days"],
-          ["30", "30 days"],
-          ["90", "90 days"],
-        ].map(([id, label]) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => setRange(id)}
-            className={`rounded-full px-3 py-1 text-xs font-semibold ${range === id ? "bg-emerald-500 text-white" : "bg-emerald-50 text-emerald-800"}`}
-          >
-            {label}
-          </button>
-        ))}
-        <ExportButtons
-          filename="restaurant-payments"
-          rows={
-            payments && payments.ok
-              ? payments.payments.map((payment) => ({
-                  order: payment.orderNo,
-                  table: payment.tableName,
-                  method: payment.method,
-                  amount: formatMoney(payment.amountMinor, payments.currency),
-                  reference: payment.reference,
-                  when: payment.createdAt ? new Date(payment.createdAt).toLocaleString() : "",
-                  refunded: payment.refunded ? "yes" : "no",
-                }))
-              : []
-          }
-        />
+        <select
+          value={range}
+          onChange={(event) => setRange(event.target.value)}
+          aria-label="Date range"
+          className="rounded-full border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700 focus:border-zinc-400 focus:outline-none"
+        >
+          <option value="today">Today</option>
+          <option value="7">Last 7 days</option>
+          <option value="30">Last 30 days</option>
+          <option value="90">Last 90 days</option>
+          <option value="custom">Custom range</option>
+        </select>
+        {range === "custom" ? (
+          <>
+            <DatePick label="From" value={fromDate} max={toDate} onChange={setFromDate} />
+            <DatePick label="To" value={toDate} min={fromDate} onChange={setToDate} />
+          </>
+        ) : null}
       </div>
       {payments && payments.ok ? (
         <>
@@ -1946,49 +1986,27 @@ function PaymentsBoard({ role }: { role: string }) {
               </div>
             ))}
           </div>
-          <h2 className="text-sm font-semibold">Recent payments</h2>
-          <ul className="space-y-2">
-            {payments.payments.map((payment) => (
-              <li
-                key={payment.id}
-                className={`rounded-2xl border bg-white px-4 py-3 text-xs ${payment.refunded ? "line-through text-zinc-400" : ""}`}
-              >
-                <button
-                  type="button"
-                  className="font-semibold"
-                  onClick={() => setOpenId(payment.orderId)}
-                >
-                  #{payment.orderNo} · {payment.tableName}
-                </button>
-                <p>
-                  {payment.method} · {formatMoney(payment.amountMinor, payments.currency)}
-                  {payment.reference ? ` · ${payment.reference}` : ""}
-                  {payment.refunded ? " · refunded" : ""}
-                </p>
-                <p className="text-zinc-400">
-                  {payment.createdAt ? new Date(payment.createdAt).toLocaleString() : ""}
-                </p>
-                {payment.refunded ? null : (
-                  <button
-                    type="button"
-                    className="mt-1 cursor-pointer font-bold text-brand"
-                    onClick={() => void billPdf(payment.orderId)}
-                  >
-                    Download bill PDF
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
+          <PaymentsTable
+            data={payments}
+            role={role}
+            onView={(orderId) => setOpenId(orderId)}
+            onBill={(orderId) => void billPdf(orderId)}
+            onChanged={() => {
+              void loadBills();
+              void loadPayments();
+            }}
+          />
         </>
       ) : null}
       {openId ? (
         <OrderDrawer
           id={openId}
           role={role}
+          centered
           onClose={() => {
             setOpenId(null);
             void loadBills();
+            void loadPayments();
           }}
         />
       ) : null}
@@ -2005,6 +2023,706 @@ function PaymentsBoard({ role }: { role: string }) {
         />
       ) : null}
     </section>
+  );
+}
+
+function isoDay(year: number, monthIndex: number, day: number) {
+  return `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function todayLocalIso() {
+  const now = new Date();
+  return isoDay(now.getFullYear(), now.getMonth(), now.getDate());
+}
+
+function shownDay(iso: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  return match ? `${match[3]}-${match[2]}-${match[1]}` : iso;
+}
+
+function DatePick({
+  label,
+  value,
+  min,
+  max,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  min?: string;
+  max?: string;
+  onChange: (iso: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const parsed = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  const [view, setView] = useState(() => {
+    const base = parsed ? new Date(Number(parsed[1]), Number(parsed[2]) - 1, 1) : new Date();
+    return { year: base.getFullYear(), month: base.getMonth() };
+  });
+  const first = new Date(view.year, view.month, 1);
+  const total = new Date(view.year, view.month + 1, 0).getDate();
+  const cells: Array<number | null> = [
+    ...Array.from({ length: first.getDay() }, () => null),
+    ...Array.from({ length: total }, (_, index) => index + 1),
+  ];
+  const today = todayLocalIso();
+  function move(delta: number) {
+    const next = new Date(view.year, view.month + delta, 1);
+    setView({ year: next.getFullYear(), month: next.getMonth() });
+  }
+  return (
+    <div>
+      <button
+        type="button"
+        aria-label={`${label} date`}
+        aria-expanded={open}
+        onClick={() => {
+          if (!open && parsed) setView({ year: Number(parsed[1]), month: Number(parsed[2]) - 1 });
+          setOpen((current) => !current);
+        }}
+        className="flex cursor-pointer items-center gap-2 rounded-full border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700"
+      >
+        <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">{label}</span>
+        {shownDay(value)}
+      </button>
+      <FloatingMenu
+        open={open}
+        onClose={() => setOpen(false)}
+        matchWidth={false}
+        menuWidth={280}
+        estimatedHeight={330}
+        className="rounded-3xl border border-zinc-200 bg-white p-3 shadow-xl"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            aria-label="Previous month"
+            onClick={() => move(-1)}
+            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-zinc-200 text-zinc-600"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <p className="text-sm font-semibold text-zinc-900">
+            {first.toLocaleString("en-GB", { month: "long", year: "numeric" })}
+          </p>
+          <button
+            type="button"
+            aria-label="Next month"
+            onClick={() => move(1)}
+            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-zinc-200 text-zinc-600"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="mt-3 grid grid-cols-7 gap-1 text-center text-[10px] font-semibold uppercase text-zinc-400">
+          {["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].map((day) => (
+            <span key={day}>{day}</span>
+          ))}
+        </div>
+        <div className="mt-1 grid grid-cols-7 gap-1">
+          {cells.map((day, index) => {
+            if (!day) return <span key={`gap-${index}`} />;
+            const iso = isoDay(view.year, view.month, day);
+            const blocked = (!!min && iso < min) || (!!max && iso > max);
+            return (
+              <button
+                key={iso}
+                type="button"
+                disabled={blocked}
+                onClick={() => {
+                  onChange(iso);
+                  setOpen(false);
+                }}
+                className={`h-8 cursor-pointer rounded-lg text-xs font-semibold disabled:cursor-not-allowed disabled:text-zinc-300 ${
+                  iso === value
+                    ? "bg-zinc-900 text-white"
+                    : iso === today
+                      ? "bg-emerald-50 text-emerald-700"
+                      : "text-zinc-700 hover:bg-zinc-100"
+                }`}
+              >
+                {day}
+              </button>
+            );
+          })}
+        </div>
+      </FloatingMenu>
+    </div>
+  );
+}
+
+const EXPORT_KINDS = [
+  ["pdf", "PDF"],
+  ["xlsx", "Excel"],
+  ["csv", "CSV"],
+  ["txt", "TXT"],
+  ["doc", "Word"],
+] as const;
+
+function ExportMenu({ filename, rows }: { filename: string; rows: ExportRow[] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+        className="flex cursor-pointer items-center gap-1.5 rounded-full border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700"
+      >
+        <Download className="h-3.5 w-3.5" />
+        Export
+        <ChevronDown className="h-3 w-3 text-zinc-400" />
+      </button>
+      <FloatingMenu
+        open={open}
+        onClose={() => setOpen(false)}
+        align="right"
+        matchWidth={false}
+        menuWidth={160}
+        estimatedHeight={210}
+        className="rounded-2xl border border-zinc-200 bg-white p-1.5 shadow-xl"
+      >
+        {EXPORT_KINDS.map(([kind, label]) => (
+          <button
+            key={kind}
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              void exportTable(filename, rows, kind);
+            }}
+            className="block w-full cursor-pointer rounded-xl px-3 py-2 text-left text-xs font-semibold text-zinc-700 hover:bg-zinc-100"
+          >
+            {label}
+          </button>
+        ))}
+      </FloatingMenu>
+    </div>
+  );
+}
+
+type PaymentsResult = Extract<Awaited<ReturnType<typeof listFloorPaymentsServerFn>>, { ok: true }>;
+type PaymentRow = PaymentsResult["payments"][number];
+
+const PAGE_SIZES = [10, 25, 50];
+
+function methodTone(method: string) {
+  if (method === "cash") return "bg-amber-50 text-amber-800 border-amber-100";
+  if (method === "upi") return "bg-violet-50 text-violet-800 border-violet-100";
+  if (method === "card") return "bg-sky-50 text-sky-800 border-sky-100";
+  if (method === "online") return "bg-teal-50 text-teal-800 border-teal-100";
+  return "bg-zinc-50 text-zinc-700 border-zinc-200";
+}
+
+function phoneDigits(value: string) {
+  return value.replace(/[^\d]/g, "");
+}
+
+function PaymentsTable({
+  data,
+  role,
+  onView,
+  onBill,
+  onChanged,
+}: {
+  data: PaymentsResult;
+  role: string;
+  onView: (orderId: string) => void;
+  onBill: (orderId: string) => void;
+  onChanged: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [method, setMethod] = useState("all");
+  const [status, setStatus] = useState("all");
+  const [sort, setSort] = useState("newest");
+  const [pageSize, setPageSize] = useState(10);
+  const [page, setPage] = useState(1);
+  const [editing, setEditing] = useState<PaymentRow | null>(null);
+  const [deleting, setDeleting] = useState<PaymentRow | null>(null);
+  const [form, setForm] = useState({ method: "cash", amount: "", reference: "" });
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [flash, setFlash] = useState<string | null>(null);
+  const canEdit = floorAllows(role, "payments.record");
+  const canDelete = floorAllows(role, "payments.refund");
+
+  const rows = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const list = data.payments.filter((payment) => {
+      if (method !== "all" && payment.method !== method) return false;
+      if (status === "received" && payment.refunded) return false;
+      if (status === "deleted" && !payment.refunded) return false;
+      if (!needle) return true;
+      return `${payment.orderNo} ${payment.tableName} ${payment.guestName} ${payment.guestPhone} ${payment.method} ${payment.reference}`
+        .toLowerCase()
+        .includes(needle);
+    });
+    const at = (payment: PaymentRow) => (payment.createdAt ? new Date(payment.createdAt).getTime() : 0);
+    return [...list].sort((a, b) =>
+      sort === "oldest"
+        ? at(a) - at(b)
+        : sort === "highest"
+          ? b.amountMinor - a.amountMinor
+          : sort === "lowest"
+            ? a.amountMinor - b.amountMinor
+            : at(b) - at(a),
+    );
+  }, [data.payments, query, method, status, sort]);
+
+  const live = rows.filter((payment) => !payment.refunded);
+  const collected = live.reduce((sum, payment) => sum + payment.amountMinor, 0);
+  const deletedCount = rows.length - live.length;
+  const pages = Math.max(1, Math.ceil(rows.length / pageSize));
+  const current = Math.min(page, pages);
+  const visible = rows.slice((current - 1) * pageSize, current * pageSize);
+  const filtered = query.trim() !== "" || method !== "all" || status !== "all";
+  const fieldClass =
+    "rounded-full border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700 focus:border-zinc-400 focus:outline-none";
+
+  function openEdit(payment: PaymentRow) {
+    setError(null);
+    setForm({
+      method: payment.method,
+      amount: minorToMajor(payment.amountMinor),
+      reference: payment.reference,
+    });
+    setEditing(payment);
+  }
+
+  async function saveEdit() {
+    if (!editing || busy) return;
+    setBusy(true);
+    setError(null);
+    const res = await updateOrderPaymentServerFn({
+      data: {
+        id: editing.orderId,
+        paymentId: editing.id,
+        method: form.method,
+        amount: form.amount,
+        reference: form.reference,
+      },
+    });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setEditing(null);
+    setFlash(`Payment for #${editing.orderNo} updated.`);
+    onChanged();
+  }
+
+  async function confirmDelete() {
+    if (!deleting || busy) return;
+    setBusy(true);
+    setError(null);
+    const res = await refundOrderPaymentServerFn({
+      data: { id: deleting.orderId, paymentId: deleting.id },
+    });
+    setBusy(false);
+    if (!res.ok) {
+      setError(res.error);
+      return;
+    }
+    setDeleting(null);
+    setFlash(`Payment for #${deleting.orderNo} deleted. The bill balance is due again.`);
+    onChanged();
+  }
+
+  function exportRows() {
+    return rows.map((payment) => ({
+      order: payment.orderNo,
+      table: payment.tableName,
+      guest: payment.guestName,
+      phone: payment.guestPhone,
+      method: payment.method,
+      amount: formatMoney(payment.amountMinor, data.currency),
+      reference: payment.reference,
+      when: payment.createdAt ? new Date(payment.createdAt).toLocaleString() : "",
+      status: payment.refunded ? "deleted" : "received",
+    }));
+  }
+
+  const stats = [
+    {
+      label: "Collected",
+      value: formatMoney(collected, data.currency),
+      tone: "border-emerald-200/70 bg-emerald-50/70 text-emerald-900",
+    },
+    {
+      label: "Payments",
+      value: String(live.length),
+      tone: "border-sky-200/70 bg-sky-50/70 text-sky-900",
+    },
+    {
+      label: "Average",
+      value: formatMoney(live.length ? Math.round(collected / live.length) : 0, data.currency),
+      tone: "border-violet-200/70 bg-violet-50/70 text-violet-900",
+    },
+    { label: "Deleted", value: String(deletedCount), tone: "border-rose-200/70 bg-rose-50/70 text-rose-900" },
+  ];
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-zinc-900">Recent payments</h2>
+          <p className="text-xs text-zinc-500">Every collection in this range, with the guest who paid.</p>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {stats.map((stat) => (
+          <div key={stat.label} className={`rounded-2xl border p-3 ${stat.tone}`}>
+            <p className="text-[10px] font-bold uppercase tracking-wider opacity-60">{stat.label}</p>
+            <p className="text-lg font-bold">{stat.value}</p>
+          </div>
+        ))}
+      </div>
+      {flash ? (
+        <p
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800"
+        >
+          {flash}
+          <button type="button" onClick={() => setFlash(null)} className="cursor-pointer font-bold">
+            Dismiss
+          </button>
+        </p>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="relative min-w-[200px] flex-1">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+          <input
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setPage(1);
+            }}
+            placeholder="Search order, table, guest, phone or reference"
+            aria-label="Search payments"
+            className={`${fieldClass} w-full pl-8`}
+          />
+        </label>
+        <select
+          value={method}
+          onChange={(event) => {
+            setMethod(event.target.value);
+            setPage(1);
+          }}
+          aria-label="Filter by method"
+          className={fieldClass}
+        >
+          <option value="all">All methods</option>
+          {PAYMENT_METHODS.map((item) => (
+            <option key={item} value={item}>
+              {item}
+            </option>
+          ))}
+        </select>
+        <select
+          value={status}
+          onChange={(event) => {
+            setStatus(event.target.value);
+            setPage(1);
+          }}
+          aria-label="Filter by status"
+          className={fieldClass}
+        >
+          <option value="all">All statuses</option>
+          <option value="received">Received</option>
+          <option value="deleted">Deleted</option>
+        </select>
+        <select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="Sort" className={fieldClass}>
+          <option value="newest">Newest first</option>
+          <option value="oldest">Oldest first</option>
+          <option value="highest">Highest amount</option>
+          <option value="lowest">Lowest amount</option>
+        </select>
+        <ExportMenu filename="restaurant-payments" rows={exportRows()} />
+        {filtered ? (
+          <button
+            type="button"
+            onClick={() => {
+              setQuery("");
+              setMethod("all");
+              setStatus("all");
+              setPage(1);
+            }}
+            className="cursor-pointer rounded-full px-3 py-2 text-xs font-bold text-zinc-500 underline"
+          >
+            Clear
+          </button>
+        ) : null}
+      </div>
+      <div className="overflow-x-auto rounded-2xl border border-zinc-200 bg-white">
+        <table className="w-full min-w-[820px] text-left text-xs">
+          <thead className="bg-zinc-50 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+            <tr>
+              <th className="px-4 py-3">Payment</th>
+              <th className="px-4 py-3">Details</th>
+              <th className="px-4 py-3">Contact</th>
+              <th className="px-4 py-3">Status</th>
+              <th className="px-4 py-3 text-right">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-zinc-100">
+            {visible.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="px-4 py-10 text-center text-zinc-400">
+                  {filtered ? "No payment matches these filters." : "No payments in this range."}
+                </td>
+              </tr>
+            ) : null}
+            {visible.map((payment) => (
+              <tr key={payment.id} className={payment.refunded ? "bg-zinc-50/60" : "hover:bg-zinc-50/60"}>
+                <td className="px-4 py-3 align-top">
+                  <p className="font-bold text-zinc-900">
+                    #{payment.orderNo} · {payment.tableName || "Counter"}
+                  </p>
+                  <p className="mt-1 flex flex-wrap items-center gap-1.5 text-zinc-500">
+                    <span
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${methodTone(payment.method)}`}
+                    >
+                      {payment.method}
+                    </span>
+                    {payment.reference ? <span className="break-all">Ref {payment.reference}</span> : null}
+                  </p>
+                </td>
+                <td className="px-4 py-3 align-top">
+                  <p className={`text-sm font-bold ${payment.refunded ? "text-zinc-400 line-through" : "text-zinc-900"}`}>
+                    {formatMoney(payment.amountMinor, data.currency)}
+                  </p>
+                  <p className="mt-0.5 text-zinc-500">
+                    {payment.createdAt ? new Date(payment.createdAt).toLocaleString() : "Time not recorded"}
+                  </p>
+                  <p className="text-[11px] text-zinc-400">
+                    Bill {formatMoney(payment.orderTotalMinor, data.currency)} · paid{" "}
+                    {formatMoney(payment.orderPaidMinor, data.currency)}
+                  </p>
+                </td>
+                <td className="px-4 py-3 align-top">
+                  <p className="font-semibold text-zinc-800">{payment.guestName || "Guest"}</p>
+                  {payment.guestPhone ? (
+                    <p className="mt-0.5 flex flex-wrap gap-x-2 text-zinc-500">
+                      <a href={`tel:${payment.guestPhone}`} className="font-semibold text-zinc-700 underline">
+                        {payment.guestPhone}
+                      </a>
+                      <a
+                        href={`https://wa.me/${phoneDigits(payment.guestPhone)}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="font-bold text-emerald-700"
+                      >
+                        WhatsApp
+                      </a>
+                    </p>
+                  ) : (
+                    <p className="mt-0.5 text-zinc-400">No phone saved</p>
+                  )}
+                </td>
+                <td className="px-4 py-3 align-top">
+                  <span
+                    className={`inline-block rounded-full px-2.5 py-1 text-[10px] font-bold uppercase ${
+                      payment.refunded ? "bg-rose-50 text-rose-600" : "bg-emerald-50 text-emerald-700"
+                    }`}
+                  >
+                    {payment.refunded ? "Deleted" : "Received"}
+                  </span>
+                </td>
+                <td className="px-4 py-3 align-top">
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onView(payment.orderId)}
+                      title="View bill"
+                      aria-label={`View bill #${payment.orderNo}`}
+                      className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-zinc-200 text-zinc-600 hover:bg-zinc-50"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                    </button>
+                    {!payment.refunded ? (
+                      <button
+                        type="button"
+                        onClick={() => onBill(payment.orderId)}
+                        title="Download bill PDF"
+                        aria-label={`Download bill #${payment.orderNo}`}
+                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-zinc-200 text-zinc-600 hover:bg-zinc-50"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
+                    {canEdit && !payment.refunded ? (
+                      <button
+                        type="button"
+                        onClick={() => openEdit(payment)}
+                        title="Edit payment"
+                        aria-label={`Edit payment #${payment.orderNo}`}
+                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-sky-200 text-sky-700 hover:bg-sky-50"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
+                    {canDelete && !payment.refunded ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setError(null);
+                          setDeleting(payment);
+                        }}
+                        title="Delete payment"
+                        aria-label={`Delete payment #${payment.orderNo}`}
+                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-rose-200 text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    ) : null}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-zinc-500">
+        <p>
+          {rows.length === 0
+            ? "0 payments"
+            : `${(current - 1) * pageSize + 1}–${Math.min(current * pageSize, rows.length)} of ${rows.length}`}
+          {data.payments.length >= 200 ? " · showing the latest 200, narrow the date range for older ones" : ""}
+        </p>
+        <div className="flex items-center gap-2">
+          <select
+            value={pageSize}
+            onChange={(event) => {
+              setPageSize(Number(event.target.value));
+              setPage(1);
+            }}
+            aria-label="Rows per page"
+            className={fieldClass}
+          >
+            {PAGE_SIZES.map((size) => (
+              <option key={size} value={size}>
+                {size} per page
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            disabled={current <= 1}
+            onClick={() => setPage(current - 1)}
+            aria-label="Previous page"
+            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <span className="font-semibold text-zinc-700">
+            {current} / {pages}
+          </span>
+          <button
+            type="button"
+            disabled={current >= pages}
+            onClick={() => setPage(current + 1)}
+            aria-label="Next page"
+            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-zinc-200 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+      {editing ? (
+        <CenterModal title={`Edit payment · #${editing.orderNo}`} onClose={() => setEditing(null)}>
+          <p className="text-xs text-zinc-500">
+            {editing.tableName || "Counter"} · {editing.guestName || "Guest"}. The bill balance updates with the new amount.
+          </p>
+          <div className="mt-3">
+            <Note text={error} />
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+              Amount
+              <input
+                value={form.amount}
+                onChange={(event) => setForm({ ...form, amount: event.target.value })}
+                aria-label="Amount"
+                className="mt-1 w-full rounded-full border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-800 focus:border-zinc-400 focus:outline-none"
+              />
+            </label>
+            <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+              Method
+              <select
+                value={form.method}
+                onChange={(event) => setForm({ ...form, method: event.target.value })}
+                aria-label="Payment method"
+                className="mt-1 w-full rounded-full border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-800 focus:border-zinc-400 focus:outline-none"
+              >
+                {PAYMENT_METHODS.map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label className="mt-3 block text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+            Reference
+            <input
+              value={form.reference}
+              onChange={(event) => setForm({ ...form, reference: event.target.value })}
+              placeholder="UPI or card reference"
+              aria-label="Reference"
+              className="mt-1 w-full rounded-full border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-800 focus:border-zinc-400 focus:outline-none"
+            />
+          </label>
+          <div className="mt-4 flex gap-2">
+            <button
+              type="button"
+              onClick={() => setEditing(null)}
+              className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-sm font-bold text-zinc-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void saveEdit()}
+              className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+            >
+              {busy ? "Saving…" : "Save changes"}
+            </button>
+          </div>
+        </CenterModal>
+      ) : null}
+      {deleting ? (
+        <CenterModal title="Delete this payment?" onClose={() => setDeleting(null)}>
+          <p className="text-sm text-zinc-600">
+            {formatMoney(deleting.amountMinor, data.currency)} by {deleting.method} for #{deleting.orderNo} ·{" "}
+            {deleting.tableName || "Counter"} will be removed from collections. The bill shows that amount as due again.
+            The entry stays in this list marked Deleted, so your records keep a trail.
+          </p>
+          <div className="mt-3">
+            <Note text={error} />
+          </div>
+          <div className="mt-4 flex gap-2">
+            <button
+              type="button"
+              onClick={() => setDeleting(null)}
+              className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-sm font-bold text-zinc-700"
+            >
+              Keep payment
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void confirmDelete()}
+              className="flex-1 cursor-pointer rounded-full bg-rose-600 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+            >
+              {busy ? "Deleting…" : "Delete payment"}
+            </button>
+          </div>
+        </CenterModal>
+      ) : null}
+    </div>
   );
 }
 

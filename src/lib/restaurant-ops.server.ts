@@ -3575,24 +3575,48 @@ export const listMenuForOrderServerFn = createServerFn({ method: "GET" }).handle
 });
 
 export const listFloorPaymentsServerFn = createServerFn({ method: "POST" })
-  .validator((data: { range?: string }) => ({ range: String(data?.range ?? "today") }))
+  .validator((data: { range?: string; from?: string; to?: string }) => ({
+    range: String(data?.range ?? "today"),
+    from: String(data?.from ?? ""),
+    to: String(data?.to ?? ""),
+  }))
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("payments.read");
       const profile = await restaurantProfile(session.tenantId);
       const days = data.range === "90" ? 90 : data.range === "30" ? 30 : data.range === "7" ? 7 : 1;
-      const end =
+      let end =
         data.range === "today"
           ? new Date(startOfZonedDay(new Date(), profile.timezone).getTime() + 86400000)
           : new Date();
-      const start =
+      let start =
         data.range === "today"
           ? startOfZonedDay(new Date(), profile.timezone)
           : new Date(end.getTime() - days * 86400000);
+      if (data.range === "custom") {
+        const dayText = /^\d{4}-\d{2}-\d{2}$/;
+        if (!dayText.test(data.from) || !dayText.test(data.to)) {
+          return { ok: false as const, error: "Pick a start and end date" };
+        }
+        const fromDay = new Date(`${data.from}T12:00:00Z`);
+        const toDay = new Date(`${data.to}T12:00:00Z`);
+        if (Number.isNaN(fromDay.getTime()) || Number.isNaN(toDay.getTime())) {
+          return { ok: false as const, error: "Pick a valid start and end date" };
+        }
+        if (fromDay.getTime() > toDay.getTime()) {
+          return { ok: false as const, error: "The start date is after the end date" };
+        }
+        if (toDay.getTime() - fromDay.getTime() > 366 * 86400000) {
+          return { ok: false as const, error: "Choose a range of one year or less" };
+        }
+        start = startOfZonedDay(fromDay, profile.timezone);
+        end = new Date(startOfZonedDay(toDay, profile.timezone).getTime() + 86400000);
+      }
       const scope = scopeSql(session, "o.locationId");
       const rows = await query<any>(
         `SELECT p.id, p.method, p.amountMinor, p.reference, p.refunded, p.createdAt,
-                o.orderNo, o.tableName, o.service, o.id AS orderId
+                o.orderNo, o.tableName, o.service, o.id AS orderId,
+                o.guestName, o.guestPhone, o.totalMinor, o.paidMinor
          FROM RestaurantOrderPayment p
          JOIN RestaurantOrder o
            ON o.id = p.orderId
@@ -3616,6 +3640,10 @@ export const listFloorPaymentsServerFn = createServerFn({ method: "POST" })
           orderId: String(row.orderId),
           orderNo: asNumber(row.orderNo),
           tableName: tableDisplay(row.tableName, row.service),
+          guestName: String(row.guestName || ""),
+          guestPhone: String(row.guestPhone || ""),
+          orderTotalMinor: asNumber(row.totalMinor),
+          orderPaidMinor: asNumber(row.paidMinor),
           method: String(row.method),
           amountMinor: asNumber(row.amountMinor),
           reference: String(row.reference || ""),
@@ -3623,6 +3651,88 @@ export const listFloorPaymentsServerFn = createServerFn({ method: "POST" })
           createdAt: iso(row.createdAt),
         })),
       };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+export const updateOrderPaymentServerFn = createServerFn({ method: "POST" })
+  .validator(
+    (data: { id?: string; paymentId?: string; method?: string; amount?: unknown; reference?: string }) => ({
+      id: String(data?.id ?? ""),
+      paymentId: String(data?.paymentId ?? ""),
+      method: String(data?.method ?? ""),
+      amount: data?.amount,
+      reference: clip(data?.reference, 80),
+    }),
+  )
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("payments.record");
+      if (!PAYMENT_METHODS.includes(data.method as PaymentMethod))
+        return { ok: false as const, error: "Unknown payment method" };
+      const amount = majorToMinor(data.amount);
+      if (amount == null || amount <= 0)
+        return { ok: false as const, error: "Enter an amount greater than zero" };
+      await withTransaction(async (conn) => {
+        const rows = await conn.query(
+          "SELECT * FROM RestaurantOrder WHERE tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
+          [session.tenantId, data.id],
+        );
+        const order = rows?.[0];
+        if (!order) throw new FloorError("Order not found");
+        if (order.status === "cancelled") throw new FloorError("A cancelled order cannot be changed");
+        if (session.locationId && order.locationId && String(order.locationId) !== session.locationId) {
+          throw new FloorError("That order is not at your branch");
+        }
+        const payments = await conn.query(
+          "SELECT * FROM RestaurantOrderPayment WHERE orderId = ? AND tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
+          [data.id, session.tenantId, data.paymentId],
+        );
+        const payment = payments?.[0];
+        if (!payment) throw new FloorError("Payment not found");
+        if (asNumber(payment.refunded) === 1)
+          throw new FloorError("A deleted payment cannot be edited");
+        const paid = asNumber(order.paidMinor) - asNumber(payment.amountMinor) + amount;
+        if (paid > asNumber(order.totalMinor))
+          throw new FloorError("The amount is more than the bill total");
+        const settings = mapSettings(
+          (
+            await conn.query("SELECT * FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1", [
+              session.tenantId,
+            ])
+          )?.[0],
+        );
+        if (data.method !== String(payment.method) && !settings.methods.includes(data.method as PaymentMethod)) {
+          throw new FloorError("That payment method is turned off");
+        }
+        if (data.reference && data.reference !== String(payment.reference || "")) {
+          const clash = await conn.query(
+            `SELECT id FROM RestaurantOrderPayment
+             WHERE orderId = ? AND tenantId = ? AND reference = ? AND refunded = 0 AND id <> ? LIMIT 1`,
+            [data.id, session.tenantId, data.reference, data.paymentId],
+          );
+          if (clash?.[0]) throw new FloorError("That reference is already used on this bill");
+        }
+        await conn.query(
+          "UPDATE RestaurantOrderPayment SET method = ?, amountMinor = ?, reference = ? WHERE id = ? AND tenantId = ?",
+          [data.method, amount, data.reference, data.paymentId, session.tenantId],
+        );
+        const refunds = await conn.query(
+          "SELECT COUNT(*) AS total FROM RestaurantOrderPayment WHERE orderId = ? AND refunded = 1",
+          [data.id],
+        );
+        const status = paymentStatusFrom(
+          asNumber(order.totalMinor),
+          paid,
+          asNumber(refunds?.[0]?.total) > 0,
+        );
+        await conn.query(
+          "UPDATE RestaurantOrder SET paidMinor = ?, paymentStatus = ? WHERE tenantId = ? AND id = ?",
+          [paid, status, session.tenantId, data.id],
+        );
+      });
+      return { ok: true as const };
     } catch (err) {
       return fail(err);
     }

@@ -27,7 +27,7 @@ const WEEKDAYS = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
 function WaitShell({ children }: { children: ReactNode }) {
   return (
     <main className="min-h-screen bg-[radial-gradient(circle_at_top_left,rgba(251,207,232,0.55),transparent_46%),radial-gradient(circle_at_bottom_right,rgba(167,243,208,0.5),transparent_42%),linear-gradient(165deg,#f8fafc,#eef2ff)] p-4 sm:p-8">
-      <div className="mx-auto w-full max-w-md rounded-[2rem] border border-white/80 bg-white/45 p-5 shadow-[0_24px_60px_-36px_rgba(15,23,42,0.45)] backdrop-blur-xl sm:p-6">
+      <div className="mx-auto w-full max-w-md rounded-[2rem] border border-white/80 bg-white/45 p-4 shadow-[0_24px_60px_-36px_rgba(15,23,42,0.45)] backdrop-blur-xl sm:p-5">
         {children}
       </div>
     </main>
@@ -52,18 +52,18 @@ function VisitDate({ value, onChange }: { value: string; onChange: (iso: string)
 
   return (
     <div>
+      <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Date</span>
       <button
         type="button"
         onClick={() => {
           if (!open && parsed) setView({ year: Number(parsed[1]), month: Number(parsed[2]) - 1 });
           setOpen((current) => !current);
         }}
-        className="flex w-full items-center justify-between rounded-2xl border border-white/80 bg-white/70 px-4 py-3 text-left shadow-sm backdrop-blur"
+        className="flex h-10 w-full items-center rounded-lg border border-zinc-200/80 bg-white/60 px-3 text-left text-[13px] font-semibold text-zinc-900"
         aria-label="Date"
         aria-expanded={open}
       >
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Date</span>
-        <span className="text-sm font-semibold text-zinc-900">{displayDate(value)}</span>
+        {displayDate(value)}
       </button>
       <FloatingMenu
         open={open}
@@ -194,74 +194,80 @@ export function GuestWait({ slug }: { slug: string }) {
           <img
             src={page.logo}
             alt=""
-            className="h-14 w-14 shrink-0 rounded-2xl border border-white/80 bg-white/80 object-contain p-1"
+            className="h-11 w-11 shrink-0 rounded-xl border border-white/80 bg-white/80 object-contain p-1"
           />
         ) : null}
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-zinc-500">{page.name}</p>
-          <h1 className="text-2xl font-black text-zinc-950">Join the waiting line</h1>
+          <h1 className="text-lg font-bold text-zinc-950">Join the waiting line</h1>
         </div>
       </div>
-      <div className="mt-5 grid grid-cols-2 gap-3">
-        <button
-          type="button"
-          onClick={() => {
-            setMode("random");
-            setTableId("");
-          }}
-          className={`rounded-2xl border px-3 py-3 text-sm font-semibold backdrop-blur ${
-            mode === "random"
-              ? "border-white bg-white/80 text-zinc-950 shadow-sm"
-              : "border-white/60 bg-white/35 text-zinc-600"
+      <div className="relative mt-4 grid grid-cols-2 rounded-xl border border-zinc-200/80 bg-white/50 p-0.5">
+        <span
+          aria-hidden
+          className={`absolute inset-y-0.5 left-0.5 w-[calc(50%-2px)] rounded-[10px] bg-blue-600 transition-transform duration-300 ease-out ${
+            mode === "custom" ? "translate-x-full" : "translate-x-0"
           }`}
-        >
-          Any free table
-        </button>
-        <button
-          type="button"
-          onClick={() => setMode("custom")}
-          className={`rounded-2xl border px-3 py-3 text-sm font-semibold backdrop-blur ${
-            mode === "custom"
-              ? "border-white bg-white/80 text-zinc-950 shadow-sm"
-              : "border-white/60 bg-white/35 text-zinc-600"
-          }`}
-        >
-          Choose a table
-        </button>
+        />
+        {(
+          [
+            ["random", "Any free table"],
+            ["custom", "Choose a table"],
+          ] as const
+        ).map(([value, label]) => (
+          <button
+            key={value}
+            type="button"
+            onClick={() => {
+              setMode(value);
+              if (value === "random") setTableId("");
+            }}
+            className={`relative z-10 rounded-[10px] px-3 py-2 text-xs font-semibold transition-colors duration-300 ${
+              mode === value ? "text-white" : "text-zinc-600 hover:text-zinc-900"
+            }`}
+          >
+            {label}
+          </button>
+        ))}
       </div>
-      {mode === "custom" ? (
-        <div className="mt-4 grid grid-cols-2 gap-3">
-          {page.tables.map((table) => {
-            const occupied = table.status === "occupied";
-            const available = table.status === "available";
-            const selected = tableId === table.id;
-            return (
-              <button
-                key={table.id}
-                type="button"
-                disabled={occupied}
-                onClick={() => setTableId(table.id)}
-                className={`rounded-2xl border px-3 py-3 text-left ${
-                  occupied
-                    ? "cursor-not-allowed border-rose-100 bg-gradient-to-br from-rose-50/90 to-red-100/50 text-rose-700"
-                    : available
-                      ? selected
-                        ? "border-emerald-200 bg-gradient-to-br from-emerald-100/90 to-green-50/80 text-emerald-900 ring-2 ring-emerald-200"
-                        : "border-emerald-100 bg-gradient-to-br from-emerald-50/80 to-green-50/40 text-emerald-800"
-                      : "border-white/70 bg-white/50 text-zinc-600"
-                }`}
-              >
-                <span className="block text-sm font-bold">{table.name}</span>
-                <span className="text-[11px] capitalize">
-                  {table.seats} seats · {table.status}
-                </span>
-              </button>
-            );
-          })}
+      <div
+        className={`grid transition-all duration-300 ease-out ${
+          mode === "custom" ? "mt-3 grid-rows-[1fr] opacity-100" : "mt-0 grid-rows-[0fr] opacity-0"
+        }`}
+      >
+        <div className="overflow-hidden">
+          <div className="grid max-h-44 grid-cols-4 gap-1.5 overflow-y-auto p-0.5 sm:grid-cols-5">
+            {page.tables.map((table) => {
+              const occupied = table.status === "occupied";
+              const available = table.status === "available";
+              const selected = tableId === table.id;
+              return (
+                <button
+                  key={table.id}
+                  type="button"
+                  disabled={occupied || mode !== "custom"}
+                  onClick={() => setTableId(table.id)}
+                  title={`${table.name} · ${table.seats} seats · ${table.status}`}
+                  className={`rounded-lg border px-1.5 py-1.5 text-center transition-colors duration-200 ${
+                    occupied
+                      ? "cursor-not-allowed border-rose-100 bg-rose-50/70 text-rose-700"
+                      : available
+                        ? selected
+                          ? "border-emerald-400 bg-emerald-100 text-emerald-900 ring-1 ring-emerald-300"
+                          : "border-emerald-100 bg-emerald-50/70 text-emerald-800 hover:border-emerald-300"
+                        : "border-zinc-200 bg-white/50 text-zinc-600"
+                  }`}
+                >
+                  <span className="block truncate text-xs font-bold leading-tight">{table.name}</span>
+                  <span className="block text-[10px] leading-tight opacity-80">{table.seats} seats</span>
+                </button>
+              );
+            })}
+          </div>
         </div>
-      ) : null}
+      </div>
       <form
-        className="mt-5 space-y-3"
+        className="mt-4 space-y-2.5"
         onSubmit={(event) => {
           event.preventDefault();
           setBusy(true);
@@ -292,43 +298,57 @@ export function GuestWait({ slug }: { slug: string }) {
           value={name}
           onChange={(event) => setName(event.target.value)}
           placeholder="Your name"
-          className="w-full rounded-2xl border border-white/80 bg-white/70 px-4 py-3 text-sm shadow-sm backdrop-blur outline-none"
+          className="h-10 w-full rounded-lg border border-zinc-200/80 bg-white/60 px-3 text-[13px] outline-none transition-colors focus:border-blue-400"
         />
         <input
           required
           value={phone}
           onChange={(event) => setPhone(event.target.value)}
           placeholder="WhatsApp number"
-          className="w-full rounded-2xl border border-white/80 bg-white/70 px-4 py-3 text-sm shadow-sm backdrop-blur outline-none"
+          inputMode="tel"
+          className="h-10 w-full rounded-lg border border-zinc-200/80 bg-white/60 px-3 text-[13px] outline-none transition-colors focus:border-blue-400"
         />
-        <VisitDate value={dob} onChange={setDob} />
-        <div className="flex items-center justify-between rounded-2xl border border-white/80 bg-white/70 px-4 py-3 shadow-sm backdrop-blur">
-          <span className="text-sm font-semibold text-zinc-700">Party size</span>
-          <span className="flex items-center gap-2">
-            <button
-              type="button"
-              aria-label="Fewer guests"
-              onClick={() => setParty((current) => Math.max(1, current - 1))}
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-white bg-white text-sm font-bold text-zinc-700"
-            >
-              −
-            </button>
-            <span className="w-6 text-center text-sm font-bold text-zinc-950">{party}</span>
-            <button
-              type="button"
-              aria-label="More guests"
-              onClick={() => setParty((current) => Math.min(20, current + 1))}
-              className="flex h-8 w-8 items-center justify-center rounded-full border border-white bg-white text-sm font-bold text-zinc-700"
-            >
-              +
-            </button>
-          </span>
-        </div>
-        {error ? <p className="text-xs font-semibold text-rose-600">{error}</p> : null}
+        <div className="grid grid-cols-2 gap-2.5">
+          <VisitDate value={dob} onChange={setDob} />
+          <div>
+            <span className="mb-1 block text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+              Party size
+            </span>
+            <div className="flex h-10 items-center justify-between rounded-lg border border-zinc-200/80 bg-white/60 px-1.5">
+              <button
+                type="button"
+                aria-label="Fewer guests"
+                onClick={() => setParty((current) => Math.max(1, (current || 1) - 1))}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-sm font-bold text-zinc-600 hover:bg-zinc-100"
+              >
+                −
+              </button>
+              <input
+                aria-label="Party size"
+                inputMode="numeric"
+                value={party || ""}
+                onChange={(event) => {
+                  const digits = event.target.value.replace(/\D/g, "").slice(0, 2);
+                  setParty(digits ? Math.min(20, Number(digits)) : 0);
+                }}
+                onBlur={() => setParty((current) => Math.max(1, current))}
+                className="w-8 bg-transparent text-center text-[13px] font-bold text-zinc-950 outline-none"
+              />
+              <button
+                type="button"
+                aria-label="More guests"
+                onClick={() => setParty((current) => Math.min(20, (current || 0) + 1))}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-sm font-bold text-zinc-600 hover:bg-zinc-100"
+              >
+                +
+              </button>
+            </div>
+          </div>
+        </div>        {error ? <p className="text-xs font-semibold text-rose-600">{error}</p> : null}
         <button
           type="submit"
           disabled={busy || (mode === "custom" && !tableId)}
-          className="w-full rounded-2xl bg-zinc-950 py-3 text-sm font-semibold text-white disabled:opacity-40"
+          className="h-10 w-full rounded-lg bg-zinc-950 text-[13px] font-semibold text-white disabled:opacity-40"
         >
           {busy ? "Joining…" : "Get my queue number"}
         </button>
