@@ -77,6 +77,49 @@ type Dish = {
   chefsPick: boolean;
 };
 
+/**
+ * A short, friendly two-note chime (and a buzz on phones) for the "you have
+ * not ordered yet" reminder. Browsers allow sound once the guest has touched
+ * the page, which they have by the time the reminder comes; if not, it is
+ * silent and the pop-up still shows.
+ */
+function playNudgeSound() {
+  try {
+    navigator.vibrate?.([180, 90, 180]);
+  } catch {
+    /* no vibration on this device */
+  }
+  try {
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return;
+    const ctx = new Ctx();
+    const notes = [
+      { at: 0, freq: 880 },
+      { at: 0.18, freq: 1175 },
+      { at: 0.5, freq: 880 },
+      { at: 0.68, freq: 1175 },
+    ];
+    for (const note of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = note.freq;
+      gain.gain.setValueAtTime(0.0001, ctx.currentTime + note.at);
+      gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + note.at + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + note.at + 0.16);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + note.at);
+      osc.stop(ctx.currentTime + note.at + 0.18);
+    }
+    window.setTimeout(() => void ctx.close(), 1200);
+  } catch {
+    /* sound is a nice-to-have */
+  }
+}
+
 type MenuPayload = {
   restaurantName: string;
   whatsappPhone: string;
@@ -159,6 +202,7 @@ export function GuestDine({ token }: { token: string }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [billAsk, setBillAsk] = useState(false);
+  const [issued, setIssued] = useState<IssuedBill | null>(null);
   const [tracked, setTracked] = useState<string[]>([]);
   const [requestNote, setRequestNote] = useState("");
   const [game, setGame] = useState<"match" | "rush" | null>(null);
@@ -225,6 +269,7 @@ export function GuestDine({ token }: { token: string }) {
         /* without storage the reminder may show again after a reload */
       }
       setNudge(stage);
+      playNudgeSound();
     };
     tick();
     const timer = window.setInterval(tick, 10_000);
@@ -491,12 +536,26 @@ export function GuestDine({ token }: { token: string }) {
           ) : null}
         </AnimatePresence>
         <RequestWatch token={token} />
+        {issued ? (
+          <BillSuccess
+            issued={issued}
+            tableToken={token}
+            onOrderMore={() => {
+              setIssued(null);
+              setView("menu");
+            }}
+          />
+        ) : null}
         <BillDesk
-        open={billAsk}
-        tableToken={token}
-        onClose={() => setBillAsk(false)}
-        onOrderMore={() => setBillAsk(false)}
-      />
+          open={billAsk}
+          tableToken={token}
+          onClose={() => setBillAsk(false)}
+          onGenerated={(result) => {
+            setBillAsk(false);
+            setIssued(result);
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+        />
         <AnimatePresence>
           {nudge ? (
             <motion.div
@@ -1378,6 +1437,7 @@ export function GuestOrder({ token }: { token: string }) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [billAsk, setBillAsk] = useState(false);
+  const [issued, setIssued] = useState<IssuedBill | null>(null);
   const [stars, setStars] = useState(0);
   const [food, setFood] = useState(0);
   const [service, setService] = useState(0);
@@ -1444,6 +1504,9 @@ export function GuestOrder({ token }: { token: string }) {
       </header>
 
       <div className="px-4">
+        {issued && data.tableToken ? (
+          <BillSuccess issued={issued} tableToken={data.tableToken} />
+        ) : null}
         {order.delayMinutes && active && step < 2 ? (
           <p className="mt-4 flex items-center justify-center gap-2 rounded-2xl border border-orange-100 bg-orange-50 px-4 py-3 text-center text-sm font-semibold text-orange-700">
             <Clock className="h-4 w-4 shrink-0" />
@@ -1581,6 +1644,11 @@ export function GuestOrder({ token }: { token: string }) {
             tableToken={data.tableToken}
             onClose={() => setBillAsk(false)}
             onDone={() => void load()}
+            onGenerated={(result) => {
+              setBillAsk(false);
+              setIssued(result);
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
           />
         ) : null}
         {data.feedbackEnabled &&
@@ -1678,17 +1746,217 @@ type GuestBill = Extract<
   { ok: true }
 >["bill"];
 
+type IssuedBill = Extract<Awaited<ReturnType<typeof generateGuestBillServerFn>>, { ok: true }>;
+
+function BillSuccess({
+  issued,
+  tableToken,
+  onOrderMore,
+}: {
+  issued: IssuedBill;
+  tableToken: string;
+  onOrderMore?: () => void;
+}) {
+  const bill = issued.bill;
+  const reviews = issued.reviews;
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const money = (minor: number) => formatMoney(minor, bill.currency);
+  const waText =
+    issued.whatsapp === "accepted"
+      ? `The PDF was sent on WhatsApp${bill.phoneHint ? ` to ${bill.phoneHint}` : ""}.`
+      : issued.whatsapp === "no_phone"
+        ? "No WhatsApp number was on this order, so save the PDF below."
+        : "WhatsApp could not send the PDF right now. Save it below; the restaurant has your bill too.";
+
+  async function savePdf() {
+    setSaving(true);
+    setError("");
+    try {
+      const profile = await getDineBillProfileServerFn({ data: { token: tableToken } });
+      if (!profile.ok) {
+        setError(profile.error);
+        return;
+      }
+      await downloadBillPdf(
+        profile.profile,
+        {
+          orderNo: bill.orderNo,
+          tableName: bill.tableName,
+          guestName: bill.guestName,
+          createdAt: bill.createdAt,
+          lines: bill.lines,
+          subtotalMinor: bill.subtotalMinor,
+          serviceMinor: bill.serviceMinor,
+          taxMinor: bill.taxMinor,
+          taxLines: bill.taxLines,
+          discountMinor: bill.discountMinor,
+          totalMinor: bill.totalMinor,
+          paidMinor: bill.paidMinor,
+        },
+        bill.currency,
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section
+      aria-live="polite"
+      className="mt-4 overflow-hidden rounded-3xl border border-emerald-100 bg-[#fffdf8] shadow-sm"
+    >
+      <div className="border-b border-dashed border-zinc-200 px-5 pb-4 pt-5 text-center">
+        <motion.div
+          initial={{ scale: 0.4, opacity: 0 }}
+          animate={{ scale: 1, opacity: 1 }}
+          transition={{ type: "spring", stiffness: 260, damping: 16 }}
+          className="mx-auto mb-2 flex h-20 w-20 items-center justify-center rounded-full bg-emerald-500 shadow-lg shadow-emerald-200"
+        >
+          <Check className="h-11 w-11 text-white" strokeWidth={3.5} />
+        </motion.div>
+        <h2 className="text-lg font-bold text-zinc-900">Bill generated successfully</h2>
+        <p className="mt-0.5 text-xs text-zinc-500">
+          {bill.tableName} · order {bill.orderNos.map((no) => `#${no}`).join(", ")}
+        </p>
+      </div>
+      <div className="space-y-3 px-5 py-4">
+        <div
+          className={`rounded-2xl px-3 py-2.5 text-xs font-semibold ${
+            issued.whatsapp === "accepted"
+              ? "bg-emerald-50 text-emerald-800"
+              : "bg-amber-50 text-amber-800"
+          }`}
+        >
+          {waText}
+        </div>
+        <div className="space-y-1.5 font-mono text-sm">
+          {bill.lines.map((line, index) => (
+            <div key={`${line.name}-${index}`} className="flex justify-between gap-3">
+              <span className="min-w-0">
+                {line.quantity} × {line.name}
+              </span>
+              <span className="shrink-0">{money(line.lineTotalMinor)}</span>
+            </div>
+          ))}
+        </div>
+        <div className="space-y-1 border-t border-dashed border-zinc-300 pt-2 text-xs text-zinc-600">
+          <div className="flex justify-between">
+            <span>Subtotal</span>
+            <span>{money(bill.subtotalMinor)}</span>
+          </div>
+          {bill.serviceMinor ? (
+            <div className="flex justify-between">
+              <span>Service</span>
+              <span>{money(bill.serviceMinor)}</span>
+            </div>
+          ) : null}
+          {bill.taxLines.map((line) => (
+            <div key={line.name} className="flex justify-between">
+              <span>{line.name}</span>
+              <span>{money(line.minor)}</span>
+            </div>
+          ))}
+          {bill.discountMinor ? (
+            <div className="flex justify-between">
+              <span>Discount</span>
+              <span>-{money(bill.discountMinor)}</span>
+            </div>
+          ) : null}
+          <div className="flex justify-between border-t border-zinc-300 pt-2 text-sm font-bold text-zinc-900">
+            <span>Total</span>
+            <span>{money(bill.totalMinor)}</span>
+          </div>
+          {bill.paidMinor ? (
+            <div className="flex justify-between font-semibold text-emerald-700">
+              <span>Paid</span>
+              <span>{money(bill.paidMinor)}</span>
+            </div>
+          ) : null}
+          <div className="flex justify-between font-bold text-zinc-900">
+            <span>To pay</span>
+            <span>{money(bill.dueMinor)}</span>
+          </div>
+        </div>
+        {reviews.googleReviewUrl || reviews.social.length ? (
+          <div className="space-y-2 rounded-2xl border border-zinc-200 bg-white p-3">
+            <p className="text-center text-xs font-semibold text-zinc-700">
+              Enjoyed your meal? Tell us how it went.
+            </p>
+            {reviews.googleReviewUrl ? (
+              <a
+                href={reviews.googleReviewUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200 py-2 text-xs font-semibold text-zinc-900"
+              >
+                <GoogleMark size={20} /> Review us on Google
+              </a>
+            ) : null}
+            {reviews.social.length ? (
+              <div className="flex flex-wrap justify-center gap-2">
+                {reviews.social.map((link) =>
+                  isSocialPlatform(link.platform) ? (
+                    <a
+                      key={link.platform}
+                      href={link.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      aria-label={SOCIAL_PLATFORM_INFO[link.platform].label}
+                    >
+                      <SocialIcon platform={link.platform} size={36} />
+                    </a>
+                  ) : null,
+                )}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {error ? <p className="text-xs font-semibold text-rose-600">{error}</p> : null}
+      </div>
+      <div className="flex gap-2 border-t border-zinc-100 px-5 py-4">
+        <button
+          type="button"
+          disabled={saving}
+          onClick={() => void savePdf()}
+          className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-xs font-semibold text-zinc-800 disabled:opacity-50"
+        >
+          {saving ? "Saving…" : "Save PDF"}
+        </button>
+        {onOrderMore ? (
+          <button
+            type="button"
+            onClick={onOrderMore}
+            className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-semibold text-white"
+          >
+            Order something else?
+          </button>
+        ) : (
+          <a
+            href={`/dine/${tableToken}`}
+            className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-center text-xs font-semibold text-white"
+          >
+            Order something else?
+          </a>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function BillDesk({
   open,
   tableToken,
   onClose,
   onDone,
+  onGenerated,
   onOrderMore,
 }: {
   open: boolean;
   tableToken: string;
   onClose: () => void;
   onDone?: () => void;
+  onGenerated?: (result: IssuedBill) => void;
   onOrderMore?: () => void;
 }) {
   const [stage, setStage] = useState<"loading" | "review" | "sending" | "done" | "error">("loading");
@@ -1739,11 +2007,15 @@ function BillDesk({
         setStage("review");
         return;
       }
+      onDone?.();
+      if (onGenerated) {
+        onGenerated(res);
+        return;
+      }
       setBill(res.bill);
       setWhatsapp(res.whatsapp);
       setReviews(res.reviews);
       setStage("done");
-      onDone?.();
     } catch {
       setError("The bill could not be generated. Try again.");
       setStage("review");
