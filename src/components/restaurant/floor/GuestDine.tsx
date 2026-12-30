@@ -17,7 +17,6 @@ import {
   Hourglass,
   House,
   Leaf,
-  MessageCircle,
   Minus,
   PartyPopper,
   Plus,
@@ -1326,10 +1325,6 @@ export function GuestOrder({ token }: { token: string }) {
   const active = order.status !== "completed" && order.status !== "cancelled";
   const paid = order.paymentStatus === "paid";
   const art = STATUS_ART[order.status];
-  const waText = `Hi, this is about order #${order.orderNo} at ${order.tableName}`;
-  const wa = data.whatsappPhone
-    ? `https://wa.me/${data.whatsappPhone}?text=${encodeURIComponent(waText)}`
-    : "";
 
   return (
     <main className="mx-auto min-h-screen max-w-md bg-slate-50 pb-8 text-zinc-800">
