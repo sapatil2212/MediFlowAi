@@ -348,6 +348,7 @@ export function RestaurantServiceTab({
   tab,
   role,
   userId,
+  onNavigate,
   focusRef,
   onFocusClear,
 }: {
@@ -363,7 +364,7 @@ export function RestaurantServiceTab({
   if (tab === "Kitchen") return <KitchenBoard role={role} />;
   if (tab === "Requests")
     return <RequestsDesk role={role} userId={userId} focusId={focusRef ?? null} />;
-  if (tab === "Tables") return <FloorTables role={role} />;
+  if (tab === "Tables") return <FloorTables role={role} onNavigate={onNavigate} />;
   if (tab === "Waiting Area") return <WaitingArea />;
   if (tab === "Menu") return <MenuBoard role={role} />;
   if (tab === "Payments") return <PaymentsBoard role={role} />;

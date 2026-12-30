@@ -4,7 +4,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 
 import { execute, query, queryOne, withTransaction } from "./db";
 import { clinicWaitingSlug } from "./live-queue";
-import { normaliseMobile } from "./restaurant-ops";
+import { ACTIVE_ORDER_STATUSES, normaliseMobile } from "./restaurant-ops";
 
 let schemaReady: Promise<void> | null = null;
 
@@ -645,18 +645,14 @@ export async function setWaitTicket(
     }
     return;
   }
-  await execute(
-    `UPDATE RestaurantWaitTicket SET status = 'skipped'
-      WHERE ${cmp("tenantId")} AND ${cmp("id")} AND status IN ('waiting', 'called')`,
-    [tenantId, id],
-  );
-  if (tableId) {
-    await execute(
-      `UPDATE RestaurantTable SET floorStatus = 'available'
-        WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus = 'reserved'`,
-      [tenantId, tableId],
+  await withTransaction(async (conn) => {
+    await conn.query(
+      `UPDATE RestaurantWaitTicket SET status = 'skipped'
+        WHERE ${cmp("tenantId")} AND ${cmp("id")} AND status IN ('waiting', 'called')`,
+      [tenantId, id],
     );
-  }
+    await freeTableIfUnused(conn, tenantId, tableId, id);
+  }, { isolationLevel: "READ COMMITTED" });
   await seatNextGuest(tenantId);
 }
 
@@ -799,27 +795,14 @@ export async function updateWaitTicket(
         outcome.notify = { id, name, phone, tokenNo: String(row.tokenNo), tableName };
       }
     } else if (tableTouched && (target === "waiting" || target === "skipped")) {
-      if (currentTableId) {
-        const released = await conn.query(
-          `UPDATE RestaurantTable SET floorStatus = 'available'
-            WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus = 'reserved'`,
-          [tenantId, currentTableId],
-        );
-        outcome.freed = target === "skipped" && Boolean(released?.affectedRows);
-      }
+      const freed = await freeTableIfUnused(conn, tenantId, currentTableId, id);
+      outcome.freed = target === "skipped" && freed;
       sets.push("assignedTableId = NULL", "tableName = ''");
       if (target === "waiting") sets.push("calledAt = NULL");
     } else if (target === "completed" && current !== "completed") {
-      // Keeps the table name for the record. A table only reserved for this
-      // guest is freed; an occupied one is freed by its bill.
-      if (currentTableId) {
-        const released = await conn.query(
-          `UPDATE RestaurantTable SET floorStatus = 'available'
-            WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus = 'reserved'`,
-          [tenantId, currentTableId],
-        );
-        outcome.freed = Boolean(released?.affectedRows);
-      }
+      // Keeps the table name for the record. The table is freed when no open
+      // order or other guest still holds it.
+      outcome.freed = await freeTableIfUnused(conn, tenantId, currentTableId, id);
       sets.push("completedAt = NOW()");
     }
     if (target !== current) {
@@ -846,6 +829,44 @@ function whatsappNote(outcome: WaOutcome): string {
   return `Saved. WhatsApp did not accept the message${outcome.detail ? ` (${outcome.detail})` : ""}.`;
 }
 
+type SqlConn = { query: (sql: string, params?: unknown[]) => Promise<any> };
+
+/**
+ * Frees a reserved or occupied table once nothing holds it any more: no open
+ * order on it, and no other guest from today's line called or seated there.
+ * Returns true when the table became available.
+ */
+async function freeTableIfUnused(
+  conn: SqlConn,
+  tenantId: string,
+  tableId: string,
+  exceptTicketId: string,
+): Promise<boolean> {
+  if (!tableId) return false;
+  const orders = await conn.query(
+    `SELECT COUNT(*) AS n FROM RestaurantOrder
+      WHERE ${cmp("tenantId")} AND ${cmp("tableId")}
+        AND status IN (${ACTIVE_ORDER_STATUSES.map(() => "?").join(", ")})`,
+    [tenantId, tableId, ...ACTIVE_ORDER_STATUSES],
+  );
+  if (Number(orders?.[0]?.n) > 0) return false;
+  const guests = await conn.query(
+    `SELECT COUNT(*) AS n FROM RestaurantWaitTicket
+      WHERE ${cmp("tenantId")} AND ${cmp("assignedTableId")}
+        AND day = CURDATE() AND status IN ('called', 'seated')
+        AND NOT (${cmp("id")})`,
+    [tenantId, tableId, exceptTicketId],
+  );
+  if (Number(guests?.[0]?.n) > 0) return false;
+  const released = await conn.query(
+    `UPDATE RestaurantTable SET floorStatus = 'available'
+      WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus IN ('reserved', 'occupied')`,
+    [tenantId, tableId],
+  );
+  return Boolean(released?.affectedRows);
+}
+
+/** Removes a guest from the line and frees their table straight away when nothing else holds it. */
 export async function deleteWaitTicket(tenantId: string, id: string): Promise<void> {
   await ensureSchema();
   let freedTable = false;
@@ -858,18 +879,11 @@ export async function deleteWaitTicket(tenantId: string, id: string): Promise<vo
     const row = rows?.[0];
     if (!row) return;
     const tableId = row.assignedTableId ? String(row.assignedTableId) : "";
-    if (tableId && String(row.status) === "called") {
-      const released = await conn.query(
-        `UPDATE RestaurantTable SET floorStatus = 'available'
-          WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus = 'reserved'`,
-        [tenantId, tableId],
-      );
-      freedTable = Boolean(released?.affectedRows);
-    }
     await conn.query(
       `DELETE FROM RestaurantWaitTicket WHERE ${cmp("tenantId")} AND ${cmp("id")}`,
       [tenantId, id],
     );
+    freedTable = await freeTableIfUnused(conn, tenantId, tableId, id);
   }, { isolationLevel: "READ COMMITTED" });
   if (freedTable) await seatNextGuest(tenantId);
 }

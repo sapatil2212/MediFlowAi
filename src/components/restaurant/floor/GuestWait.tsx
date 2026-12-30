@@ -146,9 +146,38 @@ export function GuestWait({ slug }: { slug: string }) {
   const [busy, setBusy] = useState(false);
   const [ticket, setTicket] = useState<null | { tokenNo: number; trackUrl: string; whatsapp: string }>(null);
 
+  // Table status changes while the guest is on this page (a table is freed,
+  // a guest is seated), so the page keeps refreshing it.
   useEffect(() => {
-    void getPublicWaitPageServerFn({ data: { slug } }).then(setPage);
+    let stop = false;
+    const load = () => {
+      if (document.visibilityState !== "visible") return;
+      void getPublicWaitPageServerFn({ data: { slug } })
+        .then((res) => {
+          if (!stop) setPage(res);
+        })
+        .catch(() => undefined);
+    };
+    void getPublicWaitPageServerFn({ data: { slug } })
+      .then((res) => {
+        if (!stop) setPage(res);
+      })
+      .catch(() => undefined);
+    const timer = window.setInterval(load, 5000);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      stop = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", load);
+    };
   }, [slug]);
+
+  // A table picked earlier that has since been taken is unselected.
+  useEffect(() => {
+    if (!tableId || !page || !page.ok) return;
+    const picked = page.tables.find((table) => table.id === tableId);
+    if (!picked || picked.status === "occupied") setTableId("");
+  }, [page, tableId]);
 
   if (!page) {
     return (

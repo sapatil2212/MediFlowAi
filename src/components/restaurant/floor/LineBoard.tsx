@@ -569,8 +569,8 @@ export function LineBoard({ desk, onDesk }: { desk: Desk; onDesk: (desk: Desk) =
         <CenterModal title="Remove this guest?" onClose={() => setDeleting(null)}>
           <p className="text-sm text-zinc-600">
             #{deleting.tokenNo} {deleting.name} will be removed from today&apos;s line.
-            {deleting.status === "called" && deleting.tableName
-              ? ` The reserved table ${deleting.tableName} becomes free and the next guest is called.`
+            {deleting.tableName && deleting.status !== "skipped"
+              ? ` ${deleting.tableName} becomes free right away unless it still has an open order, and the next guest is called.`
               : ""}{" "}
             This cannot be undone.
           </p>
