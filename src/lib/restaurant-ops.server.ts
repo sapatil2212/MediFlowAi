@@ -1335,7 +1335,7 @@ export const placeDineOrderServerFn = createServerFn({ method: "POST" })
       if (!settings.orderingEnabled)
         return { ok: false as const, error: "Ordering from the table is paused" };
       const phoneText = String(data.phone ?? "").trim();
-      const phone = phoneText ? normaliseMobile(phoneText) : "";
+      const phone = phoneText ? (normaliseMobile(phoneText) ?? "") : "";
       if (phoneText && !phone) return { ok: false as const, error: "Enter a valid mobile number" };
       if (settings.requirePhone && !phone)
         return { ok: false as const, error: "A mobile number is required" };
@@ -2537,6 +2537,179 @@ export const getFloorOrderServerFn = createServerFn({ method: "GET" })
     }
   });
 
+/**
+ * A bill staff write by hand at the counter: menu dishes plus free extras
+ * (bottles, packing), the restaurant's taxes, and the payment. It is saved as
+ * a paid, completed counter order so it shows in Payments and Sales, and the
+ * PDF goes to the guest's WhatsApp when a number is given.
+ */
+export const createManualBillServerFn = createServerFn({ method: "POST" })
+  .validator((data: Record<string, unknown>) => data ?? {})
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("payments.record");
+      await ensureOrderColumns();
+      const guestName = clip(data.name, 120);
+      if (!guestName) return { ok: false as const, error: "Enter the guest name" };
+      const phoneText = String(data.phone ?? "").trim();
+      const phone = phoneText ? (normaliseMobile(phoneText) ?? "") : "";
+      if (phoneText && !phone) return { ok: false as const, error: "Enter a valid WhatsApp number, or leave it empty" };
+
+      const dishInput = Array.isArray(data.lines) ? data.lines : [];
+      const dishes: { itemId: string; quantity: number }[] = [];
+      for (const raw of dishInput) {
+        const row = (raw ?? {}) as { itemId?: unknown; quantity?: unknown };
+        const itemId = String(row.itemId ?? "").trim();
+        const quantity = Number(row.quantity);
+        if (!itemId) continue;
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+          return { ok: false as const, error: "Each dish needs a quantity from 1 to 50" };
+        }
+        dishes.push({ itemId, quantity });
+      }
+      const extraInput = Array.isArray(data.extras) ? data.extras : [];
+      const extras: { name: string; unit: number; quantity: number }[] = [];
+      for (const raw of extraInput) {
+        const row = (raw ?? {}) as { name?: unknown; price?: unknown; quantity?: unknown };
+        const name = clip(row.name, 60);
+        if (!name && !row.price) continue;
+        const unit = majorToMinor(row.price);
+        const quantity = Number(row.quantity);
+        if (!name) return { ok: false as const, error: "Give every extra item a name" };
+        if (unit == null || unit <= 0) return { ok: false as const, error: `Enter a price for ${name}` };
+        if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+          return { ok: false as const, error: `${name} needs a quantity from 1 to 50` };
+        }
+        extras.push({ name, unit, quantity });
+      }
+      if (dishes.length + extras.length === 0) {
+        return { ok: false as const, error: "Add at least one dish or extra item" };
+      }
+      if (dishes.length + extras.length > 40) {
+        return { ok: false as const, error: "A bill can have at most 40 lines" };
+      }
+      const discount = data.discount == null || data.discount === "" ? 0 : majorToMinor(data.discount);
+      if (discount == null) return { ok: false as const, error: "Enter a valid discount" };
+      const method = String(data.method ?? "cash");
+      if (!PAYMENT_METHODS.includes(method as PaymentMethod)) {
+        return { ok: false as const, error: "Choose a payment mode" };
+      }
+      const reference = clip(data.reference, 80);
+      const applyTaxes = data.applyTaxes !== false;
+
+      const settings = await loadSettings(session.tenantId);
+      if (!settings.methods.includes(method as PaymentMethod)) {
+        return { ok: false as const, error: "That payment mode is turned off in QR Settings → Payments" };
+      }
+      const menu = await menuForLocation(session.tenantId, session.locationId);
+      const byId = new Map(menu.map((dish) => [dish.id, dish]));
+      const lines: { itemId: string | null; name: string; diet: string; unit: number; quantity: number }[] = [];
+      for (const line of dishes) {
+        const dish = byId.get(line.itemId);
+        if (!dish) return { ok: false as const, error: "A dish is no longer on the menu" };
+        lines.push({ itemId: dish.id, name: dish.name, diet: dish.diet, unit: dish.priceMinor, quantity: line.quantity });
+      }
+      for (const extra of extras) {
+        lines.push({ itemId: null, name: extra.name, diet: "veg", unit: extra.unit, quantity: extra.quantity });
+      }
+      const billProfile = await loadBillProfile(session.tenantId);
+      const subtotal = lines.reduce((sum, line) => sum + line.unit * line.quantity, 0);
+      const bill = computeBill({
+        subtotalMinor: subtotal,
+        serviceHundredths: applyTaxes ? settings.serviceHundredths : 0,
+        taxHundredths: applyTaxes ? settings.taxHundredths : 0,
+        discountMinor: discount,
+        taxes: applyTaxes ? billProfile.taxes : [],
+      });
+      if (bill.totalMinor <= 0) return { ok: false as const, error: "The bill total must be more than zero" };
+
+      const id = randomUUID();
+      const orderNo = await withTransaction(async (conn) => {
+        await conn.query(
+          `INSERT INTO RestaurantOrderCounter (tenantId, lastNo) VALUES (?, 1)
+           ON DUPLICATE KEY UPDATE lastNo = lastNo + 1`,
+          [session.tenantId],
+        );
+        const counter = await conn.query(
+          "SELECT lastNo FROM RestaurantOrderCounter WHERE tenantId = ? LIMIT 1 FOR UPDATE",
+          [session.tenantId],
+        );
+        const no = asNumber(counter?.[0]?.lastNo);
+        if (no < 1) throw new FloorError("Could not number this bill");
+        const contactId = await rememberGuest(conn, session.tenantId, guestName, phone);
+        await conn.query(
+          `INSERT INTO RestaurantOrder
+            (id, tenantId, locationId, orderNo, trackingToken, tableId, tableName, source, service,
+             guestName, guestPhone, contactId, status, paymentStatus, subtotalMinor, serviceMinor,
+             taxMinor, discountMinor, totalMinor, paidMinor, kitchenNote, acceptedAt, completedAt, billedAt, createdAt)
+           VALUES (?, ?, ?, ?, ?, NULL, '', 'staff', 'counter', ?, ?, ?, 'completed', 'paid', ?, ?, ?, ?, ?, ?, '', NOW(), NOW(), NOW(), NOW())`,
+          [
+            id,
+            session.tenantId,
+            session.locationId,
+            no,
+            token(),
+            guestName,
+            phone,
+            contactId,
+            bill.subtotalMinor,
+            bill.serviceMinor,
+            bill.taxMinor,
+            bill.discountMinor,
+            bill.totalMinor,
+            bill.totalMinor,
+          ],
+        );
+        try {
+          await conn.query("UPDATE RestaurantOrder SET taxDetail = ? WHERE id = ?", [
+            JSON.stringify(bill.taxLines),
+            id,
+          ]);
+        } catch {
+          /* The tax breakdown column is added the next time the app starts. */
+        }
+        for (const line of lines) {
+          await conn.query(
+            `INSERT INTO RestaurantOrderLine
+              (id, orderId, tenantId, itemId, name, dietType, unitMinor, quantity, note, lineTotalMinor)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)`,
+            [
+              randomUUID(),
+              id,
+              session.tenantId,
+              line.itemId,
+              line.name,
+              line.diet,
+              line.unit,
+              line.quantity,
+              line.unit * line.quantity,
+            ],
+          );
+        }
+        await conn.query(
+          `INSERT INTO RestaurantOrderPayment (id, orderId, tenantId, method, amountMinor, reference, refunded, createdAt)
+           VALUES (?, ?, ?, ?, ?, ?, 0, NOW())`,
+          [randomUUID(), id, session.tenantId, method, bill.totalMinor, reference],
+        );
+        return no;
+      });
+
+      const whatsapp = phone
+        ? ((await notifyPaidBill(session.tenantId, id)) ?? { state: "failed" as const, detail: "" })
+        : { state: "no_phone" as const, detail: "No WhatsApp number on this bill" };
+      return {
+        ok: true as const,
+        id,
+        orderNo,
+        totalMinor: bill.totalMinor,
+        whatsapp: whatsapp.state,
+        whatsappDetail: whatsapp.detail,
+      };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
 export const createStaffOrderServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
   .handler(async ({ data }) => {
@@ -2566,7 +2739,7 @@ export const createStaffOrderServerFn = createServerFn({ method: "POST" })
         };
       }
       const phoneText = String(data.phone ?? "").trim();
-      const phone = phoneText ? normaliseMobile(phoneText) : "";
+      const phone = phoneText ? (normaliseMobile(phoneText) ?? "") : "";
       if (phoneText && !phone) return { ok: false as const, error: "Enter a valid mobile number" };
       const placed = await placeWithRetry({
         tenantId: session.tenantId,
@@ -3187,6 +3360,83 @@ export const setOrderDiscountServerFn = createServerFn({ method: "POST" })
         );
       });
       return { ok: true as const };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+/**
+ * Deletes bills for good: the orders, their dish lines, payments and
+ * feedback. Staff requests keep their row but lose the link. A table held
+ * only by a deleted order is freed, and the next waiting guest is called.
+ */
+export const deleteOrdersServerFn = createServerFn({ method: "POST" })
+  .validator((data: { ids?: unknown }) => ({
+    ids: Array.isArray(data?.ids)
+      ? [...new Set(data.ids.map((id) => String(id ?? "").trim()).filter(Boolean))].slice(0, 100)
+      : [],
+  }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("payments.refund");
+      if (data.ids.length === 0) return { ok: false as const, error: "Choose at least one bill" };
+      const scope = scopeSql(session, "locationId");
+      const marks = data.ids.map(() => "?").join(", ");
+      const freedTables: string[] = [];
+      const deleted = await withTransaction(async (conn) => {
+        const rows = (await conn.query(
+          `SELECT id, tableId FROM RestaurantOrder
+            WHERE tenantId = ? ${scope.sql} AND id IN (${marks}) FOR UPDATE`,
+          [session.tenantId, ...scope.params, ...data.ids],
+        )) as { id: unknown; tableId: unknown }[];
+        if (!rows.length) return 0;
+        const ids = rows.map((row) => String(row.id));
+        const idMarks = ids.map(() => "?").join(", ");
+        await conn.query(`DELETE FROM RestaurantOrderLine WHERE orderId IN (${idMarks})`, ids);
+        await conn.query(
+          `DELETE FROM RestaurantOrderPayment WHERE tenantId = ? AND orderId IN (${idMarks})`,
+          [session.tenantId, ...ids],
+        );
+        await conn.query(`DELETE FROM RestaurantOrderFeedback WHERE orderId IN (${idMarks})`, ids);
+        try {
+          await conn.query(
+            `UPDATE RestaurantStaffRequest SET orderId = NULL WHERE tenantId = ? AND orderId IN (${idMarks})`,
+            [session.tenantId, ...ids],
+          );
+          await conn.query(
+            `DELETE FROM RestaurantFloorNotice WHERE tenantId = ? AND body IN (${idMarks})`,
+            [session.tenantId, ...ids],
+          );
+        } catch {
+          /* optional tables on an older database */
+        }
+        await conn.query(`DELETE FROM RestaurantOrder WHERE tenantId = ? AND id IN (${idMarks})`, [
+          session.tenantId,
+          ...ids,
+        ]);
+        const tableIds = [...new Set(rows.map((row) => (row.tableId ? String(row.tableId) : "")).filter(Boolean))];
+        for (const tableId of tableIds) {
+          const still = await conn.query(
+            `SELECT COUNT(*) AS total FROM RestaurantOrder WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+            [session.tenantId, tableId, ...ACTIVE_ORDER_STATUSES],
+          );
+          if (asNumber(still?.[0]?.total) > 0) continue;
+          const released = await conn.query(
+            "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
+            [session.tenantId, tableId],
+          );
+          if (released?.affectedRows) freedTables.push(tableId);
+        }
+        return ids.length;
+      });
+      if (deleted === 0) return { ok: false as const, error: "Those bills were not found" };
+      let called = false;
+      if (freedTables.length) {
+        const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
+        for (const tableId of freedTables) await completeTableGuests(session.tenantId, tableId);
+        called = await seatNextGuest(session.tenantId);
+      }
+      return { ok: true as const, deleted, called };
     } catch (err) {
       return fail(err);
     }
@@ -4564,6 +4814,7 @@ export const listMenuForOrderServerFn = createServerFn({ method: "GET" }).handle
       currency: settings.currency,
       serviceHundredths: settings.serviceHundredths,
       taxHundredths: settings.taxHundredths,
+      methods: settings.methods,
       dishes: dishes.filter((dish) => dish.available && dish.showOnQr).map(publicDish),
     };
   } catch (err) {

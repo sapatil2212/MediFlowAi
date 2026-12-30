@@ -13,6 +13,7 @@ import {
   FileText,
   Globe,
   HandHelping,
+  Loader2,
   Pencil,
   Receipt,
   Search,
@@ -25,6 +26,8 @@ import {
 import {
   addOrderItemsServerFn,
   bulkCreateFloorTablesServerFn,
+  createManualBillServerFn,
+  deleteOrdersServerFn,
   createStaffOrderServerFn,
   deleteFloorTableServerFn,
   getBillProfileServerFn,
@@ -60,6 +63,7 @@ import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis
 import {
   ageTone,
   billHtml,
+  computeBill,
   extrasOnBill,
   floorAllows,
   formatAge,
@@ -1831,11 +1835,472 @@ function CollectBill({
   );
 }
 
+type ExtraLine = { key: number; name: string; price: string; quantity: number };
+
+const EXTRA_PRESETS = ["Water bottle", "Soft drink", "Packing charge", "Extra plate"];
+
+/** A bill written by hand at the counter: menu dishes, free extras, taxes, payment. */
+function ManualBillDialog({
+  onClose,
+  onSaved,
+  onPdf,
+}: {
+  onClose: () => void;
+  onSaved: () => void;
+  onPdf: (orderId: string) => Promise<void>;
+}) {
+  const [dishes, setDishes] = useState<{ id: string; name: string; priceMinor: number }[]>([]);
+  const [rates, setRates] = useState({
+    serviceHundredths: 0,
+    taxHundredths: 0,
+    taxes: [] as { name: string; hundredths: number }[],
+  });
+  const [methods, setMethods] = useState<string[]>(["cash", "upi", "card"]);
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [qty, setQty] = useState<Record<string, number>>({});
+  const [menuQuery, setMenuQuery] = useState("");
+  const [extras, setExtras] = useState<ExtraLine[]>([]);
+  const [applyTaxes, setApplyTaxes] = useState(true);
+  const [discount, setDiscount] = useState("");
+  const [method, setMethod] = useState("cash");
+  const [reference, setReference] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [done, setDone] = useState<null | {
+    id: string;
+    orderNo: number;
+    totalMinor: number;
+    whatsapp: string;
+    detail: string;
+  }>(null);
+  const nextKey = useRef(1);
+  const fieldClass =
+    "mt-1 w-full rounded-full border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-800 focus:border-zinc-400 focus:outline-none";
+
+  useEffect(() => {
+    void listMenuForOrderServerFn().then((res) => {
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setDishes(res.dishes);
+      setMethods(res.methods.length ? res.methods : ["cash"]);
+      setMethod(res.methods.includes("cash") ? "cash" : (res.methods[0] ?? "cash"));
+      setRates((current) => ({
+        ...current,
+        serviceHundredths: res.serviceHundredths,
+        taxHundredths: res.taxHundredths,
+      }));
+    });
+    void getBillProfileServerFn().then((res) => {
+      if (res.ok) setRates((current) => ({ ...current, taxes: res.profile.taxes }));
+    });
+  }, []);
+
+  const picked = dishes.filter((dish) => (qty[dish.id] ?? 0) > 0);
+  const shown = dishes
+    .filter((dish) => dish.name.toLowerCase().includes(menuQuery.trim().toLowerCase()))
+    .slice(0, 40);
+  const extraLines = extras
+    .map((extra) => ({ ...extra, unit: majorToMinor(extra.price) }))
+    .filter((extra) => extra.name.trim() && extra.unit != null && extra.unit > 0);
+  const subtotal =
+    picked.reduce((sum, dish) => sum + dish.priceMinor * (qty[dish.id] ?? 0), 0) +
+    extraLines.reduce((sum, extra) => sum + (extra.unit ?? 0) * extra.quantity, 0);
+  const discountMinor = discount.trim() ? (majorToMinor(discount) ?? 0) : 0;
+  const bill = computeBill({
+    subtotalMinor: subtotal,
+    serviceHundredths: applyTaxes ? rates.serviceHundredths : 0,
+    taxHundredths: applyTaxes ? rates.taxHundredths : 0,
+    discountMinor,
+    taxes: applyTaxes ? rates.taxes : [],
+  });
+  const hasRates = rates.serviceHundredths > 0 || rates.taxHundredths > 0 || rates.taxes.length > 0;
+
+  function bump(itemId: string, delta: number) {
+    setQty((current) => ({ ...current, [itemId]: Math.max(0, Math.min(50, (current[itemId] ?? 0) + delta)) }));
+  }
+
+  function addExtra(preset = "") {
+    const key = nextKey.current;
+    nextKey.current += 1;
+    setExtras((current) => [...current, { key, name: preset, price: "", quantity: 1 }]);
+  }
+
+  function patchExtra(key: number, patch: Partial<ExtraLine>) {
+    setExtras((current) => current.map((extra) => (extra.key === key ? { ...extra, ...patch } : extra)));
+  }
+
+  async function generate() {
+    if (busy) return;
+    setError(null);
+    if (!name.trim()) {
+      setError("Enter the guest name.");
+      return;
+    }
+    if (picked.length === 0 && extraLines.length === 0) {
+      setError("Add at least one dish or extra item.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await createManualBillServerFn({
+        data: {
+          name,
+          phone,
+          lines: picked.map((dish) => ({ itemId: dish.id, quantity: qty[dish.id] ?? 0 })),
+          extras: extras.map((extra) => ({ name: extra.name, price: extra.price, quantity: extra.quantity })),
+          discount,
+          applyTaxes,
+          method,
+          reference: method === "cash" ? "" : reference,
+        },
+      });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      setDone({
+        id: res.id,
+        orderNo: res.orderNo,
+        totalMinor: res.totalMinor,
+        whatsapp: res.whatsapp,
+        detail: res.whatsappDetail,
+      });
+      onSaved();
+      await onPdf(res.id);
+    } catch {
+      setError("The bill could not be created. Check your connection and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function reset() {
+    setDone(null);
+    setName("");
+    setPhone("");
+    setQty({});
+    setExtras([]);
+    setDiscount("");
+    setReference("");
+    setApplyTaxes(true);
+    setError(null);
+  }
+
+  if (done) {
+    const sent = done.whatsapp === "accepted";
+    return (
+      <CenterModal title="Bill generated" onClose={onClose}>
+        <div className="text-center">
+          <span className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-emerald-500 text-white shadow-lg shadow-emerald-200">
+            <Check className="h-9 w-9" strokeWidth={3} />
+          </span>
+          <p className="mt-3 text-base font-bold text-zinc-900">
+            Bill #{done.orderNo} · {money(done.totalMinor)}
+          </p>
+          <p className="text-xs text-zinc-500">Saved as paid. The PDF was downloaded.</p>
+          <p
+            className={`mt-3 rounded-2xl px-3 py-2 text-xs font-semibold ${
+              sent
+                ? "bg-emerald-50 text-emerald-800"
+                : done.whatsapp === "no_phone"
+                  ? "bg-zinc-50 text-zinc-600"
+                  : "bg-amber-50 text-amber-800"
+            }`}
+          >
+            {sent
+              ? `The PDF was sent on WhatsApp to ${phone}.`
+              : done.whatsapp === "no_phone"
+                ? "No WhatsApp number was given, so nothing was sent."
+                : `WhatsApp did not send the PDF${done.detail ? `: ${done.detail}` : ""}.`}
+          </p>
+        </div>
+        <div className="mt-4 flex gap-2">
+          <button
+            type="button"
+            onClick={() => void onPdf(done.id)}
+            className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-xs font-bold text-zinc-700"
+          >
+            Download PDF
+          </button>
+          <button
+            type="button"
+            onClick={reset}
+            className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-xs font-bold text-zinc-700"
+          >
+            New bill
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-bold text-white"
+          >
+            Done
+          </button>
+        </div>
+      </CenterModal>
+    );
+  }
+
+  return (
+    <CenterModal title="Generate a bill" onClose={busy ? () => undefined : onClose}>
+      <div className="space-y-4">
+        <div className="grid grid-cols-2 gap-2">
+          <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+            Guest name
+            <input value={name} onChange={(event) => setName(event.target.value)} className={fieldClass} />
+          </label>
+          <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+            WhatsApp (optional)
+            <input
+              value={phone}
+              onChange={(event) => setPhone(event.target.value)}
+              inputMode="tel"
+              placeholder="10-digit mobile"
+              className={fieldClass}
+            />
+          </label>
+        </div>
+
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Dishes</p>
+          <input
+            value={menuQuery}
+            onChange={(event) => setMenuQuery(event.target.value)}
+            placeholder="Search the menu"
+            aria-label="Search the menu"
+            className={fieldClass}
+          />
+          <div className="mt-2 max-h-40 space-y-0.5 overflow-y-auto rounded-2xl border border-zinc-100 p-1">
+            {shown.length === 0 ? <p className="px-2 py-2 text-xs text-zinc-400">No matching dish.</p> : null}
+            {shown.map((dish) => (
+              <div key={dish.id} className="flex items-center justify-between gap-2 rounded-xl px-2 py-1 text-xs hover:bg-zinc-50">
+                <span className="min-w-0 truncate text-zinc-700">
+                  {dish.name}
+                  <span className="ml-1 text-zinc-400">{money(dish.priceMinor)}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => bump(dish.id, -1)}
+                    aria-label={`Remove one ${dish.name}`}
+                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-zinc-200 font-bold text-zinc-600"
+                  >
+                    −
+                  </button>
+                  <span className="w-4 text-center font-semibold">{qty[dish.id] ?? 0}</span>
+                  <button
+                    type="button"
+                    onClick={() => bump(dish.id, 1)}
+                    aria-label={`Add one ${dish.name}`}
+                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-zinc-200 font-bold text-zinc-600"
+                  >
+                    +
+                  </button>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Extras and bottles</p>
+            <button
+              type="button"
+              onClick={() => addExtra()}
+              className="cursor-pointer text-[11px] font-bold text-zinc-700 underline"
+            >
+              + Add item
+            </button>
+          </div>
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {EXTRA_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => addExtra(preset)}
+                className="cursor-pointer rounded-full border border-zinc-200 px-2.5 py-1 text-[11px] font-semibold text-zinc-600 hover:bg-zinc-50"
+              >
+                + {preset}
+              </button>
+            ))}
+          </div>
+          {extras.length ? (
+            <div className="mt-2 space-y-1.5">
+              {extras.map((extra) => (
+                <div key={extra.key} className="grid grid-cols-[1fr_5.5rem_4rem_2rem] items-center gap-1.5">
+                  <input
+                    value={extra.name}
+                    onChange={(event) => patchExtra(extra.key, { name: event.target.value })}
+                    placeholder="Item name"
+                    aria-label="Extra item name"
+                    className="w-full rounded-full border border-zinc-200 px-3 py-1.5 text-xs"
+                  />
+                  <input
+                    value={extra.price}
+                    onChange={(event) => patchExtra(extra.key, { price: event.target.value })}
+                    placeholder="Price"
+                    inputMode="decimal"
+                    aria-label="Extra item price"
+                    className="w-full rounded-full border border-zinc-200 px-3 py-1.5 text-xs"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={extra.quantity}
+                    onChange={(event) =>
+                      patchExtra(extra.key, { quantity: Math.max(1, Math.min(50, Number(event.target.value) || 1)) })
+                    }
+                    aria-label="Extra item quantity"
+                    className="w-full rounded-full border border-zinc-200 px-2 py-1.5 text-center text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setExtras((current) => current.filter((row) => row.key !== extra.key))}
+                    aria-label="Remove extra item"
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-rose-200 text-rose-500 hover:bg-rose-50"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="space-y-1 rounded-2xl bg-zinc-50 p-3 text-xs text-zinc-600">
+          {picked.map((dish) => (
+            <div key={dish.id} className="flex justify-between gap-3">
+              <span className="truncate">
+                {qty[dish.id]} × {dish.name}
+              </span>
+              <span>{money(dish.priceMinor * (qty[dish.id] ?? 0))}</span>
+            </div>
+          ))}
+          {extraLines.map((extra) => (
+            <div key={extra.key} className="flex justify-between gap-3">
+              <span className="truncate">
+                {extra.quantity} × {extra.name}
+              </span>
+              <span>{money((extra.unit ?? 0) * extra.quantity)}</span>
+            </div>
+          ))}
+          <div className="flex justify-between border-t border-dashed border-zinc-200 pt-1.5">
+            <span>Subtotal</span>
+            <span>{money(bill.subtotalMinor)}</span>
+          </div>
+          {bill.serviceMinor ? (
+            <div className="flex justify-between">
+              <span>Service</span>
+              <span>{money(bill.serviceMinor)}</span>
+            </div>
+          ) : null}
+          {bill.taxLines.map((line) => (
+            <div key={line.name} className="flex justify-between">
+              <span>{line.name}</span>
+              <span>{money(line.minor)}</span>
+            </div>
+          ))}
+          {bill.discountMinor ? (
+            <div className="flex justify-between">
+              <span>Discount</span>
+              <span>-{money(bill.discountMinor)}</span>
+            </div>
+          ) : null}
+          <div className="flex justify-between border-t border-zinc-200 pt-1.5 text-sm font-bold text-zinc-900">
+            <span>Total</span>
+            <span>{money(bill.totalMinor)}</span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 items-end gap-2">
+          <label className="flex cursor-pointer items-center gap-2 rounded-full border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-700">
+            <input
+              type="checkbox"
+              checked={applyTaxes}
+              onChange={(event) => setApplyTaxes(event.target.checked)}
+              className="h-4 w-4 accent-zinc-900"
+            />
+            {hasRates ? "Add taxes and service" : "No taxes set up"}
+          </label>
+          <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+            Discount (₹)
+            <input
+              value={discount}
+              onChange={(event) => setDiscount(event.target.value)}
+              inputMode="decimal"
+              placeholder="0"
+              className={fieldClass}
+            />
+          </label>
+        </div>
+
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Payment mode</p>
+          <div role="radiogroup" aria-label="Payment mode" className="mt-1 grid grid-cols-5 gap-1.5">
+            {PAY_MODES.map((mode) => {
+              const on = method === mode.id;
+              const enabled = methods.includes(mode.id);
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  disabled={!enabled}
+                  title={enabled ? mode.label : `${mode.label} is turned off in QR Settings → Payments`}
+                  onClick={() => setMethod(mode.id)}
+                  className={`flex cursor-pointer flex-col items-center gap-1 rounded-2xl border px-1 py-2 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                    on ? "border-zinc-900 bg-zinc-900 text-white" : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
+                  }`}
+                >
+                  <mode.icon className="h-4 w-4" />
+                  {mode.label}
+                </button>
+              );
+            })}
+          </div>
+          {method !== "cash" ? (
+            <input
+              value={reference}
+              onChange={(event) => setReference(event.target.value)}
+              placeholder={method === "upi" ? "UPI reference / UTR, optional" : "Reference, optional"}
+              aria-label="Reference"
+              className={fieldClass}
+            />
+          ) : null}
+        </div>
+
+        <Note text={error} />
+
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void generate()}
+          className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-zinc-950 py-3 text-sm font-bold text-white disabled:opacity-60"
+        >
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Receipt className="h-4 w-4" />}
+          {busy ? "Generating…" : `Generate bill · ${money(bill.totalMinor)}`}
+        </button>
+        <p className="text-center text-[11px] text-zinc-400">
+          The bill is saved as paid, the PDF downloads, and it is sent on WhatsApp when a number is given.
+        </p>
+      </div>
+    </CenterModal>
+  );
+}
+
 function PaymentsBoard({ role }: { role: string }) {
   const [orders, setOrders] = useState<OrderCard[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
   const [collectId, setCollectId] = useState<string | null>(null);
+  const [deletingBills, setDeletingBills] = useState<BillRef[] | null>(null);
+  const [manualOpen, setManualOpen] = useState(false);
   const [range, setRange] = useState("today");
   const [fromDate, setFromDate] = useState(todayLocalIso);
   const [toDate, setToDate] = useState(todayLocalIso);
@@ -1902,6 +2367,30 @@ function PaymentsBoard({ role }: { role: string }) {
 
   return (
     <section className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold text-zinc-900">Payments</h2>
+          <p className="text-xs text-zinc-500">Collect table bills, write a bill by hand, and see every payment.</p>
+        </div>
+        {floorAllows(role, "payments.record") && floorAllows(role, "orders.write") ? (
+          <button
+            type="button"
+            onClick={() => setManualOpen(true)}
+            className="flex cursor-pointer items-center gap-1.5 rounded-full bg-zinc-950 px-4 py-2 text-xs font-bold text-white hover:bg-zinc-800"
+          >
+            <Receipt className="h-3.5 w-3.5" /> Generate bill
+          </button>
+        ) : null}
+      </div>
+      {manualOpen ? (
+        <ManualBillDialog
+          onClose={() => setManualOpen(false)}
+          onSaved={() => {
+            void loadPayments();
+          }}
+          onPdf={(orderId) => billPdf(orderId)}
+        />
+      ) : null}
       <Note text={error} />
       {claimed.map((order) => (
         <div
@@ -1987,10 +2476,34 @@ function PaymentsBoard({ role }: { role: string }) {
               >
                 Details
               </button>
+              {floorAllows(role, "payments.refund") ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDeletingBills([{ orderId: order.id, orderNo: order.orderNo, tableName: order.tableName }])
+                  }
+                  title="Delete bill"
+                  aria-label={`Delete bill #${order.orderNo}`}
+                  className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-rose-200 text-rose-500 hover:bg-rose-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
             </div>
           </article>
         ))}
       </div>
+      {deletingBills ? (
+        <DeleteBillsDialog
+          bills={deletingBills}
+          onClose={() => setDeletingBills(null)}
+          onDone={() => {
+            setDeletingBills(null);
+            void loadBills();
+            void loadPayments();
+          }}
+        />
+      ) : null}
       {payments && payments.ok ? (
         <>
           <PaymentsTable
@@ -2248,7 +2761,7 @@ const METHOD_OPTIONS = PAYMENT_METHODS.map((item) => ({ value: item, label: item
 const STATUS_OPTIONS = [
   { value: "all", label: "All statuses" },
   { value: "received", label: "Received" },
-  { value: "deleted", label: "Deleted" },
+  { value: "refunded", label: "Refunded" },
 ];
 const SORT_OPTIONS = [
   { value: "newest", label: "Newest first" },
@@ -2257,6 +2770,94 @@ const SORT_OPTIONS = [
   { value: "lowest", label: "Lowest amount" },
 ];
 const PAGE_SIZE_OPTIONS = PAGE_SIZES.map((size) => ({ value: String(size), label: `${size} per page` }));
+
+type BillRef = { orderId: string; orderNo: number; tableName: string };
+
+/** One entry per bill: a bill paid in parts has several payment rows. */
+function billsOf(rows: { orderId: string; orderNo: number; tableName: string }[]): BillRef[] {
+  const seen = new Map<string, BillRef>();
+  for (const row of rows) {
+    if (!seen.has(row.orderId)) {
+      seen.set(row.orderId, { orderId: row.orderId, orderNo: row.orderNo, tableName: row.tableName });
+    }
+  }
+  return [...seen.values()];
+}
+
+/** Permanently removes bills: the orders, their dishes and every payment on them. */
+function DeleteBillsDialog({
+  bills,
+  onClose,
+  onDone,
+}: {
+  bills: BillRef[];
+  onClose: () => void;
+  onDone: (message: string) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const one = bills.length === 1;
+
+  async function confirm() {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await deleteOrdersServerFn({ data: { ids: bills.map((bill) => bill.orderId) } });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      const what = res.deleted === 1 ? `Bill #${bills[0].orderNo} was` : `${res.deleted} bills were`;
+      onDone(`${what} deleted for good.${res.called ? " A table was freed and the next guest in line was called." : ""}`);
+    } catch {
+      setError("The bills could not be deleted. Check your connection and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <CenterModal
+      title={one ? `Delete bill #${bills[0].orderNo}?` : `Delete ${bills.length} bills?`}
+      onClose={busy ? () => undefined : onClose}
+    >
+      <p className="text-sm text-zinc-600">
+        {one ? "This bill is" : "These bills are"} removed from the database for good: the order, its dishes, and every
+        payment recorded on {one ? "it" : "them"}. Sales and collections drop by the same amount. This cannot be undone.
+      </p>
+      <ul className="mt-3 max-h-40 space-y-1 overflow-y-auto rounded-2xl bg-zinc-50 p-3 text-xs font-semibold text-zinc-700">
+        {bills.map((bill) => (
+          <li key={bill.orderId}>
+            #{bill.orderNo} · {bill.tableName || "Counter"}
+          </li>
+        ))}
+      </ul>
+      <div className="mt-3">
+        <Note text={error} />
+      </div>
+      <div className="mt-4 flex gap-2">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onClose}
+          className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-sm font-bold text-zinc-700 disabled:opacity-50"
+        >
+          Keep {one ? "bill" : "bills"}
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void confirm()}
+          className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-full bg-rose-600 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+        >
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+          {busy ? "Deleting…" : one ? "Delete bill" : `Delete ${bills.length} bills`}
+        </button>
+      </div>
+    </CenterModal>
+  );
+}
 
 function PaymentsTable({
   data,
@@ -2290,7 +2891,8 @@ function PaymentsTable({
   const [pageSize, setPageSize] = useState(10);
   const [page, setPage] = useState(1);
   const [editing, setEditing] = useState<PaymentRow | null>(null);
-  const [deleting, setDeleting] = useState<PaymentRow | null>(null);
+  const [deleting, setDeleting] = useState<BillRef[] | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
   const [form, setForm] = useState({ method: "cash", amount: "", reference: "" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -2303,7 +2905,7 @@ function PaymentsTable({
     const list = data.payments.filter((payment) => {
       if (method !== "all" && payment.method !== method) return false;
       if (status === "received" && payment.refunded) return false;
-      if (status === "deleted" && !payment.refunded) return false;
+      if (status === "refunded" && !payment.refunded) return false;
       if (!needle) return true;
       return `${payment.orderNo} ${payment.tableName} ${payment.guestName} ${payment.guestPhone} ${payment.method} ${payment.reference}`
         .toLowerCase()
@@ -2364,25 +2966,41 @@ function PaymentsTable({
     onChanged();
   }
 
-  async function confirmDelete() {
-    if (!deleting || busy) return;
-    setBusy(true);
-    setError(null);
-    const res = await refundOrderPaymentServerFn({
-      data: { id: deleting.orderId, paymentId: deleting.id },
+  // Rows that left the list (deleted, or filtered out by a new range) drop out of the selection.
+  useEffect(() => {
+    setPicked((current) => {
+      const present = new Set(data.payments.map((payment) => payment.id));
+      const next = new Set([...current].filter((id) => present.has(id)));
+      return next.size === current.size ? current : next;
     });
-    setBusy(false);
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    setDeleting(null);
-    setFlash(`Payment for #${deleting.orderNo} deleted. The bill balance is due again.`);
-    onChanged();
+  }, [data.payments]);
+
+  const pickedRows = rows.filter((payment) => picked.has(payment.id));
+  const pickedBills = billsOf(pickedRows);
+  const allVisiblePicked = visible.length > 0 && visible.every((payment) => picked.has(payment.id));
+
+  function togglePick(id: string) {
+    setPicked((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   }
 
-  function exportRows() {
-    return rows.map((payment) => ({
+  function togglePage() {
+    setPicked((current) => {
+      const next = new Set(current);
+      for (const payment of visible) {
+        if (allVisiblePicked) next.delete(payment.id);
+        else next.add(payment.id);
+      }
+      return next;
+    });
+  }
+
+  function exportRows(source: PaymentRow[] = rows) {
+    return source.map((payment) => ({
       order: payment.orderNo,
       table: payment.tableName,
       guest: payment.guestName,
@@ -2391,7 +3009,7 @@ function PaymentsTable({
       amount: formatMoney(payment.amountMinor, data.currency),
       reference: payment.reference,
       when: payment.createdAt ? new Date(payment.createdAt).toLocaleString() : "",
-      status: payment.refunded ? "deleted" : "received",
+      status: payment.refunded ? "refunded" : "received",
     }));
   }
 
@@ -2411,7 +3029,7 @@ function PaymentsTable({
       value: formatMoney(live.length ? Math.round(collected / live.length) : 0, data.currency),
       tone: "border-violet-200/70 bg-violet-50/70 text-violet-900",
     },
-    { label: "Deleted", value: String(deletedCount), tone: "border-rose-200/70 bg-rose-50/70 text-rose-900" },
+    { label: "Refunded", value: String(deletedCount), tone: "border-rose-200/70 bg-rose-50/70 text-rose-900" },
   ];
 
   return (
@@ -2497,10 +3115,49 @@ function PaymentsTable({
           </button>
         ) : null}
       </div>
+      {picked.size > 0 ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-zinc-900 bg-zinc-900 px-4 py-2.5 text-xs text-white">
+          <span className="font-semibold">
+            {picked.size} selected · {pickedBills.length} bill{pickedBills.length === 1 ? "" : "s"}
+          </span>
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <ExportMenu filename="restaurant-payments-selected" rows={exportRows(pickedRows)} />
+            {canDelete ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setDeleting(pickedBills);
+                }}
+                className="flex cursor-pointer items-center gap-1.5 rounded-full bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-700"
+              >
+                <Trash2 className="h-3.5 w-3.5" /> Delete bills
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => setPicked(new Set())}
+              className="cursor-pointer rounded-full px-2 py-2 text-xs font-semibold text-zinc-300 hover:text-white"
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+      ) : null}
       <div className="overflow-x-auto rounded-2xl border border-zinc-200 bg-white">
-        <table className="w-full min-w-[820px] text-left text-xs">
+        <table className="w-full min-w-[860px] text-left text-xs">
           <thead className="bg-zinc-50 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
             <tr>
+              <th className="w-10 py-3 pl-4">
+                <input
+                  type="checkbox"
+                  checked={allVisiblePicked}
+                  onChange={togglePage}
+                  disabled={visible.length === 0}
+                  aria-label="Select every payment on this page"
+                  className="h-4 w-4 cursor-pointer accent-zinc-900"
+                />
+              </th>
               <th className="px-4 py-3">Payment</th>
               <th className="px-4 py-3">Details</th>
               <th className="px-4 py-3">Contact</th>
@@ -2511,13 +3168,31 @@ function PaymentsTable({
           <tbody className="divide-y divide-zinc-100">
             {visible.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-10 text-center text-zinc-400">
+                <td colSpan={6} className="px-4 py-10 text-center text-zinc-400">
                   {filtered ? "No payment matches these filters." : "No payments in this range."}
                 </td>
               </tr>
             ) : null}
             {visible.map((payment) => (
-              <tr key={payment.id} className={payment.refunded ? "bg-zinc-50/60" : "hover:bg-zinc-50/60"}>
+              <tr
+                key={payment.id}
+                className={
+                  picked.has(payment.id)
+                    ? "bg-sky-50/60"
+                    : payment.refunded
+                      ? "bg-zinc-50/60"
+                      : "hover:bg-zinc-50/60"
+                }
+              >
+                <td className="py-3 pl-4 align-top">
+                  <input
+                    type="checkbox"
+                    checked={picked.has(payment.id)}
+                    onChange={() => togglePick(payment.id)}
+                    aria-label={`Select payment for #${payment.orderNo}`}
+                    className="h-4 w-4 cursor-pointer accent-zinc-900"
+                  />
+                </td>
                 <td className="px-4 py-3 align-top">
                   <p className="font-bold text-zinc-900">
                     #{payment.orderNo} · {payment.tableName || "Counter"}
@@ -2569,7 +3244,7 @@ function PaymentsTable({
                       payment.refunded ? "bg-rose-50 text-rose-600" : "bg-emerald-50 text-emerald-700"
                     }`}
                   >
-                    {payment.refunded ? "Deleted" : "Received"}
+                    {payment.refunded ? "Refunded" : "Received"}
                   </span>
                 </td>
                 <td className="px-4 py-3 align-top">
@@ -2605,15 +3280,15 @@ function PaymentsTable({
                         <Pencil className="h-3.5 w-3.5" />
                       </button>
                     ) : null}
-                    {canDelete && !payment.refunded ? (
+                    {canDelete ? (
                       <button
                         type="button"
                         onClick={() => {
                           setError(null);
-                          setDeleting(payment);
+                          setDeleting(billsOf([payment]));
                         }}
-                        title="Delete payment"
-                        aria-label={`Delete payment #${payment.orderNo}`}
+                        title="Delete bill"
+                        aria-label={`Delete bill #${payment.orderNo}`}
                         className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-rose-200 text-rose-600 hover:bg-rose-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -2727,33 +3402,16 @@ function PaymentsTable({
         </CenterModal>
       ) : null}
       {deleting ? (
-        <CenterModal title="Delete this payment?" onClose={() => setDeleting(null)}>
-          <p className="text-sm text-zinc-600">
-            {formatMoney(deleting.amountMinor, data.currency)} by {deleting.method} for #{deleting.orderNo} ·{" "}
-            {deleting.tableName || "Counter"} will be removed from collections. The bill shows that amount as due again.
-            The entry stays in this list marked Deleted, so your records keep a trail.
-          </p>
-          <div className="mt-3">
-            <Note text={error} />
-          </div>
-          <div className="mt-4 flex gap-2">
-            <button
-              type="button"
-              onClick={() => setDeleting(null)}
-              className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-sm font-bold text-zinc-700"
-            >
-              Keep payment
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void confirmDelete()}
-              className="flex-1 cursor-pointer rounded-full bg-rose-600 py-2.5 text-sm font-bold text-white disabled:opacity-60"
-            >
-              {busy ? "Deleting…" : "Delete payment"}
-            </button>
-          </div>
-        </CenterModal>
+        <DeleteBillsDialog
+          bills={deleting}
+          onClose={() => setDeleting(null)}
+          onDone={(message) => {
+            setDeleting(null);
+            setPicked(new Set());
+            setFlash(message);
+            onChanged();
+          }}
+        />
       ) : null}
     </div>
   );
