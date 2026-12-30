@@ -61,6 +61,8 @@ import {
   wifiPayload,
   type DietType,
 } from "../../../lib/restaurant-ops";
+import { GoogleMark, SocialIcon } from "../../reviews/SocialIcon";
+import { SOCIAL_PLATFORM_INFO, isSocialPlatform } from "../../../lib/reviews-model";
 import { downloadBillPdf } from "./bill-pdf";
 
 type Dish = {
@@ -489,7 +491,12 @@ export function GuestDine({ token }: { token: string }) {
           ) : null}
         </AnimatePresence>
         <RequestWatch token={token} />
-        <BillDesk open={billAsk} tableToken={token} onClose={() => setBillAsk(false)} />
+        <BillDesk
+        open={billAsk}
+        tableToken={token}
+        onClose={() => setBillAsk(false)}
+        onOrderMore={() => setBillAsk(false)}
+      />
         <AnimatePresence>
           {nudge ? (
             <motion.div
@@ -1676,21 +1683,28 @@ function BillDesk({
   tableToken,
   onClose,
   onDone,
+  onOrderMore,
 }: {
   open: boolean;
   tableToken: string;
   onClose: () => void;
   onDone?: () => void;
+  onOrderMore?: () => void;
 }) {
   const [stage, setStage] = useState<"loading" | "review" | "sending" | "done" | "error">("loading");
   const [bill, setBill] = useState<GuestBill | null>(null);
   const [error, setError] = useState("");
   const [whatsapp, setWhatsapp] = useState("");
   const [saving, setSaving] = useState(false);
+  const [reviews, setReviews] = useState<{
+    googleReviewUrl: string;
+    social: { platform: string; label: string; url: string }[];
+  } | null>(null);
 
   useEffect(() => {
     if (!open) return;
     let stop = false;
+    setReviews(null);
     setStage("loading");
     setError("");
     setWhatsapp("");
@@ -1727,6 +1741,7 @@ function BillDesk({
       }
       setBill(res.bill);
       setWhatsapp(res.whatsapp);
+      setReviews(res.reviews);
       setStage("done");
       onDone?.();
     } catch {
@@ -1788,9 +1803,23 @@ function BillDesk({
         className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-3xl bg-[#fffdf8] shadow-2xl"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="border-b border-dashed border-zinc-200 px-5 pb-3 pt-5">
-          <h2 className="text-base font-bold text-zinc-900">
-            {stage === "done" ? "Bill generated" : "Your bill"}
+        <div
+          className={`border-b border-dashed border-zinc-200 px-5 pb-3 pt-5 ${
+            stage === "done" ? "text-center" : ""
+          }`}
+        >
+          {stage === "done" ? (
+            <motion.div
+              initial={{ scale: 0.4, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              transition={{ type: "spring", stiffness: 260, damping: 16 }}
+              className="mx-auto mb-2 flex h-20 w-20 items-center justify-center rounded-full bg-emerald-500 shadow-lg shadow-emerald-200"
+            >
+              <Check className="h-11 w-11 text-white" strokeWidth={3.5} />
+            </motion.div>
+          ) : null}
+          <h2 className={`font-bold text-zinc-900 ${stage === "done" ? "text-lg" : "text-base"}`}>
+            {stage === "done" ? "Bill generated successfully" : "Your bill"}
           </h2>
           <p className="mt-0.5 text-xs text-zinc-500">
             {bill
@@ -1869,6 +1898,40 @@ function BillDesk({
                   <span>{money(bill.dueMinor)}</span>
                 </div>
               </div>
+              {stage === "done" && reviews && (reviews.googleReviewUrl || reviews.social.length) ? (
+                <div className="space-y-2 rounded-2xl border border-zinc-200 bg-white p-3">
+                  <p className="text-center text-xs font-semibold text-zinc-700">
+                    Enjoyed your meal? Tell us how it went.
+                  </p>
+                  {reviews.googleReviewUrl ? (
+                    <a
+                      href={reviews.googleReviewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-2 rounded-xl border border-zinc-200 py-2 text-xs font-semibold text-zinc-900"
+                    >
+                      <GoogleMark size={20} /> Review us on Google
+                    </a>
+                  ) : null}
+                  {reviews.social.length ? (
+                    <div className="flex flex-wrap justify-center gap-2">
+                      {reviews.social.map((link) =>
+                        isSocialPlatform(link.platform) ? (
+                          <a
+                            key={link.platform}
+                            href={link.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={SOCIAL_PLATFORM_INFO[link.platform].label}
+                          >
+                            <SocialIcon platform={link.platform} size={36} />
+                          </a>
+                        ) : null,
+                      )}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
               {stage !== "done" ? (
                 <p className="text-[11px] text-zinc-500">
                   {bill.hasPhone
@@ -1894,13 +1957,22 @@ function BillDesk({
               >
                 {saving ? "Saving…" : "Save PDF"}
               </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-semibold text-white"
-              >
-                Done
-              </button>
+              {onOrderMore ? (
+                <button
+                  type="button"
+                  onClick={onOrderMore}
+                  className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-semibold text-white"
+                >
+                  Order something else?
+                </button>
+              ) : (
+                <a
+                  href={`/dine/${tableToken}`}
+                  className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-center text-xs font-semibold text-white"
+                >
+                  Order something else?
+                </a>
+              )}
             </>
           ) : (
             <>

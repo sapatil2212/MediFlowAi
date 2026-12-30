@@ -689,8 +689,10 @@ export function orderColumn(status: OrderStatus): "new" | "kitchen" | "ready" | 
 }
 
 export function kitchenLane(status: OrderStatus): "new" | "preparing" | "ready" | null {
-  if (status === "placed") return "new";
-  if (status === "accepted" || status === "preparing") return "preparing";
+  // Accepted means staff took the order; the kitchen has not started it yet,
+  // so its next step is "Start cooking", not "Ready".
+  if (status === "placed" || status === "accepted") return "new";
+  if (status === "preparing") return "preparing";
   if (status === "ready") return "ready";
   return null;
 }

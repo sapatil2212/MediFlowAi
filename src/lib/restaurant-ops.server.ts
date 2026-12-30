@@ -1275,6 +1275,7 @@ async function notifyPaidBill(tenantId: string, orderId: string): Promise<BillWa
       bytes,
       filename: `bill-${order.orderNo}.pdf`,
       caption,
+      links: await reviewLinksFor(tenantId),
     });
     if (outcome.state !== "accepted") {
       console.error("[restaurant-ops] bill PDF not sent", outcome.state, outcome.detail);
@@ -1630,7 +1631,54 @@ export const listTableRequestsServerFn = createServerFn({ method: "GET" })
 // ── Table bill: preview, generate, WhatsApp PDF ────────────────────────────
 
 const BILL_TEMPLATE = "restaurant_bill_ready";
-let billTemplateTriedAt = 0;
+/** The bill PDF plus the restaurant's Google review and social links. */
+const BILL_REVIEW_TEMPLATE = "restaurant_bill_thanks_reviews";
+const billTemplateTriedAt: Record<string, number> = {};
+
+export interface ReviewLinks {
+  googleReviewUrl: string;
+  social: { platform: string; label: string; url: string }[];
+}
+
+/** The review and social links the restaurant saved under Reviews. Empty when none. */
+async function reviewLinksFor(tenantId: string): Promise<ReviewLinks> {
+  const empty: ReviewLinks = { googleReviewUrl: "", social: [] };
+  try {
+    const row = await queryOne<any>(
+      `SELECT googleReviewUrl, socialLinks
+         FROM ReviewBusiness
+        WHERE tenantId = ? AND deletedAt IS NULL AND status <> 'inactive'
+        ORDER BY (googleReviewUrl IS NOT NULL AND googleReviewUrl <> '') DESC, createdAt ASC
+        LIMIT 1`,
+      [tenantId],
+    );
+    if (!row) return empty;
+    const { sanitizeSocialLinks, SOCIAL_PLATFORM_INFO, validateGoogleReviewUrl } = await import("./reviews-model");
+    let raw: unknown = row.socialLinks;
+    if (typeof raw === "string") {
+      try {
+        raw = JSON.parse(raw);
+      } catch {
+        raw = [];
+      }
+    }
+    const google = String(row.googleReviewUrl ?? "").trim();
+    return {
+      googleReviewUrl: google && validateGoogleReviewUrl(google).valid ? google : "",
+      social: sanitizeSocialLinks(raw).map((link) => ({
+        platform: link.platform,
+        label: SOCIAL_PLATFORM_INFO[link.platform].label,
+        url: link.url,
+      })),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function hasReviewLinks(links: ReviewLinks): boolean {
+  return Boolean(links.googleReviewUrl) || links.social.length > 0;
+}
 
 type BillWaState = "accepted" | "pending" | "failed" | "blocked" | "no_phone";
 type BillWaOutcome = { state: BillWaState; detail: string };
@@ -1641,11 +1689,14 @@ type BillWaOutcome = { state: BillWaState; detail: string };
  * template is created and submitted once; until Meta approves it, the PDF is
  * tried as a session message (only delivered inside the 24-hour window).
  */
-async function billTemplateState(): Promise<"approved" | "pending" | "failed"> {
+async function billTemplateState(
+  templateName: string = BILL_TEMPLATE,
+): Promise<"approved" | "pending" | "failed"> {
+  const withLinks = templateName === BILL_REVIEW_TEMPLATE;
   const { getTemplateRepo } = await import("./wa-template-repo");
   const { normalizeStatus } = await import("./wa-template-model");
   const repo = getTemplateRepo();
-  let row = await repo.getByNameLanguage(BILL_TEMPLATE, "en_US");
+  let row = await repo.getByNameLanguage(templateName, "en_US");
   if (
     row &&
     normalizeStatus(row.metaStatus).normalized === "APPROVED" &&
@@ -1654,19 +1705,20 @@ async function billTemplateState(): Promise<"approved" | "pending" | "failed"> {
     return "approved";
   }
   if (row && (row.metaTemplateId || row.localState === "SUBMITTED")) return "pending";
-  if (Date.now() - billTemplateTriedAt < 10 * 60000) return "pending";
-  billTemplateTriedAt = Date.now();
+  if (Date.now() - (billTemplateTriedAt[templateName] ?? 0) < 10 * 60000) return "pending";
+  billTemplateTriedAt[templateName] = Date.now();
   try {
     const { waCreateDraft, waSubmitTemplate } = await import("./wa-templates");
     if (!row) {
       const created = await waCreateDraft(
         {
-          name: BILL_TEMPLATE,
+          name: templateName,
           language: "en_US",
           parameterFormat: "POSITIONAL",
           headerType: "DOCUMENT",
-          bodyText:
-            "Hello {{1}},\n\nThank you for dining at {{2}}. Your bill for table {{3}} is attached to this message as a PDF. The bill total is {{4}}.\n\nPlease keep this bill for your records, and contact the restaurant if anything on it looks wrong.",
+          bodyText: withLinks
+            ? "Hello {{1}},\n\nThank you for dining at {{2}}. Your bill for table {{3}} is attached to this message as a PDF. The bill total is {{4}}.\n\nWe would love your feedback. Review us on Google: {{5}}\n\nStay in touch: {{6}}"
+            : "Hello {{1}},\n\nThank you for dining at {{2}}. Your bill for table {{3}} is attached to this message as a PDF. The bill total is {{4}}.\n\nPlease keep this bill for your records, and contact the restaurant if anything on it looks wrong.",
           footerText: "Automated message. Reply STOP to opt out.",
           buttons: [],
           sampleValues: {
@@ -1674,14 +1726,21 @@ async function billTemplateState(): Promise<"approved" | "pending" | "failed"> {
             "body.2": "Spice Garden",
             "body.3": "T4",
             "body.4": "Rs 1,250.00",
+            ...(withLinks
+              ? {
+                  "body.5": "https://g.page/r/spice-garden/review",
+                  "body.6": "Instagram https://www.instagram.com/spicegarden/",
+                }
+              : {}),
           },
           variableMappings: {
             "body.1": "name",
             "body.2": "clinicName",
             "body.3": "tableName",
             "body.4": "paymentAmount",
+            ...(withLinks ? { "body.5": "reviewToken", "body.6": "reviewToken" } : {}),
           },
-          displayTitle: "Restaurant bill (PDF)",
+          displayTitle: withLinks ? "Restaurant bill with review links (PDF)" : "Restaurant bill (PDF)",
           description: "Sends the guest's restaurant bill as a PDF.",
           purpose: "Restaurant bill PDF.",
           notifyKind: null,
@@ -1721,6 +1780,7 @@ async function deliverBillPdf(input: {
   bytes: Uint8Array;
   filename: string;
   caption: string;
+  links: ReviewLinks;
 }): Promise<BillWaOutcome> {
   const { isOfficialRecipientAllowed, normalizeWaPhone, sendTemplateMessage, uploadMessageMedia } =
     await import("./whatsapp-cloud");
@@ -1730,7 +1790,9 @@ async function deliverBillPdf(input: {
     await logNotify(input.tenantId, "order_thanks", to, "failed", "Recipient not in WA_CLOUD_TEST_RECIPIENTS (local test mode)");
     return { state: "blocked", detail: "This number is not on the local test allow-list" };
   }
-  const template = await billTemplateState().catch(() => "failed" as const);
+  const withLinks = hasReviewLinks(input.links);
+  const templateName = withLinks ? BILL_REVIEW_TEMPLATE : BILL_TEMPLATE;
+  const template = await billTemplateState(templateName).catch(() => "failed" as const);
   if (template !== "approved") {
     // Session message: delivered only if the guest wrote to the restaurant in the last 24 hours.
     const sent = await sendDocument(
@@ -1765,7 +1827,7 @@ async function deliverBillPdf(input: {
       value.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim().slice(0, max) || "-";
     const result = await sendTemplateMessage({
       to,
-      templateName: BILL_TEMPLATE,
+      templateName,
       language: "en_US",
       parameterFormat: "POSITIONAL",
       bodyParams: [
@@ -1773,6 +1835,18 @@ async function deliverBillPdf(input: {
         { text: clean(input.restaurantName, 80) },
         { text: clean(input.tableName || "your table", 40) },
         { text: clean(input.amountLabel, 30) },
+        ...(withLinks
+          ? [
+              { text: clean(input.links.googleReviewUrl || "Thank you for visiting", 300) },
+              {
+                text: clean(
+                  input.links.social.map((link) => `${link.label} ${link.url}`).join(" | ") ||
+                    "Thank you for visiting",
+                  600,
+                ),
+              },
+            ]
+          : []),
       ],
       headerDocument: { id: uploaded.id, filename: input.filename },
     });
@@ -2028,7 +2102,15 @@ async function sendTableBill(
       settings.currency,
     );
     const name = billProfile.businessName || restaurant.name;
+    const links = await reviewLinksFor(table.tenantId);
+    const linkText = [
+      links.googleReviewUrl ? `Review us on Google: ${links.googleReviewUrl}` : "",
+      ...links.social.map((link) => `${link.label}: ${link.url}`),
+    ]
+      .filter(Boolean)
+      .join("\n");
     const whatsapp = await deliverBillPdf({
+      links,
       tenantId: table.tenantId,
       phone: bill.phone,
       guestName: bill.guestName,
@@ -2037,7 +2119,7 @@ async function sendTableBill(
       amountLabel,
       bytes,
       filename: `bill-${bill.tableName.replace(/[^A-Za-z0-9-]+/g, "") || "table"}-${bill.orderNos[0] ?? ""}.pdf`,
-      caption: `Your bill from ${name} for ${bill.tableName} is ${amountLabel}.`,
+      caption: `Thank you for dining at ${name}. Your bill for ${bill.tableName} is ${amountLabel}.${linkText ? `\n\n${linkText}` : ""}`,
     });
     return { whatsapp, currency: settings.currency, amountLabel };
   } catch (err) {
@@ -2161,6 +2243,7 @@ export const generateGuestBillServerFn = createServerFn({ method: "POST" })
         bill: billForGuest(issued.bill, issued.currency),
         tableFreed: issued.tableFreed,
         whatsapp: issued.whatsapp.state,
+        reviews: await reviewLinksFor(table.tenantId),
       };
     } catch (err) {
       return { ok: false as const, error: schemaHint(err) || "The bill could not be created" };
