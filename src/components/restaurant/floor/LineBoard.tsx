@@ -19,12 +19,14 @@ const STATUS_TONE: Record<string, string> = {
   called: "border-sky-200 bg-sky-50 text-sky-800",
   seated: "border-emerald-200 bg-emerald-50 text-emerald-800",
   skipped: "border-zinc-200 bg-zinc-50 text-zinc-500",
+  completed: "border-violet-200 bg-violet-50 text-violet-800",
 };
 
 const STATUS_OPTIONS = [
   { value: "waiting", label: "Waiting" },
   { value: "called", label: "Called" },
   { value: "seated", label: "Seated" },
+  { value: "completed", label: "Completed" },
   { value: "skipped", label: "Skipped" },
 ];
 
@@ -75,7 +77,14 @@ export function LineBoard({ desk, onDesk }: { desk: Desk; onDesk: (desk: Desk) =
   }, []);
 
   const counts = useMemo(() => {
-    const result: Record<string, number> = { all: desk.tickets.length, waiting: 0, called: 0, seated: 0, skipped: 0 };
+    const result: Record<string, number> = {
+      all: desk.tickets.length,
+      waiting: 0,
+      called: 0,
+      seated: 0,
+      completed: 0,
+      skipped: 0,
+    };
     for (const ticket of desk.tickets) result[ticket.status] = (result[ticket.status] ?? 0) + 1;
     return result;
   }, [desk.tickets]);
@@ -176,7 +185,8 @@ export function LineBoard({ desk, onDesk }: { desk: Desk; onDesk: (desk: Desk) =
           <div>
             <p className="text-sm font-bold text-zinc-900">Today&apos;s line</p>
             <p className="text-xs text-zinc-500">
-              {counts.waiting} waiting · {counts.called} called · {counts.seated} seated
+              {counts.waiting} waiting · {counts.called} called · {counts.seated} seated ·{" "}
+              {counts.completed} completed
             </p>
           </div>
           <button
@@ -374,6 +384,12 @@ export function LineBoard({ desk, onDesk }: { desk: Desk; onDesk: (desk: Desk) =
                 <dt className="text-[10px] font-bold uppercase text-zinc-400">Called</dt>
                 <dd className="mt-0.5 font-semibold text-zinc-800">{clock(viewed.calledAt)}</dd>
               </div>
+              {viewed.completedAt ? (
+                <div>
+                  <dt className="text-[10px] font-bold uppercase text-zinc-400">Completed</dt>
+                  <dd className="mt-0.5 font-semibold text-zinc-800">{clock(viewed.completedAt)}</dd>
+                </div>
+              ) : null}
             </dl>
             <div className="space-y-2">
               {(

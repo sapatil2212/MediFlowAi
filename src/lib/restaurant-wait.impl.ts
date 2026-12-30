@@ -43,6 +43,7 @@ function ensureSchema(): Promise<void> {
         "assignedTableId VARCHAR(64) NULL",
         "waJoined VARCHAR(190) NULL",
         "waCalled VARCHAR(190) NULL",
+        "completedAt DATETIME NULL",
       ]) {
         try {
           await execute(`ALTER TABLE RestaurantWaitTicket ADD COLUMN ${column}`);
@@ -159,6 +160,7 @@ type TicketRow = {
   assignedTableId: string;
   createdAt: string | null;
   calledAt: string | null;
+  completedAt: string | null;
   waJoined: string;
   waCalled: string;
 };
@@ -182,6 +184,7 @@ function mapTicket(row: any): TicketRow {
     assignedTableId: String(row.assignedTableId || ""),
     createdAt: isoOrNull(row.createdAt),
     calledAt: isoOrNull(row.calledAt),
+    completedAt: isoOrNull(row.completedAt),
     waJoined: String(row.waJoined || ""),
     waCalled: String(row.waCalled || ""),
   };
@@ -278,7 +281,7 @@ export async function getWaitDesk(actorId: string, tenantId: string) {
   void ensureTemplates(actorId || "staff");
   const tickets = await query<any>(
     `SELECT id, tokenNo, name, phone, status, tableName, trackKey, partySize,
-            assignedTableId, createdAt, calledAt, waJoined, waCalled
+            assignedTableId, createdAt, calledAt, completedAt, waJoined, waCalled
        FROM RestaurantWaitTicket
       WHERE ${cmp("tenantId")} AND day = CURDATE()
       ORDER BY tokenNo ASC`,
@@ -677,7 +680,30 @@ export async function callNextWaitGuest(tenantId: string) {
 
 export class WaitActionError extends Error {}
 
-const TICKET_STATUSES = ["waiting", "called", "seated", "skipped"] as const;
+const TICKET_STATUSES = ["waiting", "called", "seated", "skipped", "completed"] as const;
+
+/**
+ * The bill for a table was generated, so the guest from the line who was at
+ * that table is done. Run this before calling the next guest, or the guest
+ * just called to the same table would be completed too.
+ */
+export async function completeTableGuests(tenantId: string, tableId: string): Promise<number> {
+  if (!tableId) return 0;
+  try {
+    await ensureSchema();
+    const result = await execute(
+      `UPDATE RestaurantWaitTicket
+          SET status = 'completed', completedAt = NOW()
+        WHERE ${cmp("tenantId")} AND ${cmp("assignedTableId")}
+          AND day = CURDATE() AND status IN ('called', 'seated')`,
+      [tenantId, tableId],
+    );
+    return Number(result?.affectedRows) || 0;
+  } catch (err) {
+    console.error("[Wait] guest was not marked completed", (err as Error).message);
+    return 0;
+  }
+}
 
 export async function updateWaitTicket(
   tenantId: string,
@@ -783,6 +809,18 @@ export async function updateWaitTicket(
       }
       sets.push("assignedTableId = NULL", "tableName = ''");
       if (target === "waiting") sets.push("calledAt = NULL");
+    } else if (target === "completed" && current !== "completed") {
+      // Keeps the table name for the record. A table only reserved for this
+      // guest is freed; an occupied one is freed by its bill.
+      if (currentTableId) {
+        const released = await conn.query(
+          `UPDATE RestaurantTable SET floorStatus = 'available'
+            WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus = 'reserved'`,
+          [tenantId, currentTableId],
+        );
+        outcome.freed = Boolean(released?.affectedRows);
+      }
+      sets.push("completedAt = NOW()");
     }
     if (target !== current) {
       sets.push("status = ?");

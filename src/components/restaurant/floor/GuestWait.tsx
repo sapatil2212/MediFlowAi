@@ -485,7 +485,7 @@ const BUBBLE_TONES = [
 const JOURNEY = ["Joined", "In line", "Table ready", "Seated"] as const;
 
 function journeyIndex(status: string) {
-  if (status === "seated") return 3;
+  if (status === "seated" || status === "completed") return 3;
   if (status === "called") return 2;
   return 1;
 }
@@ -561,7 +561,8 @@ export function WaitTrack({ trackKey }: { trackKey: string }) {
 
   const step = journeyIndex(view.status);
   const ready = view.status === "called";
-  const seated = view.status === "seated";
+  const finished = view.status === "completed";
+  const seated = view.status === "seated" || finished;
   const skipped = view.status === "skipped";
   const estimate =
     ready || seated || skipped
@@ -642,10 +643,19 @@ export function WaitTrack({ trackKey }: { trackKey: string }) {
           <p className="mt-2 text-sm text-emerald-800/80">Please come to the host stand now.</p>
         </motion.section>
       ) : seated ? (
-        <GlassCard className="text-center">
-          <p className="text-lg font-bold text-zinc-900">Enjoy your meal{view.tableName ? ` at ${view.tableName}` : ""}</p>
-          <p className="mt-1 text-sm text-zinc-500">You can order from the QR code on your table.</p>
-        </GlassCard>
+        finished ? (
+          <GlassCard className="text-center">
+            <p className="text-lg font-bold text-zinc-900">Thank you for dining with us</p>
+            <p className="mt-1 text-sm text-zinc-500">Your bill is settled. We hope to see you again soon.</p>
+          </GlassCard>
+        ) : (
+          <GlassCard className="text-center">
+            <p className="text-lg font-bold text-zinc-900">
+              Enjoy your meal{view.tableName ? ` at ${view.tableName}` : ""}
+            </p>
+            <p className="mt-1 text-sm text-zinc-500">You can order from the QR code on your table.</p>
+          </GlassCard>
+        )
       ) : skipped ? (
         <GlassCard className="text-center">
           <p className="text-lg font-bold text-zinc-900">This place in line was skipped</p>

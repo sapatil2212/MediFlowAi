@@ -1566,7 +1566,8 @@ export const generateGuestBillServerFn = createServerFn({ method: "POST" })
           "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
           [table.tenantId, table.id],
         );
-        const { seatNextGuest } = await import("./restaurant-wait.impl");
+        const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
+        await completeTableGuests(table.tenantId, table.id);
         await seatNextGuest(table.tenantId);
       }
       const lines = await query<any>(
@@ -2146,10 +2147,11 @@ async function settleTableIfPaid(tenantId: string, orderId: string): Promise<voi
         "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
         [tenantId, tableId],
       );
-      return { tableName: String(table.name || "A table") };
+      return { tableId, tableName: String(table.name || "A table") };
     });
     if (!result) return;
-    const { seatNextGuest } = await import("./restaurant-wait.impl");
+    const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
+    await completeTableGuests(tenantId, result.tableId);
     const called = await seatNextGuest(tenantId);
     await notice(
       tenantId,
@@ -2265,7 +2267,8 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
           [session.tenantId, moved.tableId, ...ACTIVE_ORDER_STATUSES],
         );
         if (asNumber(still?.total) === 0) {
-          const { seatNextGuest } = await import("./restaurant-wait.impl");
+          const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
+          if (next === "completed") await completeTableGuests(session.tenantId, moved.tableId);
           await seatNextGuest(session.tenantId);
         }
       }
