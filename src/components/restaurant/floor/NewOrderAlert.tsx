@@ -2,10 +2,14 @@
 // from the table QR. Each login dismisses it for itself; the chime repeats
 // until someone looks at it.
 
-import { BellRing, Volume2 } from "lucide-react";
+import { BellRing, MessageCircle, Receipt, Volume2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
-import { listOrderAlertsServerFn, setOrderStatusServerFn } from "../../../lib/restaurant-ops.server";
+import {
+  listBillAlertsServerFn,
+  listOrderAlertsServerFn,
+  setOrderStatusServerFn,
+} from "../../../lib/restaurant-ops.server";
 import { formatMoney } from "../../../lib/restaurant-ops";
 import { armSound, chime, setSound, soundOn, useFloorPoll } from "./floor-hooks";
 
@@ -221,6 +225,148 @@ export function NewOrderAlert({ onView }: { onView?: () => void }) {
             </button>
           ) : null}
         </div>
+      </div>
+    </div>
+  );
+}
+
+type BillAlertRow = Extract<
+  Awaited<ReturnType<typeof listBillAlertsServerFn>>,
+  { ok: true }
+>["alerts"][number];
+
+const BILL_SEEN_KEY = "bmt_bill_alert_seen";
+
+function readBillSeen(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(BILL_SEEN_KEY) || "[]");
+    return Array.isArray(raw) ? raw.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function waLine(alert: BillAlertRow) {
+  if (alert.waState === "accepted")
+    return { text: `PDF sent on WhatsApp to ${alert.phone}`, tone: "bg-emerald-50 text-emerald-800" };
+  if (alert.waState === "no_phone")
+    return { text: "No WhatsApp number on this order. The guest saved the PDF.", tone: "bg-zinc-50 text-zinc-600" };
+  if (alert.waState === "blocked")
+    return { text: `${alert.phone} is not on the local test allow-list, so WhatsApp was not sent.`, tone: "bg-violet-50 text-violet-800" };
+  return {
+    text: `WhatsApp to ${alert.phone || "the guest"} was not sent${alert.waDetail ? `: ${alert.waDetail}` : ""}.`,
+    tone: "bg-amber-50 text-amber-800",
+  };
+}
+
+/** A pop-up on staff screens when a guest generates their bill from the table. */
+export function BillAlert({ onView }: { onView?: () => void }) {
+  const [alerts, setAlerts] = useState<BillAlertRow[]>([]);
+  const [currency, setCurrency] = useState("INR");
+  const [seen, setSeen] = useState<string[]>([]);
+
+  useEffect(() => {
+    setSeen(readBillSeen());
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await listBillAlertsServerFn();
+      if (!res.ok) return;
+      setAlerts(res.alerts);
+      setCurrency(res.currency);
+    } catch {
+      /* retried on the next tick */
+    }
+  }, []);
+  useFloorPoll(load, 5000);
+
+  const fresh = alerts.filter((alert) => !seen.includes(alert.id));
+
+  useEffect(() => {
+    if (fresh.length === 0) return;
+    chime();
+  }, [fresh.length]);
+
+  function dismiss(ids: string[]) {
+    const next = [...new Set([...seen, ...ids])].slice(-200);
+    setSeen(next);
+    try {
+      localStorage.setItem(BILL_SEEN_KEY, JSON.stringify(next));
+    } catch {
+      /* shows again after a reload */
+    }
+  }
+
+  if (fresh.length === 0) return null;
+
+  return (
+    <div className="fixed inset-0 z-[225] flex items-center justify-center bg-zinc-950/45 p-4" onPointerDown={armSound}>
+      <div
+        role="alertdialog"
+        aria-labelledby="bill-alert-title"
+        className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-3xl border-4 border-violet-300 bg-white shadow-2xl"
+      >
+        <div className="flex items-center gap-3 border-b border-violet-100 bg-violet-50 px-5 py-4">
+          <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-violet-100 text-violet-700">
+            <Receipt className="h-6 w-6" />
+          </span>
+          <div>
+            <h2 id="bill-alert-title" className="text-lg font-bold text-zinc-900">
+              {fresh.length === 1 ? "Bill generated" : `${fresh.length} bills generated`}
+            </h2>
+            <p className="text-xs text-violet-800">The guest generated the bill from the table.</p>
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+          {fresh.map((alert) => {
+            const wa = waLine(alert);
+            return (
+              <article key={alert.id} className="rounded-2xl border border-zinc-200 p-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-base font-bold text-zinc-900">{alert.tableName || "Table"}</p>
+                    <p className="text-xs text-zinc-500">
+                      {alert.orderNos}
+                      {alert.guestName ? ` · ${alert.guestName}` : ""}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-sm font-bold text-zinc-900">{formatMoney(alert.totalMinor, currency)}</p>
+                    <p className={`text-[10px] font-bold uppercase ${alert.dueMinor > 0 ? "text-rose-500" : "text-emerald-600"}`}>
+                      {alert.dueMinor > 0 ? `${formatMoney(alert.dueMinor, currency)} to collect` : "Paid"}
+                    </p>
+                  </div>
+                </div>
+                <p className={`mt-2 flex items-start gap-1.5 rounded-xl px-2.5 py-2 text-[11px] font-semibold ${wa.tone}`}>
+                  <MessageCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  {wa.text}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => dismiss([alert.id])}
+                  className="mt-3 w-full cursor-pointer rounded-full border border-zinc-200 py-2 text-xs font-bold text-zinc-700"
+                >
+                  Got it
+                </button>
+              </article>
+            );
+          })}
+        </div>
+        {onView ? (
+          <div className="border-t border-zinc-100 px-4 py-3">
+            <button
+              type="button"
+              onClick={() => {
+                dismiss(fresh.map((alert) => alert.id));
+                onView();
+              }}
+              className="w-full cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-bold text-white"
+            >
+              Open Payments
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

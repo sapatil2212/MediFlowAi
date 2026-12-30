@@ -42,6 +42,7 @@ import {
   claimDinePaymentServerFn,
   createDineRequestServerFn,
   generateGuestBillServerFn,
+  previewGuestBillServerFn,
   getDineBillProfileServerFn,
   getDineOrderServerFn,
   getDinePageServerFn,
@@ -151,12 +152,6 @@ export function GuestDine({ token }: { token: string }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [billAsk, setBillAsk] = useState(false);
-  const [paper, setPaper] = useState<null | {
-    tableName: string;
-    lines: { name: string; quantity: number; lineTotalMinor: number }[];
-    totalMinor: number;
-    orderNo: number;
-  }>(null);
   const [tracked, setTracked] = useState<string[]>([]);
   const [requestNote, setRequestNote] = useState("");
   const [game, setGame] = useState<"match" | "rush" | null>(null);
@@ -447,60 +442,7 @@ export function GuestDine({ token }: { token: string }) {
           ) : null}
         </AnimatePresence>
         <RequestWatch token={token} />
-        <BillDesk
-          open={billAsk}
-          paper={paper}
-          currency={menu.currency}
-          onClose={() => {
-            setBillAsk(false);
-            setPaper(null);
-          }}
-          onPrepare={async () => {
-            const res = await generateGuestBillServerFn({ data: { token } });
-            if (!res.ok) {
-              setNotice(res.error);
-              setBillAsk(false);
-              return;
-            }
-            setPaper({
-              tableName: res.tableName,
-              lines: res.lines,
-              totalMinor: res.totalMinor,
-              orderNo: res.orderNo,
-            });
-          }}
-          onSave={async () => {
-            const profile = await getDineBillProfileServerFn({ data: { token } });
-            if (!profile.ok || !paper) {
-              setNotice(!profile.ok ? profile.error : "The bill could not be saved");
-              return;
-            }
-            const order = await getDineOrderServerFn({ data: { token: tracked[0] || "" } });
-            if (order.ok) await downloadBillPdf(profile.profile, order.order, menu.currency);
-            else {
-              const { downloadBillPdf: save } = await import("./bill-pdf");
-              await save(
-                profile.profile,
-                {
-                  orderNo: paper.orderNo,
-                  tableName: paper.tableName,
-                  guestName: "",
-                  lines: paper.lines,
-                  subtotalMinor: paper.totalMinor,
-                  serviceMinor: 0,
-                  taxMinor: 0,
-                  discountMinor: 0,
-                  totalMinor: paper.totalMinor,
-                  paidMinor: 0,
-                },
-                menu.currency,
-              );
-            }
-            setNotice("Your bill is saved, and it was sent on WhatsApp when a number was on the order.");
-            setBillAsk(false);
-            setPaper(null);
-          }}
-        />
+        <BillDesk open={billAsk} tableToken={token} onClose={() => setBillAsk(false)} />
 
         {view === "home" ? (
           <div className="mt-5 grid grid-cols-2 gap-3">
@@ -1312,12 +1254,6 @@ export function GuestOrder({ token }: { token: string }) {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [billAsk, setBillAsk] = useState(false);
-  const [paper, setPaper] = useState<null | {
-    tableName: string;
-    lines: { name: string; quantity: number; lineTotalMinor: number }[];
-    totalMinor: number;
-    orderNo: number;
-  }>(null);
   const [stars, setStars] = useState(0);
   const [food, setFood] = useState(0);
   const [service, setService] = useState(0);
@@ -1537,57 +1473,14 @@ export function GuestOrder({ token }: { token: string }) {
         ) : null}
         {notice ? <p className="mt-3 text-center text-sm font-semibold">{notice}</p> : null}
         {data.tableToken ? <RequestWatch token={data.tableToken} /> : null}
-        <BillDesk
-          open={billAsk}
-          paper={paper}
-          currency={data.currency}
-          onClose={() => {
-            setBillAsk(false);
-            setPaper(null);
-          }}
-          onPrepare={async () => {
-            if (!data.tableToken) return;
-            const res = await generateGuestBillServerFn({ data: { token: data.tableToken } });
-            if (!res.ok) {
-              setNotice(res.error);
-              setBillAsk(false);
-              return;
-            }
-            setPaper({
-              tableName: res.tableName,
-              lines: res.lines,
-              totalMinor: res.totalMinor,
-              orderNo: res.orderNo,
-            });
-          }}
-          onSave={async () => {
-            if (!data.tableToken || !paper) return;
-            const profile = await getDineBillProfileServerFn({ data: { token: data.tableToken } });
-            if (!profile.ok) {
-              setNotice(profile.error);
-              return;
-            }
-            await downloadBillPdf(
-              profile.profile,
-              {
-                orderNo: paper.orderNo,
-                tableName: paper.tableName,
-                guestName: data.order.guestName,
-                lines: paper.lines,
-                subtotalMinor: paper.totalMinor,
-                serviceMinor: 0,
-                taxMinor: 0,
-                discountMinor: 0,
-                totalMinor: paper.totalMinor,
-                paidMinor: 0,
-              },
-              data.currency,
-            );
-            setNotice("Bill saved. It was also sent on WhatsApp when the order had a number.");
-            setBillAsk(false);
-            setPaper(null);
-          }}
-        />
+        {data.tableToken ? (
+          <BillDesk
+            open={billAsk}
+            tableToken={data.tableToken}
+            onClose={() => setBillAsk(false)}
+            onDone={() => void load()}
+          />
+        ) : null}
         {data.feedbackEnabled &&
         (order.status === "served" || order.status === "completed") &&
         !data.rated &&
@@ -1678,74 +1571,264 @@ function StarPick({
   );
 }
 
+type GuestBill = Extract<
+  Awaited<ReturnType<typeof previewGuestBillServerFn>>,
+  { ok: true }
+>["bill"];
+
 function BillDesk({
   open,
-  paper,
-  currency,
+  tableToken,
   onClose,
-  onPrepare,
-  onSave,
+  onDone,
 }: {
   open: boolean;
-  paper: null | {
-    tableName: string;
-    lines: { name: string; quantity: number; lineTotalMinor: number }[];
-    totalMinor: number;
-    orderNo: number;
-  };
-  currency: string;
+  tableToken: string;
   onClose: () => void;
-  onPrepare: () => Promise<void>;
-  onSave: () => Promise<void>;
+  onDone?: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<"loading" | "review" | "sending" | "done" | "error">("loading");
+  const [bill, setBill] = useState<GuestBill | null>(null);
+  const [error, setError] = useState("");
+  const [whatsapp, setWhatsapp] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    let stop = false;
+    setStage("loading");
+    setError("");
+    setWhatsapp("");
+    void previewGuestBillServerFn({ data: { token: tableToken } })
+      .then((res) => {
+        if (stop) return;
+        if (!res.ok) {
+          setError(res.error);
+          setStage("error");
+          return;
+        }
+        setBill(res.bill);
+        setStage("review");
+      })
+      .catch(() => {
+        if (stop) return;
+        setError("The bill could not be loaded. Check your connection and try again.");
+        setStage("error");
+      });
+    return () => {
+      stop = true;
+    };
+  }, [open, tableToken]);
+
+  async function confirm() {
+    setStage("sending");
+    setError("");
+    try {
+      const res = await generateGuestBillServerFn({ data: { token: tableToken } });
+      if (!res.ok) {
+        setError(res.error);
+        setStage("review");
+        return;
+      }
+      setBill(res.bill);
+      setWhatsapp(res.whatsapp);
+      setStage("done");
+      onDone?.();
+    } catch {
+      setError("The bill could not be generated. Try again.");
+      setStage("review");
+    }
+  }
+
+  async function savePdf() {
+    if (!bill) return;
+    setSaving(true);
+    try {
+      const profile = await getDineBillProfileServerFn({ data: { token: tableToken } });
+      if (!profile.ok) {
+        setError(profile.error);
+        return;
+      }
+      await downloadBillPdf(
+        profile.profile,
+        {
+          orderNo: bill.orderNo,
+          tableName: bill.tableName,
+          guestName: bill.guestName,
+          createdAt: bill.createdAt,
+          lines: bill.lines,
+          subtotalMinor: bill.subtotalMinor,
+          serviceMinor: bill.serviceMinor,
+          taxMinor: bill.taxMinor,
+          taxLines: bill.taxLines,
+          discountMinor: bill.discountMinor,
+          totalMinor: bill.totalMinor,
+          paidMinor: bill.paidMinor,
+        },
+        bill.currency,
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
   if (!open) return null;
+  const money = (minor: number) => formatMoney(minor, bill?.currency ?? "INR");
+  const waText =
+    whatsapp === "accepted"
+      ? `The PDF was sent on WhatsApp${bill?.phoneHint ? ` to ${bill.phoneHint}` : ""}.`
+      : whatsapp === "no_phone"
+        ? "No WhatsApp number was on this order, so save the PDF below."
+        : "WhatsApp could not send the PDF right now. Save it below; the restaurant has your bill too.";
+
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center">
-      <div className="w-full max-w-md rounded-3xl bg-[#fffdf8] p-5 shadow-2xl">
-        <h2 className="text-base font-bold text-zinc-900">
-          {paper ? "Your bill" : "Generate the bill?"}
-        </h2>
-        <p className="mt-1 text-xs text-zinc-500">
-          {paper
-            ? `${paper.tableName} · order #${paper.orderNo}`
-            : "This adds up the open orders on this table. You can save the PDF after you confirm."}
-        </p>
-        {paper ? (
-          <div className="mt-4 space-y-2 border-y border-dashed border-zinc-300 py-3 font-mono text-sm">
-            {paper.lines.map((line, index) => (
-              <div key={`${line.name}-${index}`} className="flex justify-between gap-3">
-                <span>
-                  {line.quantity} × {line.name}
-                </span>
-                <span>{formatMoney(line.lineTotalMinor, currency)}</span>
-              </div>
-            ))}
-            <div className="flex justify-between border-t border-zinc-300 pt-2 font-bold">
-              <span>Total</span>
-              <span>{formatMoney(paper.totalMinor, currency)}</span>
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center"
+      onClick={stage === "sending" ? undefined : onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Your bill"
+        className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-3xl bg-[#fffdf8] shadow-2xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="border-b border-dashed border-zinc-200 px-5 pb-3 pt-5">
+          <h2 className="text-base font-bold text-zinc-900">
+            {stage === "done" ? "Bill generated" : "Your bill"}
+          </h2>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            {bill
+              ? `${bill.tableName} · order ${bill.orderNos.map((no) => `#${no}`).join(", ")}`
+              : "Adding up the orders on this table…"}
+          </p>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {stage === "loading" ? (
+            <div className="space-y-2" aria-busy="true">
+              {[0, 1, 2].map((row) => (
+                <div key={row} className="h-4 animate-pulse rounded bg-zinc-100" />
+              ))}
             </div>
-          </div>
-        ) : null}
-        <div className="mt-4 flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-full border border-zinc-200 px-4 py-2 text-xs font-semibold"
-          >
-            Not now
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              void (paper ? onSave() : onPrepare()).finally(() => setBusy(false));
-            }}
-            className="rounded-full bg-zinc-950 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
-          >
-            {paper ? "Confirm and save PDF" : "Yes, generate"}
-          </button>
+          ) : null}
+          {stage === "error" ? <p className="text-sm font-semibold text-rose-600">{error}</p> : null}
+          {bill && stage !== "loading" && stage !== "error" ? (
+            <div className="space-y-3">
+              {stage === "done" ? (
+                <div
+                  className={`rounded-2xl px-3 py-2.5 text-xs font-semibold ${
+                    whatsapp === "accepted"
+                      ? "bg-emerald-50 text-emerald-800"
+                      : "bg-amber-50 text-amber-800"
+                  }`}
+                >
+                  {waText}
+                </div>
+              ) : null}
+              <div className="space-y-1.5 font-mono text-sm">
+                {bill.lines.map((line, index) => (
+                  <div key={`${line.name}-${index}`} className="flex justify-between gap-3">
+                    <span className="min-w-0">
+                      {line.quantity} × {line.name}
+                    </span>
+                    <span className="shrink-0">{money(line.lineTotalMinor)}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-1 border-t border-dashed border-zinc-300 pt-2 text-xs text-zinc-600">
+                <div className="flex justify-between">
+                  <span>Subtotal</span>
+                  <span>{money(bill.subtotalMinor)}</span>
+                </div>
+                {bill.serviceMinor ? (
+                  <div className="flex justify-between">
+                    <span>Service</span>
+                    <span>{money(bill.serviceMinor)}</span>
+                  </div>
+                ) : null}
+                {bill.taxLines.map((line) => (
+                  <div key={line.name} className="flex justify-between">
+                    <span>{line.name}</span>
+                    <span>{money(line.minor)}</span>
+                  </div>
+                ))}
+                {bill.discountMinor ? (
+                  <div className="flex justify-between">
+                    <span>Discount</span>
+                    <span>-{money(bill.discountMinor)}</span>
+                  </div>
+                ) : null}
+                <div className="flex justify-between border-t border-zinc-300 pt-2 text-sm font-bold text-zinc-900">
+                  <span>Total</span>
+                  <span>{money(bill.totalMinor)}</span>
+                </div>
+                {bill.paidMinor ? (
+                  <div className="flex justify-between font-semibold text-emerald-700">
+                    <span>Paid</span>
+                    <span>{money(bill.paidMinor)}</span>
+                  </div>
+                ) : null}
+                <div className="flex justify-between font-bold text-zinc-900">
+                  <span>To pay</span>
+                  <span>{money(bill.dueMinor)}</span>
+                </div>
+              </div>
+              {stage !== "done" ? (
+                <p className="text-[11px] text-zinc-500">
+                  {bill.hasPhone
+                    ? `After you confirm, the bill PDF is sent on WhatsApp to ${bill.phoneHint}.`
+                    : "After you confirm, you can save the bill as a PDF."}
+                </p>
+              ) : null}
+              {error && stage === "review" ? (
+                <p className="text-xs font-semibold text-rose-600">{error}</p>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="flex gap-2 border-t border-zinc-100 px-5 py-4">
+          {stage === "done" ? (
+            <>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void savePdf()}
+                className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-xs font-semibold text-zinc-800 disabled:opacity-50"
+              >
+                {saving ? "Saving…" : "Save PDF"}
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-semibold text-white"
+              >
+                Done
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={stage === "sending"}
+                onClick={onClose}
+                className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-xs font-semibold text-zinc-700 disabled:opacity-50"
+              >
+                Not now
+              </button>
+              {stage === "review" || stage === "sending" ? (
+                <button
+                  type="button"
+                  disabled={stage === "sending"}
+                  onClick={() => void confirm()}
+                  className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-semibold text-white disabled:opacity-60"
+                >
+                  {stage === "sending" ? "Generating…" : "Confirm and generate"}
+                </button>
+              ) : null}
+            </>
+          )}
         </div>
       </div>
     </div>

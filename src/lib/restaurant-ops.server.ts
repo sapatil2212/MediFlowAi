@@ -1096,11 +1096,11 @@ async function sendDocument(
   bytes: Uint8Array,
   filename: string,
   caption: string,
-) {
+): Promise<boolean> {
   const { isOfficialRecipientAllowed, normalizeWaPhone, sendDocumentMessage, uploadMessageMedia } =
     await import("./whatsapp-cloud");
   const to = normalizeWaPhone(phone);
-  if (!to) return;
+  if (!to) return false;
   if (!isOfficialRecipientAllowed(to)) {
     await logNotify(
       tenantId,
@@ -1109,11 +1109,11 @@ async function sendDocument(
       "failed",
       "Recipient not in WA_CLOUD_TEST_RECIPIENTS (local test mode)",
     );
-    return;
+    return false;
   }
   if (!(await insideWindow(tenantId, to))) {
     await logNotify(tenantId, event, to, "failed", WINDOW_ERROR);
-    return;
+    return false;
   }
   try {
     const uploaded = await uploadMessageMedia({
@@ -1124,7 +1124,7 @@ async function sendDocument(
     if (!uploaded.ok) {
       await logNotify(tenantId, event, to, "failed", uploaded.message || "Bill PDF was not uploaded");
       await sendText(tenantId, event, phone, caption);
-      return;
+      return false;
     }
     const result = await sendDocumentMessage({
       to,
@@ -1134,13 +1134,15 @@ async function sendDocument(
     });
     if (result.ok) {
       await logNotify(tenantId, event, to, "sent", "");
-      return;
+      return true;
     }
     await logNotify(tenantId, event, to, "failed", result.message || WINDOW_ERROR);
     await sendText(tenantId, event, phone, caption);
+    return false;
   } catch (err) {
     await logNotify(tenantId, event, to, "failed", err instanceof Error ? err.message : WINDOW_ERROR);
     await sendText(tenantId, event, phone, caption);
+    return false;
   }
 }
 
@@ -1204,14 +1206,20 @@ async function notifyPaidBill(tenantId: string, orderId: string) {
       },
       settings.currency,
     );
-    await sendDocument(
+    const outcome = await deliverBillPdf({
       tenantId,
-      "order_thanks",
-      order.guestPhone,
+      phone: order.guestPhone,
+      guestName: order.guestName,
+      restaurantName: profile.businessName || restaurant.name,
+      tableName: order.tableName,
+      amountLabel: formatMoney(order.totalMinor, settings.currency),
       bytes,
-      `bill-${order.orderNo}.pdf`,
+      filename: `bill-${order.orderNo}.pdf`,
       caption,
-    );
+    });
+    if (outcome.state !== "accepted") {
+      console.error("[restaurant-ops] bill PDF not sent", outcome.state, outcome.detail);
+    }
   } catch (err) {
     console.error("[restaurant-ops] bill notify failed", err instanceof Error ? err.message : err);
   }
@@ -1530,24 +1538,342 @@ export const listTableRequestsServerFn = createServerFn({ method: "GET" })
     }
   });
 
-export const generateGuestBillServerFn = createServerFn({ method: "POST" })
+// ── Table bill: preview, generate, WhatsApp PDF ────────────────────────────
+
+const BILL_TEMPLATE = "restaurant_bill_ready";
+let billTemplateTriedAt = 0;
+
+type BillWaState = "accepted" | "pending" | "failed" | "blocked" | "no_phone";
+type BillWaOutcome = { state: BillWaState; detail: string };
+
+/**
+ * The bill PDF goes out as a Meta template with a document header, which
+ * reaches the guest even when they never messaged the restaurant. The
+ * template is created and submitted once; until Meta approves it, the PDF is
+ * tried as a session message (only delivered inside the 24-hour window).
+ */
+async function billTemplateState(): Promise<"approved" | "pending" | "failed"> {
+  const { getTemplateRepo } = await import("./wa-template-repo");
+  const { normalizeStatus } = await import("./wa-template-model");
+  const repo = getTemplateRepo();
+  let row = await repo.getByNameLanguage(BILL_TEMPLATE, "en_US");
+  if (
+    row &&
+    normalizeStatus(row.metaStatus).normalized === "APPROVED" &&
+    String(row.metaCategory || "UTILITY").toUpperCase() === "UTILITY"
+  ) {
+    return "approved";
+  }
+  if (row && (row.metaTemplateId || row.localState === "SUBMITTED")) return "pending";
+  if (Date.now() - billTemplateTriedAt < 10 * 60000) return "pending";
+  billTemplateTriedAt = Date.now();
+  try {
+    const { waCreateDraft, waSubmitTemplate } = await import("./wa-templates");
+    if (!row) {
+      const created = await waCreateDraft(
+        {
+          name: BILL_TEMPLATE,
+          language: "en_US",
+          parameterFormat: "POSITIONAL",
+          headerType: "DOCUMENT",
+          bodyText:
+            "Hello {{1}},\n\nThank you for dining at {{2}}. Your bill for table {{3}} is attached to this message as a PDF. The bill total is {{4}}.\n\nPlease keep this bill for your records, and contact the restaurant if anything on it looks wrong.",
+          footerText: "Automated message. Reply STOP to opt out.",
+          buttons: [],
+          sampleValues: {
+            "body.1": "Asha Patel",
+            "body.2": "Spice Garden",
+            "body.3": "T4",
+            "body.4": "Rs 1,250.00",
+          },
+          variableMappings: {
+            "body.1": "name",
+            "body.2": "clinicName",
+            "body.3": "tableName",
+            "body.4": "paymentAmount",
+          },
+          displayTitle: "Restaurant bill (PDF)",
+          description: "Sends the guest's restaurant bill as a PDF.",
+          purpose: "Restaurant bill PDF.",
+          notifyKind: null,
+        },
+        "system",
+      );
+      if (!created.ok) {
+        console.error("[restaurant-ops] bill template not created", created);
+        return "failed";
+      }
+      row = await repo.getById(created.id);
+    }
+    if (!row) return "failed";
+    const submitted = await waSubmitTemplate(row.id, "system");
+    if (!submitted.ok) {
+      console.error("[restaurant-ops] bill template not submitted", submitted);
+      return "failed";
+    }
+    return "pending";
+  } catch (err) {
+    console.error(
+      "[restaurant-ops] bill template failed",
+      err instanceof Error ? err.message : err,
+    );
+    return "failed";
+  }
+}
+
+/** Sends the bill PDF to the guest and logs what WhatsApp answered. */
+async function deliverBillPdf(input: {
+  tenantId: string;
+  phone: string;
+  guestName: string;
+  restaurantName: string;
+  tableName: string;
+  amountLabel: string;
+  bytes: Uint8Array;
+  filename: string;
+  caption: string;
+}): Promise<BillWaOutcome> {
+  const { isOfficialRecipientAllowed, normalizeWaPhone, sendTemplateMessage, uploadMessageMedia } =
+    await import("./whatsapp-cloud");
+  const to = normalizeWaPhone(input.phone);
+  if (!to) return { state: "no_phone", detail: "No WhatsApp number on this bill" };
+  if (!isOfficialRecipientAllowed(to)) {
+    await logNotify(input.tenantId, "order_thanks", to, "failed", "Recipient not in WA_CLOUD_TEST_RECIPIENTS (local test mode)");
+    return { state: "blocked", detail: "This number is not on the local test allow-list" };
+  }
+  const template = await billTemplateState().catch(() => "failed" as const);
+  if (template !== "approved") {
+    // Session message: delivered only if the guest wrote to the restaurant in the last 24 hours.
+    const sent = await sendDocument(
+      input.tenantId,
+      "order_thanks",
+      input.phone,
+      input.bytes,
+      input.filename,
+      input.caption,
+    );
+    if (sent) return { state: "accepted", detail: "" };
+    return {
+      state: "pending",
+      detail:
+        template === "pending"
+          ? "The bill template is waiting for Meta approval"
+          : "The bill template could not be submitted to Meta",
+    };
+  }
+  try {
+    const uploaded = await uploadMessageMedia({
+      bytes: input.bytes,
+      mimeType: "application/pdf",
+      filename: input.filename,
+    });
+    if (!uploaded.ok) {
+      const detail = uploaded.message || "The bill PDF was not uploaded";
+      await logNotify(input.tenantId, "order_thanks", to, "failed", detail);
+      return { state: "failed", detail };
+    }
+    const clean = (value: string, max: number) =>
+      value.replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim().slice(0, max) || "-";
+    const result = await sendTemplateMessage({
+      to,
+      templateName: BILL_TEMPLATE,
+      language: "en_US",
+      parameterFormat: "POSITIONAL",
+      bodyParams: [
+        { text: clean(input.guestName || "Guest", 60) },
+        { text: clean(input.restaurantName, 80) },
+        { text: clean(input.tableName || "your table", 40) },
+        { text: clean(input.amountLabel, 30) },
+      ],
+      headerDocument: { id: uploaded.id, filename: input.filename },
+    });
+    if (result.ok) {
+      await logNotify(input.tenantId, "order_thanks", to, "sent", "");
+      return { state: "accepted", detail: "" };
+    }
+    const detail = String((result as { message?: unknown }).message ?? "WhatsApp did not accept the bill");
+    await logNotify(input.tenantId, "order_thanks", to, "failed", detail);
+    return { state: "failed", detail };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "WhatsApp send failed";
+    await logNotify(input.tenantId, "order_thanks", to, "failed", detail);
+    return { state: "failed", detail };
+  }
+}
+
+function maskPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, "");
+  return digits.length >= 4 ? `•••••${digits.slice(-4)}` : "";
+}
+
+interface TableBill {
+  tenantId: string;
+  tableId: string;
+  tableName: string;
+  guestName: string;
+  phone: string;
+  orderIds: string[];
+  orderNos: number[];
+  createdAt: string | null;
+  lines: { name: string; quantity: number; lineTotalMinor: number }[];
+  subtotalMinor: number;
+  serviceMinor: number;
+  taxMinor: number;
+  taxLines: { name: string; minor: number }[];
+  discountMinor: number;
+  totalMinor: number;
+  paidMinor: number;
+  dueMinor: number;
+}
+
+/** Every order of the current sitting: still active, or not yet paid, from the last 18 hours. */
+async function tableBill(table: TableRow): Promise<TableBill | null> {
+  const orders = await query<any>(
+    `SELECT * FROM RestaurantOrder
+      WHERE tenantId = ? AND tableId = ? AND status <> 'cancelled'
+        AND (status IN (${ACTIVE_SQL}) OR paymentStatus <> 'paid')
+        AND createdAt >= ?
+      ORDER BY createdAt ASC`,
+    [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES, new Date(Date.now() - 18 * 3600000)],
+  );
+  if (!orders.length) return null;
+  const ids = orders.map((order) => String(order.id));
+  const lineRows = await query<any>(
+    `SELECT orderId, name, quantity, lineTotalMinor FROM RestaurantOrderLine
+      WHERE orderId IN (${ids.map(() => "?").join(",")})`,
+    ids,
+  );
+  const sum = (key: string) => orders.reduce((total, order) => total + asNumber(order[key]), 0);
+  const taxes = new Map<string, number>();
+  for (const order of orders) {
+    const detail = parseTaxDetail(order.taxDetail);
+    let named = 0;
+    for (const line of detail) {
+      taxes.set(line.name, (taxes.get(line.name) ?? 0) + line.minor);
+      named += line.minor;
+    }
+    const gap = asNumber(order.taxMinor) - named;
+    if (gap > 0) taxes.set("Tax", (taxes.get("Tax") ?? 0) + gap);
+  }
+  const totalMinor = sum("totalMinor");
+  const paidMinor = sum("paidMinor");
+  const named = orders.find((order) => order.guestName)?.guestName;
+  return {
+    tenantId: table.tenantId,
+    tableId: table.id,
+    tableName: table.name,
+    guestName: String(named || ""),
+    phone: String(orders.find((order) => order.guestPhone)?.guestPhone || ""),
+    orderIds: ids,
+    orderNos: orders.map((order) => asNumber(order.orderNo)),
+    createdAt: iso(orders[0].createdAt),
+    lines: lineRows.map((line) => ({
+      name: String(line.name),
+      quantity: asNumber(line.quantity),
+      lineTotalMinor: asNumber(line.lineTotalMinor),
+    })),
+    subtotalMinor: sum("subtotalMinor"),
+    serviceMinor: sum("serviceMinor"),
+    taxMinor: sum("taxMinor"),
+    taxLines: [...taxes.entries()].map(([name, minor]) => ({ name, minor })),
+    discountMinor: sum("discountMinor"),
+    totalMinor,
+    paidMinor,
+    dueMinor: Math.max(0, totalMinor - paidMinor),
+  };
+}
+
+function billForGuest(bill: TableBill, currency: string) {
+  return {
+    tableName: bill.tableName,
+    guestName: bill.guestName,
+    phoneHint: maskPhone(bill.phone),
+    hasPhone: Boolean(bill.phone),
+    orderNos: bill.orderNos,
+    orderNo: bill.orderNos[0] ?? 0,
+    createdAt: bill.createdAt,
+    lines: bill.lines,
+    subtotalMinor: bill.subtotalMinor,
+    serviceMinor: bill.serviceMinor,
+    taxMinor: bill.taxMinor,
+    taxLines: bill.taxLines,
+    discountMinor: bill.discountMinor,
+    totalMinor: bill.totalMinor,
+    paidMinor: bill.paidMinor,
+    dueMinor: bill.dueMinor,
+    currency,
+  };
+}
+
+let billAlertTable: Promise<void> | null = null;
+function ensureBillAlertTable(): Promise<void> {
+  if (!billAlertTable) {
+    billAlertTable = execute(`
+      CREATE TABLE IF NOT EXISTS RestaurantBillAlert (
+        id VARCHAR(64) PRIMARY KEY,
+        tenantId VARCHAR(255) NOT NULL,
+        locationId VARCHAR(64) NULL,
+        tableName VARCHAR(120) NOT NULL DEFAULT '',
+        orderNos VARCHAR(120) NOT NULL DEFAULT '',
+        guestName VARCHAR(160) NOT NULL DEFAULT '',
+        phone VARCHAR(32) NOT NULL DEFAULT '',
+        totalMinor INT NOT NULL DEFAULT 0,
+        dueMinor INT NOT NULL DEFAULT 0,
+        waState VARCHAR(20) NOT NULL DEFAULT '',
+        waDetail VARCHAR(190) NOT NULL DEFAULT '',
+        createdAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_bill_alert (tenantId, createdAt)
+      ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `)
+      .then(() => undefined)
+      .catch((err) => {
+        billAlertTable = null;
+        throw err;
+      });
+  }
+  return billAlertTable;
+}
+
+/** Shows the bill now, with no side effects. */
+export const previewGuestBillServerFn = createServerFn({ method: "GET" })
   .validator((data: { token?: string }) => ({ token: String(data?.token ?? "") }))
   .handler(async ({ data }) => {
     try {
       const table = await tableByToken(data.token);
       if (!table || table.state !== "active")
         return { ok: false as const, error: "This table code is not active" };
-      const orders = await query<any>(
-        `SELECT id, orderNo, guestName, guestPhone, status, subtotalMinor, serviceMinor, taxMinor,
-                discountMinor, totalMinor, paidMinor, createdAt
-           FROM RestaurantOrder
-          WHERE tenantId = ? AND tableId = ? AND status NOT IN ('cancelled')
-            AND paymentStatus <> 'paid'
-          ORDER BY createdAt ASC`,
-        [table.tenantId, table.id],
+      const bill = await tableBill(table);
+      if (!bill) return { ok: false as const, error: "There is no open order on this table yet." };
+      const settings = await loadSettings(table.tenantId);
+      return { ok: true as const, bill: billForGuest(bill, settings.currency) };
+    } catch (err) {
+      return { ok: false as const, error: schemaHint(err) || "The bill could not be worked out" };
+    }
+  });
+
+/**
+ * The guest confirmed the bill: served orders close, the table is freed when
+ * nothing is still cooking, the next guest in line is called, the PDF goes to
+ * the guest on WhatsApp, and staff get a pop-up.
+ */
+export const generateGuestBillServerFn = createServerFn({ method: "POST" })
+  .validator((data: { token?: string }) => ({ token: String(data?.token ?? "") }))
+  .handler(async ({ data }) => {
+    try {
+      const limited = publicLimitError("request", data.token);
+      if (limited) return { ok: false as const, error: limited };
+      const table = await tableByToken(data.token);
+      if (!table || table.state !== "active")
+        return { ok: false as const, error: "This table code is not active" };
+      const bill = await tableBill(table);
+      if (!bill) return { ok: false as const, error: "There is no open order on this table yet." };
+
+      const open = await query<any>(
+        `SELECT id, status FROM RestaurantOrder
+          WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+        [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES],
       );
-      if (!orders.length) return { ok: false as const, error: "There is no open order on this table" };
-      for (const order of orders) {
+      for (const order of open) {
         const from = String(order.status) as OrderStatus;
         if (!canMoveOrder(from, "completed")) continue;
         await execute(
@@ -1561,7 +1887,8 @@ export const generateGuestBillServerFn = createServerFn({ method: "POST" })
           WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
         [table.tenantId, table.id, ...ACTIVE_ORDER_STATUSES],
       );
-      if (asNumber(still?.total) === 0) {
+      const tableFreed = asNumber(still?.total) === 0;
+      if (tableFreed) {
         await execute(
           "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
           [table.tenantId, table.id],
@@ -1570,71 +1897,124 @@ export const generateGuestBillServerFn = createServerFn({ method: "POST" })
         await completeTableGuests(table.tenantId, table.id);
         await seatNextGuest(table.tenantId);
       }
-      const lines = await query<any>(
-        `SELECT name, quantity, lineTotalMinor FROM RestaurantOrderLine
-          WHERE orderId IN (${orders.map(() => "?").join(",")})`,
-        orders.map((order) => order.id),
-      );
-      const phone = String(orders.find((order) => order.guestPhone)?.guestPhone || "");
-      const totalMinor = orders.reduce((sum, order) => sum + asNumber(order.totalMinor), 0);
-      if (phone) {
+
+      const [settings, restaurant, billProfile] = await Promise.all([
+        loadSettings(table.tenantId),
+        restaurantProfile(table.tenantId),
+        loadBillProfile(table.tenantId),
+      ]);
+      const amountLabel = formatMoney(bill.totalMinor, settings.currency);
+      let whatsapp: BillWaOutcome = { state: "no_phone", detail: "No WhatsApp number on this bill" };
+      if (bill.phone) {
         try {
-          const settings = await loadSettings(table.tenantId);
-          const profile = await restaurantProfile(table.tenantId);
           const { billPdfBytes } = await import("../components/restaurant/floor/bill-pdf");
-          const billProfile = await loadBillProfile(table.tenantId);
           const bytes = await billPdfBytes(
             billProfile,
             {
-              orderNo: asNumber(orders[0].orderNo),
-              tableName: table.name,
-              guestName: String(orders[0].guestName || ""),
-              createdAt: orders[0].createdAt,
-              lines: lines.map((line) => ({
-                name: String(line.name),
-                quantity: asNumber(line.quantity),
-                lineTotalMinor: asNumber(line.lineTotalMinor),
-              })),
-              subtotalMinor: orders.reduce((sum, order) => sum + asNumber(order.subtotalMinor), 0),
-              serviceMinor: orders.reduce((sum, order) => sum + asNumber(order.serviceMinor), 0),
-              taxMinor: orders.reduce((sum, order) => sum + asNumber(order.taxMinor), 0),
-              taxLines: [],
-              discountMinor: orders.reduce((sum, order) => sum + asNumber(order.discountMinor), 0),
-              totalMinor,
-              paidMinor: orders.reduce((sum, order) => sum + asNumber(order.paidMinor), 0),
-              paymentClaimRef: undefined,
+              orderNo: bill.orderNos[0] ?? 0,
+              tableName: bill.tableName,
+              guestName: bill.guestName,
+              createdAt: bill.createdAt,
+              lines: bill.lines,
+              subtotalMinor: bill.subtotalMinor,
+              serviceMinor: bill.serviceMinor,
+              taxMinor: bill.taxMinor,
+              taxLines: bill.taxLines,
+              discountMinor: bill.discountMinor,
+              totalMinor: bill.totalMinor,
+              paidMinor: bill.paidMinor,
             },
             settings.currency,
           );
-          await sendDocument(
-            table.tenantId,
-            "order_thanks",
-            phone,
+          whatsapp = await deliverBillPdf({
+            tenantId: table.tenantId,
+            phone: bill.phone,
+            guestName: bill.guestName,
+            restaurantName: billProfile.businessName || restaurant.name,
+            tableName: bill.tableName,
+            amountLabel,
             bytes,
-            `bill-${table.name}.pdf`,
-            `Your bill from ${profile.name} for ${table.name} is ${formatMoney(totalMinor, settings.currency)}.`,
-          );
-        } catch {
-          /* the guest still gets the PDF on their phone from the page */
+            filename: `bill-${bill.tableName.replace(/[^A-Za-z0-9-]+/g, "") || "table"}-${bill.orderNos[0] ?? ""}.pdf`,
+            caption: `Your bill from ${billProfile.businessName || restaurant.name} for ${bill.tableName} is ${amountLabel}.`,
+          });
+        } catch (err) {
+          whatsapp = { state: "failed", detail: err instanceof Error ? err.message : "The PDF could not be made" };
         }
       }
+
+      try {
+        await ensureBillAlertTable();
+        await execute(
+          `INSERT INTO RestaurantBillAlert
+            (id, tenantId, locationId, tableName, orderNos, guestName, phone, totalMinor, dueMinor, waState, waDetail, createdAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+          [
+            randomUUID(),
+            table.tenantId,
+            table.locationId,
+            bill.tableName.slice(0, 120),
+            bill.orderNos.map((no) => `#${no}`).join(", ").slice(0, 120),
+            bill.guestName.slice(0, 160),
+            bill.phone.slice(0, 32),
+            bill.totalMinor,
+            bill.dueMinor,
+            whatsapp.state,
+            whatsapp.detail.slice(0, 190),
+          ],
+        );
+      } catch (err) {
+        console.error("[restaurant-ops] bill alert not saved", err instanceof Error ? err.message : err);
+      }
+      await notice(
+        table.tenantId,
+        `Bill generated: ${bill.tableName} · ${amountLabel}${whatsapp.state === "accepted" ? " · sent on WhatsApp" : ""}`,
+        "Payments",
+      );
+
       return {
         ok: true as const,
-        tableName: table.name,
-        guestName: String(orders[0].guestName || ""),
-        phone,
-        lines: lines.map((line) => ({
-          name: String(line.name),
-          quantity: asNumber(line.quantity),
-          lineTotalMinor: asNumber(line.lineTotalMinor),
-        })),
-        totalMinor,
-        orderNo: asNumber(orders[0].orderNo),
+        bill: billForGuest(bill, settings.currency),
+        tableFreed,
+        whatsapp: whatsapp.state,
       };
     } catch (err) {
       return { ok: false as const, error: schemaHint(err) || "The bill could not be created" };
     }
   });
+
+/** Bills guests generated in the last 30 minutes, for the staff pop-up. */
+export const listBillAlertsServerFn = createServerFn({ method: "GET" }).handler(async () => {
+  try {
+    const session = await requireFloor(["payments.read", "orders.read"]);
+    await ensureBillAlertTable();
+    const scope = scopeSql(session, "locationId");
+    const rows = await query<any>(
+      `SELECT * FROM RestaurantBillAlert
+        WHERE tenantId = ? ${scope.sql} AND createdAt >= ?
+        ORDER BY createdAt ASC LIMIT 20`,
+      [session.tenantId, ...scope.params, new Date(Date.now() - 30 * 60000)],
+    );
+    const settings = await loadSettings(session.tenantId);
+    return {
+      ok: true as const,
+      currency: settings.currency,
+      alerts: rows.map((row) => ({
+        id: String(row.id),
+        tableName: String(row.tableName || ""),
+        orderNos: String(row.orderNos || ""),
+        guestName: String(row.guestName || ""),
+        phone: String(row.phone || ""),
+        totalMinor: asNumber(row.totalMinor),
+        dueMinor: asNumber(row.dueMinor),
+        waState: String(row.waState || ""),
+        waDetail: String(row.waDetail || ""),
+        createdAt: iso(row.createdAt),
+      })),
+    };
+  } catch (err) {
+    return fail(err);
+  }
+});
 
 export const submitDineFeedbackServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})

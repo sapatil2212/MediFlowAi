@@ -168,7 +168,7 @@ import WhatsAppHub from "../../components/WhatsAppHub";
 import { cn } from "../../lib/utils";
 import { FloatingMenu } from "@/components/ui/floating-menu";
 import { FloorCallBanner, FloorNoticeTray, RestaurantServiceTab, ServiceToday } from "../../components/restaurant/floor/ServiceFloor";
-import { NewOrderAlert } from "../../components/restaurant/floor/NewOrderAlert";
+import { BillAlert, NewOrderAlert } from "../../components/restaurant/floor/NewOrderAlert";
 import { SetupWizard } from "../../components/restaurant/floor/SetupWizard";
 import { filterRestaurantDashboardTabs, floorAllows, floorRoleLabel, isFloorRole, OPS_NAV_ENTRIES } from "../../lib/restaurant-ops";
 import { getRestaurantMarkServerFn } from "../../lib/restaurant-ops.server";
@@ -5079,6 +5079,12 @@ function RestaurantDashboardPage() {
           <NewOrderAlert
             onView={floorAllows(user.role, "orders.read") ? () => setActiveTab("Live Orders") : undefined}
           />
+
+          {floorAllows(user.role, "payments.read") || floorAllows(user.role, "orders.read") ? (
+            <BillAlert
+              onView={floorAllows(user.role, "payments.read") ? () => setActiveTab("Payments") : undefined}
+            />
+          ) : null}
 
           {renderTab()}
         </div>
