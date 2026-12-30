@@ -39,12 +39,16 @@ function ensureSchema(): Promise<void> {
           KEY idx_wait_day (tenantId, day, status, tokenNo)
         ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
       `);
-      try {
-        await execute(
-          "ALTER TABLE RestaurantWaitTicket ADD COLUMN assignedTableId VARCHAR(64) NULL",
-        );
-      } catch {
-        /* column already exists */
+      for (const column of [
+        "assignedTableId VARCHAR(64) NULL",
+        "waJoined VARCHAR(190) NULL",
+        "waCalled VARCHAR(190) NULL",
+      ]) {
+        try {
+          await execute(`ALTER TABLE RestaurantWaitTicket ADD COLUMN ${column}`);
+        } catch {
+          /* column already exists */
+        }
       }
     })().catch((err) => {
       schemaReady = null;
@@ -152,7 +156,18 @@ type TicketRow = {
   tableName: string;
   trackKey: string;
   partySize: number;
+  assignedTableId: string;
+  createdAt: string | null;
+  calledAt: string | null;
+  waJoined: string;
+  waCalled: string;
 };
+
+function isoOrNull(value: unknown): string | null {
+  if (!value) return null;
+  const date = new Date(value as string);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
 
 function mapTicket(row: any): TicketRow {
   return {
@@ -164,6 +179,11 @@ function mapTicket(row: any): TicketRow {
     tableName: String(row.tableName || ""),
     trackKey: String(row.trackKey || ""),
     partySize: Number(row.partySize) || 2,
+    assignedTableId: String(row.assignedTableId || ""),
+    createdAt: isoOrNull(row.createdAt),
+    calledAt: isoOrNull(row.calledAt),
+    waJoined: String(row.waJoined || ""),
+    waCalled: String(row.waCalled || ""),
   };
 }
 
@@ -179,12 +199,15 @@ function mapScreenTicket(row: any) {
   };
 }
 
+type WaState = "accepted" | "pending" | "failed" | "blocked";
+type WaOutcome = { state: WaState; detail: string };
+
 async function sendWaitTemplate(
   name: "restaurant_wait_joined" | "restaurant_table_ready",
   phone: string,
   body: string[],
   button?: string,
-): Promise<"accepted" | "pending" | "failed"> {
+): Promise<WaOutcome> {
   try {
     const { getTemplateRepo } = await import("./wa-template-repo");
     const { normalizeStatus } = await import("./wa-template-model");
@@ -194,7 +217,7 @@ async function sendWaitTemplate(
       row &&
       normalizeStatus(row.metaStatus).normalized === "APPROVED" &&
       String(row.metaCategory || "UTILITY").toUpperCase() === "UTILITY";
-    if (!approved) return "pending";
+    if (!approved) return { state: "pending", detail: "Template is not approved by Meta yet" };
     const to = phone.length === 10 ? `91${phone}` : phone;
     const result = await sendTemplateMessage({
       to,
@@ -204,9 +227,28 @@ async function sendWaitTemplate(
       bodyParams: body.map((text) => ({ text: line(text) || "-" })),
       urlButtons: button ? [{ index: 0, suffix: button }] : [],
     });
-    return result.ok ? "accepted" : "failed";
-  } catch {
-    return "failed";
+    if (result.ok) return { state: "accepted", detail: "" };
+    const message = String((result as { message?: unknown }).message ?? "WhatsApp did not accept the message");
+    if (/WA_CLOUD_TEST_RECIPIENTS/.test(message)) {
+      return { state: "blocked", detail: "Number is not on the local test allow-list" };
+    }
+    return { state: "failed", detail: message };
+  } catch (err) {
+    return { state: "failed", detail: err instanceof Error ? err.message : "WhatsApp send failed" };
+  }
+}
+
+/** Saves what WhatsApp did so staff can see it, and logs failures. */
+async function recordWa(id: string, field: "waJoined" | "waCalled", outcome: WaOutcome) {
+  if (outcome.state === "failed") console.error(`[Wait] WhatsApp ${field} failed`, outcome.detail);
+  const text = `${outcome.state}${outcome.detail ? `: ${outcome.detail}` : ""}`.slice(0, 190);
+  try {
+    await execute(`UPDATE RestaurantWaitTicket SET ${field} = ? WHERE id COLLATE utf8mb4_unicode_ci = ?`, [
+      text,
+      id,
+    ]);
+  } catch (err) {
+    console.error("[Wait] could not save the WhatsApp result", (err as Error).message);
   }
 }
 
@@ -235,10 +277,18 @@ export async function getWaitDesk(actorId: string, tenantId: string) {
   const slug = await ensureWaitSlug(tenantId, info.name);
   void ensureTemplates(actorId || "staff");
   const tickets = await query<any>(
-    `SELECT id, tokenNo, name, phone, status, tableName, trackKey, partySize
+    `SELECT id, tokenNo, name, phone, status, tableName, trackKey, partySize,
+            assignedTableId, createdAt, calledAt, waJoined, waCalled
        FROM RestaurantWaitTicket
       WHERE ${cmp("tenantId")} AND day = CURDATE()
       ORDER BY tokenNo ASC`,
+    [tenantId],
+  );
+  const tables = await query<any>(
+    `SELECT id, name, seatCapacity, floorStatus
+       FROM RestaurantTable
+      WHERE ${cmp("tenantId")} AND state = 'active'
+      ORDER BY displayOrder ASC, name ASC`,
     [tenantId],
   );
   const base = origin();
@@ -247,6 +297,13 @@ export async function getWaitDesk(actorId: string, tenantId: string) {
     name: info.name,
     joinUrl: `${base}/wait/${slug}`,
     screenUrl: `${base}/${slug}/waiting-area`,
+    trackBase: `${base}/wait/my/`,
+    tables: tables.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || ""),
+      seats: Number(row.seatCapacity) || 0,
+      status: String(row.floorStatus || "available"),
+    })),
     tickets: tickets.map(mapTicket),
   };
 }
@@ -330,12 +387,14 @@ export async function joinWaitLine(data: {
     );
     return nextNo;
   }, { isolationLevel: "READ COMMITTED" });
-  const whatsapp = await sendWaitTemplate(
+  const joinedOutcome = await sendWaitTemplate(
     "restaurant_wait_joined",
     phone,
     [line(name), line(info.name), String(tokenNo)],
     key,
   );
+  await recordWa(id, "waJoined", joinedOutcome);
+  const whatsapp = joinedOutcome.state === "blocked" ? "failed" : joinedOutcome.state;
   await seatNextGuest(tenantId);
   return {
     ok: true as const,
@@ -468,7 +527,20 @@ export async function getWaitTrack(key: string) {
   };
 }
 
-type CalledGuest = { name: string; phone: string; tokenNo: string; tableName: string };
+type CalledGuest = { id: string; name: string; phone: string; tokenNo: string; tableName: string };
+
+/** Tells a guest their table is ready and saves what WhatsApp answered. */
+async function notifyCalled(tenantId: string, guest: CalledGuest): Promise<WaOutcome> {
+  const info = await venue(tenantId);
+  const outcome = await sendWaitTemplate("restaurant_table_ready", guest.phone, [
+    line(guest.name),
+    line(info.name),
+    guest.tokenNo,
+    line(guest.tableName, 40),
+  ]);
+  await recordWa(guest.id, "waCalled", outcome);
+  return outcome;
+}
 
 /** Claims the next waiting guest only when a table is actually free. */
 export async function seatNextGuest(tenantId: string): Promise<boolean> {
@@ -526,6 +598,7 @@ export async function seatNextGuest(tenantId: string): Promise<boolean> {
         throw new Error("The waiting guest changed before the table was assigned");
       }
       return {
+        id: String(next.id),
         name: String(next.name || ""),
         phone: String(next.phone || ""),
         tokenNo: String(next.tokenNo),
@@ -533,13 +606,7 @@ export async function seatNextGuest(tenantId: string): Promise<boolean> {
       } satisfies CalledGuest;
     }, { isolationLevel: "READ COMMITTED" });
     if (!called) return false;
-    const info = await venue(tenantId);
-    await sendWaitTemplate("restaurant_table_ready", called.phone, [
-      line(called.name),
-      line(info.name),
-      called.tokenNo,
-      line(called.tableName, 40),
-    ]);
+    await notifyCalled(tenantId, called);
     return true;
   } catch (err) {
     console.error("[Wait] next guest was not called", (err as Error).message);
@@ -588,4 +655,219 @@ export async function setWaitTicket(
     );
   }
   await seatNextGuest(tenantId);
+}
+
+/** Call next with the reason when nobody could be called. */
+export async function callNextWaitGuest(tenantId: string) {
+  await ensureSchema();
+  const called = await seatNextGuest(tenantId);
+  if (called) return { called: true as const, reason: "" };
+  const waiting = await queryOne<any>(
+    `SELECT COUNT(*) AS n FROM RestaurantWaitTicket
+      WHERE ${cmp("tenantId")} AND day = CURDATE() AND status = 'waiting'`,
+    [tenantId],
+  );
+  if (!Number(waiting?.n)) return { called: false as const, reason: "Nobody is waiting in the line." };
+  return {
+    called: false as const,
+    reason:
+      "No table is free yet. Change a guest's status to Called and choose a table to seat them anyway.",
+  };
+}
+
+export class WaitActionError extends Error {}
+
+const TICKET_STATUSES = ["waiting", "called", "seated", "skipped"] as const;
+
+export async function updateWaitTicket(
+  tenantId: string,
+  id: string,
+  patch: { name?: string; phone?: string; partySize?: number; status?: string; tableId?: string },
+): Promise<{ note: string }> {
+  await ensureSchema();
+  const outcome: { notify: CalledGuest | null; freed: boolean } = { notify: null, freed: false };
+  await withTransaction(async (conn) => {
+    const rows = await conn.query(
+      `SELECT * FROM RestaurantWaitTicket WHERE ${cmp("tenantId")} AND ${cmp("id")} LIMIT 1 FOR UPDATE`,
+      [tenantId, id],
+    );
+    const row = rows?.[0];
+    if (!row) throw new WaitActionError("That guest is no longer in the line.");
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    let name = String(row.name || "");
+    let phone = String(row.phone || "");
+    if (patch.name !== undefined) {
+      name = line(String(patch.name), 160);
+      if (name.length < 2) throw new WaitActionError("Enter the guest name.");
+      sets.push("name = ?");
+      params.push(name);
+    }
+    if (patch.phone !== undefined) {
+      const mobile = normaliseMobile(String(patch.phone));
+      if (!mobile) throw new WaitActionError("Enter a valid WhatsApp number.");
+      phone = mobile;
+      sets.push("phone = ?");
+      params.push(mobile);
+    }
+    if (patch.partySize !== undefined) {
+      const size = Number(patch.partySize);
+      if (!Number.isInteger(size) || size < 1 || size > 20) {
+        throw new WaitActionError("Party size must be from 1 to 20.");
+      }
+      sets.push("partySize = ?");
+      params.push(size);
+    }
+
+    const current = String(row.status || "waiting");
+    const target = patch.status === undefined ? current : String(patch.status);
+    if (!(TICKET_STATUSES as readonly string[]).includes(target)) {
+      throw new WaitActionError("Unknown status.");
+    }
+    const currentTableId = row.assignedTableId ? String(row.assignedTableId) : "";
+    const wantsTable = patch.tableId !== undefined && patch.tableId !== currentTableId;
+    const tableTouched = target !== current || wantsTable;
+
+    if (tableTouched && (target === "called" || target === "seated")) {
+      let tableId = patch.tableId !== undefined ? patch.tableId : currentTableId;
+      if (!tableId) {
+        const free = await conn.query(
+          `SELECT id FROM RestaurantTable
+            WHERE ${cmp("tenantId")} AND state = 'active' AND floorStatus = 'available'
+            ORDER BY displayOrder ASC, name ASC LIMIT 1 FOR UPDATE`,
+          [tenantId],
+        );
+        tableId = free?.[0] ? String(free[0].id) : "";
+        if (!tableId) throw new WaitActionError("No table is free. Choose a table for this guest.");
+      }
+      const table = (
+        await conn.query(
+          `SELECT id, name, floorStatus FROM RestaurantTable
+            WHERE ${cmp("tenantId")} AND ${cmp("id")} AND state = 'active' LIMIT 1 FOR UPDATE`,
+          [tenantId, tableId],
+        )
+      )?.[0];
+      if (!table) throw new WaitActionError("That table is not available.");
+      if (tableId !== currentTableId) {
+        if (String(table.floorStatus) !== "available") {
+          throw new WaitActionError(`${table.name} is ${table.floorStatus}. Choose a free table.`);
+        }
+        if (currentTableId) {
+          await conn.query(
+            `UPDATE RestaurantTable SET floorStatus = 'available'
+              WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus IN ('reserved', 'occupied')`,
+            [tenantId, currentTableId],
+          );
+        }
+      }
+      await conn.query(
+        `UPDATE RestaurantTable SET floorStatus = ?
+          WHERE ${cmp("tenantId")} AND ${cmp("id")}`,
+        [target === "seated" ? "occupied" : "reserved", tenantId, tableId],
+      );
+      const tableName = String(table.name || "the host desk");
+      sets.push("assignedTableId = ?", "tableName = ?");
+      params.push(tableId, tableName);
+      if (target === "called" && (current !== "called" || tableId !== currentTableId)) {
+        sets.push("calledAt = NOW()");
+        outcome.notify = { id, name, phone, tokenNo: String(row.tokenNo), tableName };
+      }
+    } else if (tableTouched && (target === "waiting" || target === "skipped")) {
+      if (currentTableId) {
+        const released = await conn.query(
+          `UPDATE RestaurantTable SET floorStatus = 'available'
+            WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus = 'reserved'`,
+          [tenantId, currentTableId],
+        );
+        outcome.freed = target === "skipped" && Boolean(released?.affectedRows);
+      }
+      sets.push("assignedTableId = NULL", "tableName = ''");
+      if (target === "waiting") sets.push("calledAt = NULL");
+    }
+    if (target !== current) {
+      sets.push("status = ?");
+      params.push(target);
+    }
+    if (sets.length === 0) return;
+    await conn.query(
+      `UPDATE RestaurantWaitTicket SET ${sets.join(", ")} WHERE ${cmp("tenantId")} AND ${cmp("id")}`,
+      [...params, tenantId, id],
+    );
+  }, { isolationLevel: "READ COMMITTED" });
+
+  let note = "Saved.";
+  if (outcome.notify) note = whatsappNote(await notifyCalled(tenantId, outcome.notify));
+  if (outcome.freed) await seatNextGuest(tenantId);
+  return { note };
+}
+
+function whatsappNote(outcome: WaOutcome): string {
+  if (outcome.state === "accepted") return "Saved. WhatsApp accepted the table-ready message.";
+  if (outcome.state === "pending") return "Saved. WhatsApp was not sent because the template is not approved by Meta yet.";
+  if (outcome.state === "blocked") return "Saved. WhatsApp was not sent because this number is not on the local test allow-list.";
+  return `Saved. WhatsApp did not accept the message${outcome.detail ? ` (${outcome.detail})` : ""}.`;
+}
+
+export async function deleteWaitTicket(tenantId: string, id: string): Promise<void> {
+  await ensureSchema();
+  let freedTable = false;
+  await withTransaction(async (conn) => {
+    const rows = await conn.query(
+      `SELECT id, status, assignedTableId FROM RestaurantWaitTicket
+        WHERE ${cmp("tenantId")} AND ${cmp("id")} LIMIT 1 FOR UPDATE`,
+      [tenantId, id],
+    );
+    const row = rows?.[0];
+    if (!row) return;
+    const tableId = row.assignedTableId ? String(row.assignedTableId) : "";
+    if (tableId && String(row.status) === "called") {
+      const released = await conn.query(
+        `UPDATE RestaurantTable SET floorStatus = 'available'
+          WHERE ${cmp("tenantId")} AND ${cmp("id")} AND floorStatus = 'reserved'`,
+        [tenantId, tableId],
+      );
+      freedTable = Boolean(released?.affectedRows);
+    }
+    await conn.query(
+      `DELETE FROM RestaurantWaitTicket WHERE ${cmp("tenantId")} AND ${cmp("id")}`,
+      [tenantId, id],
+    );
+  }, { isolationLevel: "READ COMMITTED" });
+  if (freedTable) await seatNextGuest(tenantId);
+}
+
+export async function resendWaitWhatsApp(
+  tenantId: string,
+  id: string,
+  kind: "joined" | "called",
+): Promise<{ note: string }> {
+  await ensureSchema();
+  const row = await queryOne<any>(
+    `SELECT id, tokenNo, name, phone, status, tableName, trackKey
+       FROM RestaurantWaitTicket WHERE ${cmp("tenantId")} AND ${cmp("id")} LIMIT 1`,
+    [tenantId, id],
+  );
+  if (!row) throw new WaitActionError("That guest is no longer in the line.");
+  const info = await venue(tenantId);
+  if (kind === "called") {
+    if (String(row.status) !== "called") {
+      throw new WaitActionError("Call the guest to a table first, then resend.");
+    }
+    const outcome = await notifyCalled(tenantId, {
+      id,
+      name: String(row.name || ""),
+      phone: String(row.phone || ""),
+      tokenNo: String(row.tokenNo),
+      tableName: String(row.tableName || "the host desk"),
+    });
+    return { note: whatsappNote(outcome).replace(/^Saved\. /, "") };
+  }
+  const outcome = await sendWaitTemplate(
+    "restaurant_wait_joined",
+    String(row.phone || ""),
+    [line(String(row.name || "")), line(info.name), String(row.tokenNo)],
+    String(row.trackKey || ""),
+  );
+  await recordWa(id, "waJoined", outcome);
+  return { note: whatsappNote(outcome).replace(/^Saved\. /, "").replace("table-ready", "queue") };
 }

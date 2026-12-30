@@ -2,11 +2,8 @@ import { Check, Copy, Download } from "lucide-react";
 import QRCode from "qrcode";
 import { useEffect, useState } from "react";
 
-import {
-  callNextWaitGuestServerFn,
-  getWaitDeskServerFn,
-  setWaitTicketServerFn,
-} from "../../../lib/restaurant-wait.server";
+import { getWaitDeskServerFn } from "../../../lib/restaurant-wait.server";
+import { LineBoard } from "./LineBoard";
 
 const FORMATS = ["png", "jpeg", "svg", "vector", "pdf"] as const;
 
@@ -15,8 +12,6 @@ export function WaitingArea() {
   const [qr, setQr] = useState("");
   const [copied, setCopied] = useState("");
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState("");
-  const [note, setNote] = useState("");
 
   useEffect(() => {
     let stop = false;
@@ -44,18 +39,6 @@ export function WaitingArea() {
       window.clearInterval(timer);
     };
   }, []);
-
-  async function run(label: string, task: () => Promise<Awaited<ReturnType<typeof getWaitDeskServerFn>>>) {
-    setBusy(label);
-    setError("");
-    try {
-      setDesk(await task());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "That waiting-line action failed");
-    } finally {
-      setBusy("");
-    }
-  }
 
   async function copy(value: string, label: string) {
     await navigator.clipboard.writeText(value);
@@ -151,83 +134,7 @@ export function WaitingArea() {
         </div>
       </div>
       {error ? <p className="text-xs font-semibold text-red-600">{error}</p> : null}
-      {note ? <p className="text-xs font-semibold text-zinc-600">{note}</p> : null}
-      <div className="overflow-hidden rounded-3xl border border-zinc-200 bg-white">
-        <div className="flex items-center justify-between gap-3 border-b border-zinc-100 px-4 py-3">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Today's line</p>
-          <button
-            type="button"
-            disabled={busy !== ""}
-            onClick={() =>
-              void run("next", async () => {
-                const res = await callNextWaitGuestServerFn();
-                setNote(
-                  res.called
-                    ? "The next guest was called."
-                    : "No free table yet, so the line is unchanged.",
-                );
-                return res;
-              })
-            }
-            className="rounded-full bg-zinc-950 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
-          >
-            {busy === "next" ? "Calling…" : "Call next guest"}
-          </button>
-        </div>
-        <table className="w-full text-left text-sm">
-          <thead className="bg-zinc-50 text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-            <tr>
-              <th className="px-4 py-2">Queue no.</th>
-              <th className="px-4 py-2">Guest</th>
-              <th className="px-4 py-2">WhatsApp</th>
-              <th className="px-4 py-2">Status</th>
-              <th className="px-4 py-2">Table</th>
-              <th className="px-4 py-2" />
-            </tr>
-          </thead>
-          <tbody>
-            {desk.tickets.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-4 py-6 text-xs text-zinc-400">
-                  Nobody is waiting yet.
-                </td>
-              </tr>
-            ) : (
-              desk.tickets.map((ticket) => (
-                <tr key={ticket.id} className="border-t border-zinc-100">
-                  <td className="px-4 py-2 font-black">{ticket.tokenNo}</td>
-                  <td className="px-4 py-2">{ticket.name}</td>
-                  <td className="px-4 py-2">{ticket.phone}</td>
-                  <td className="px-4 py-2 capitalize">{ticket.status}</td>
-                  <td className="px-4 py-2">{ticket.tableName || "Next free table"}</td>
-                  <td className="px-4 py-2 text-right">
-                    {ticket.status === "called" ? (
-                      <button
-                        type="button"
-                        disabled={busy !== ""}
-                        onClick={() => void run(ticket.id, () => setWaitTicketServerFn({ data: { id: ticket.id, action: "seat" } }))}
-                        className="mr-2 text-xs font-semibold text-emerald-700 disabled:opacity-40"
-                      >
-                        Seated
-                      </button>
-                    ) : null}
-                    {ticket.status === "waiting" || ticket.status === "called" ? (
-                      <button
-                        type="button"
-                        disabled={busy !== ""}
-                        onClick={() => void run(ticket.id, () => setWaitTicketServerFn({ data: { id: ticket.id, action: "skip" } }))}
-                        className="text-xs font-semibold text-zinc-500 disabled:opacity-40"
-                      >
-                        Skip
-                      </button>
-                    ) : null}
-                  </td>
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+      <LineBoard desk={desk} onDesk={setDesk} />
     </section>
   );
 }
