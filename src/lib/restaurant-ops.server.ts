@@ -3175,13 +3175,32 @@ export const setFloorTableStatusServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor(data.hidden == null ? "tables.status" : "tables.write");
+      const scope = scopeSql(session, "locationId");
+      const table = await queryOne<any>(
+        `SELECT id, state, floorStatus FROM RestaurantTable WHERE tenantId = ? AND id = ? ${scope.sql} LIMIT 1`,
+        [session.tenantId, data.id, ...scope.params],
+      );
+      if (!table) return { ok: false as const, error: "Table not found" };
       if (data.hidden != null) {
+        if (data.hidden) {
+          const open = await queryOne<any>(
+            `SELECT COUNT(*) AS total FROM RestaurantOrder WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+            [session.tenantId, data.id, ...ACTIVE_ORDER_STATUSES],
+          );
+          if (asNumber(open?.total) > 0) {
+            return {
+              ok: false as const,
+              error: "This table has an open order. Close or move it before turning the table off.",
+            };
+          }
+        }
         await execute("UPDATE RestaurantTable SET state = ? WHERE tenantId = ? AND id = ?", [
           data.hidden ? "inactive" : "active",
           session.tenantId,
           data.id,
         ]);
       }
+      let freed = false;
       if (data.status) {
         if (!["available", "occupied", "reserved", "cleaning"].includes(data.status)) {
           return { ok: false as const, error: "Unknown table status" };
@@ -3193,8 +3212,15 @@ export const setFloorTableStatusServerFn = createServerFn({ method: "POST" })
           session.tenantId,
           data.id,
         ]);
+        freed = data.status === "available" && String(table.floorStatus) !== "available";
       }
-      return { ok: true as const };
+      // A table made free (or switched back on while free) calls the next guest in line.
+      let called = false;
+      if (freed || (data.hidden === false && String(table.floorStatus) === "available")) {
+        const { seatNextGuest } = await import("./restaurant-wait.impl");
+        called = await seatNextGuest(session.tenantId);
+      }
+      return { ok: true as const, called };
     } catch (err) {
       return fail(err);
     }

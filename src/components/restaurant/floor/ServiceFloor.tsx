@@ -73,6 +73,7 @@ import {
 } from "../../../lib/restaurant-ops";
 import { BillingSetup } from "./BillingSetup";
 import { CenterModal, PickMenu } from "./floor-ui";
+import { FloorTables } from "./FloorTables";
 import { FloorTeam } from "./FloorTeam";
 import { FloatingMenu } from "../../ui/floating-menu";
 import { downloadBillPdf } from "./bill-pdf";
@@ -362,6 +363,7 @@ export function RestaurantServiceTab({
   if (tab === "Kitchen") return <KitchenBoard role={role} />;
   if (tab === "Requests")
     return <RequestsDesk role={role} userId={userId} focusId={focusRef ?? null} />;
+  if (tab === "Tables") return <FloorTables role={role} />;
   if (tab === "Waiting Area") return <WaitingArea />;
   if (tab === "Menu") return <MenuBoard role={role} />;
   if (tab === "Payments") return <PaymentsBoard role={role} />;

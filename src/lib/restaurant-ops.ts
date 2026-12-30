@@ -6,6 +6,7 @@ export const OPS_NAV_ENTRIES = [
   "Live Orders",
   "Kitchen",
   "Requests",
+  "Tables",
   "Waiting Area",
   "Menu",
   "Payments",
@@ -154,7 +155,7 @@ export function filterRestaurantDashboardTabs(
     return tabs.filter((tab) => allow.has(tab));
   }
   if (r === "resto_floor") {
-    const allow = new Set(["Overview", "Requests", "My Account"]);
+    const allow = new Set(["Overview", "Requests", "Tables", "My Account"]);
     return tabs.filter((tab) => allow.has(tab));
   }
   if (r === "reception") {
@@ -165,6 +166,7 @@ export function filterRestaurantDashboardTabs(
           "Live Orders",
           "Kitchen",
           "Requests",
+          "Tables",
           "Waiting Area",
           "Menu",
           "Payments",
