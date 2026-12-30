@@ -110,13 +110,16 @@ function schemaHint(err: unknown): string | null {
   return null;
 }
 
-async function requireFloor(action: FloorAction): Promise<FloorSession> {
+/** Passes when the login may do the action, or any one of a list of actions. */
+async function requireFloor(action: FloorAction | readonly FloorAction[]): Promise<FloorSession> {
   const { verifySession } = await import("./auth.server");
   const user = await verifySession();
   if (!user?.tenantId) throw new FloorError("Please sign in again");
   if (!isRestaurantProfession(user.profession))
     throw new FloorError("This page is for restaurants");
-  if (!floorAllows(user.role, action)) throw new FloorError("You cannot do that on this login");
+  const actions: readonly FloorAction[] = typeof action === "string" ? [action] : action;
+  if (!actions.some((item) => floorAllows(user.role, item)))
+    throw new FloorError("You cannot do that on this login");
   const locationId = (user as { locationId?: string | null }).locationId ?? null;
   return {
     id: String(user.id),
@@ -2097,6 +2100,69 @@ export const addOrderItemsServerFn = createServerFn({ method: "POST" })
     }
   });
 
+/**
+ * Runs after a bill becomes fully paid. When every open order on that table is
+ * paid, served orders are closed, the table is freed and the next waiting
+ * guest is called (WhatsApp plus the waiting screen). An order the kitchen is
+ * still cooking keeps the table until it is served or completed.
+ */
+async function settleTableIfPaid(tenantId: string, orderId: string): Promise<void> {
+  try {
+    const result = await withTransaction(async (conn) => {
+      const orderRows = await conn.query(
+        "SELECT tableId FROM RestaurantOrder WHERE tenantId = ? AND id = ? LIMIT 1",
+        [tenantId, orderId],
+      );
+      const tableId = orderRows?.[0]?.tableId ? String(orderRows[0].tableId) : "";
+      if (!tableId) return null;
+      const tableRows = await conn.query(
+        "SELECT id, name FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
+        [tenantId, tableId],
+      );
+      const table = tableRows?.[0];
+      if (!table) return null;
+      const open = (await conn.query(
+        `SELECT id, status, paymentStatus FROM RestaurantOrder
+          WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})
+          FOR UPDATE`,
+        [tenantId, tableId, ...ACTIVE_ORDER_STATUSES],
+      )) as { id: unknown; status: unknown; paymentStatus: unknown }[];
+      if (open.some((row) => String(row.paymentStatus) !== "paid")) return null;
+      let cooking = 0;
+      for (const row of open) {
+        const from = String(row.status) as OrderStatus;
+        if (!canMoveOrder(from, "completed")) {
+          cooking += 1;
+          continue;
+        }
+        await conn.query(
+          `UPDATE RestaurantOrder SET status = 'completed', completedAt = NOW()
+            WHERE tenantId = ? AND id = ? AND status = ?`,
+          [tenantId, String(row.id), from],
+        );
+      }
+      if (cooking > 0) return null;
+      await conn.query(
+        "UPDATE RestaurantTable SET floorStatus = 'available' WHERE tenantId = ? AND id = ? AND floorStatus = 'occupied'",
+        [tenantId, tableId],
+      );
+      return { tableName: String(table.name || "A table") };
+    });
+    if (!result) return;
+    const { seatNextGuest } = await import("./restaurant-wait.impl");
+    const called = await seatNextGuest(tenantId);
+    await notice(
+      tenantId,
+      called
+        ? `${result.tableName} is paid and free. The next guest was called.`
+        : `${result.tableName} is paid and free.`,
+      called ? "Waiting Area" : "Tables",
+    );
+  } catch (err) {
+    console.error("[restaurant-ops] table was not freed", err instanceof Error ? err.message : err);
+  }
+}
+
 async function releaseTable(
   conn: { query: (sql: string, params?: unknown[]) => Promise<any> },
   tenantId: string,
@@ -2191,6 +2257,7 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
       });
       const event = guestEventForMove(moved.from, next);
       if (event) await notifyOrder(session.tenantId, moved.order, event, data.reason);
+      if (next === "served") await settleTableIfPaid(session.tenantId, data.id);
       if ((next === "completed" || next === "cancelled") && moved.tableId) {
         const still = await queryOne<any>(
           `SELECT COUNT(*) AS total FROM RestaurantOrder
@@ -2282,7 +2349,10 @@ export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
         );
         if (status === "paid") becamePaid = true;
       });
-      if (becamePaid) await notifyPaidBill(session.tenantId, data.id);
+      if (becamePaid) {
+        await settleTableIfPaid(session.tenantId, data.id);
+        await notifyPaidBill(session.tenantId, data.id);
+      }
       return { ok: true as const };
     } catch (err) {
       return fail(err);
@@ -3557,6 +3627,46 @@ export const listNotifyLogServerFn = createServerFn({ method: "GET" }).handler(a
   }
 });
 
+/** Guest QR orders from the last 15 minutes that nobody has started cooking. */
+export const listOrderAlertsServerFn = createServerFn({ method: "GET" }).handler(async () => {
+  try {
+    const session = await requireFloor(["orders.read", "kitchen.read", "requests.read"]);
+    const scope = scopeSql(session, "locationId");
+    const rows = await query<any>(
+      `SELECT id, orderNo, tableName, service, status, guestName, totalMinor, kitchenNote, createdAt
+         FROM RestaurantOrder
+        WHERE tenantId = ? ${scope.sql}
+          AND source = 'qr' AND status IN ('placed', 'accepted')
+          AND createdAt >= ?
+        ORDER BY createdAt ASC
+        LIMIT 20`,
+      [session.tenantId, ...scope.params, new Date(Date.now() - 15 * 60000)],
+    );
+    const lines = await linesFor(rows.map((row) => String(row.id)));
+    return {
+      ok: true as const,
+      canAccept: floorAllows(session.role, "orders.write"),
+      orders: rows.map((row) => ({
+        id: String(row.id),
+        orderNo: asNumber(row.orderNo),
+        tableName: tableDisplay(row.tableName, row.service),
+        status: String(row.status),
+        guestName: String(row.guestName || ""),
+        totalMinor: asNumber(row.totalMinor),
+        kitchenNote: String(row.kitchenNote || ""),
+        createdAt: iso(row.createdAt),
+        lines: (lines.get(String(row.id)) ?? []).map((line) => ({
+          quantity: line.quantity,
+          name: line.name,
+          note: line.note,
+        })),
+      })),
+    };
+  } catch (err) {
+    return fail(err);
+  }
+});
+
 export const listMenuForOrderServerFn = createServerFn({ method: "GET" }).handler(async () => {
   try {
     const session = await requireFloor("orders.write");
@@ -4117,6 +4227,7 @@ export const claimDinePaymentServerFn = createServerFn({ method: "POST" })
           "Payments",
           String(row.id),
         );
+        await settleTableIfPaid(String(row.tenantId), String(row.id));
         await notifyPaidBill(String(row.tenantId), String(row.id));
       }
       return { ok: true as const, paid: true };

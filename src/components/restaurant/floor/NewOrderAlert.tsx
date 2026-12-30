@@ -1,0 +1,227 @@
+// A pop-up on every staff screen and the kitchen screen when a guest orders
+// from the table QR. Each login dismisses it for itself; the chime repeats
+// until someone looks at it.
+
+import { BellRing, Volume2 } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+
+import { listOrderAlertsServerFn, setOrderStatusServerFn } from "../../../lib/restaurant-ops.server";
+import { formatMoney } from "../../../lib/restaurant-ops";
+import { armSound, chime, setSound, soundOn, useFloorPoll } from "./floor-hooks";
+
+type AlertOrder = Extract<
+  Awaited<ReturnType<typeof listOrderAlertsServerFn>>,
+  { ok: true }
+>["orders"][number];
+
+const SEEN_KEY = "bmt_order_alert_seen";
+
+function readSeen(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SEEN_KEY) || "[]");
+    return Array.isArray(raw) ? raw.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeSeen(ids: string[]) {
+  try {
+    localStorage.setItem(SEEN_KEY, JSON.stringify(ids.slice(-200)));
+  } catch {
+    /* private mode: the alert simply shows again after a reload */
+  }
+}
+
+function minutesAgo(iso: string | null, now: number) {
+  if (!iso) return "";
+  const minutes = Math.max(0, Math.round((now - new Date(iso).getTime()) / 60000));
+  return minutes < 1 ? "just now" : `${minutes} min ago`;
+}
+
+export function NewOrderAlert({ onView }: { onView?: () => void }) {
+  const [orders, setOrders] = useState<AlertOrder[]>([]);
+  const [canAccept, setCanAccept] = useState(false);
+  const [seen, setSeen] = useState<string[]>([]);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [sound, setSoundState] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    setSeen(readSeen());
+    setSoundState(soundOn());
+  }, []);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await listOrderAlertsServerFn();
+      if (!res.ok) return;
+      setOrders(res.orders);
+      setCanAccept(res.canAccept);
+      setNow(Date.now());
+    } catch {
+      /* a missed poll is retried on the next tick */
+    }
+  }, []);
+  useFloorPoll(load, 4000);
+
+  const fresh = orders.filter((order) => !seen.includes(order.id));
+
+  useEffect(() => {
+    if (fresh.length === 0) return;
+    chime();
+    const timer = window.setInterval(chime, 2000);
+    return () => window.clearInterval(timer);
+  }, [fresh.length]);
+
+  function dismiss(ids: string[]) {
+    const next = [...new Set([...seen, ...ids])];
+    setSeen(next);
+    writeSeen(next);
+  }
+
+  async function accept(order: AlertOrder) {
+    setBusy(order.id);
+    setError("");
+    try {
+      const res = await setOrderStatusServerFn({ data: { id: order.id, status: "accepted" } });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      dismiss([order.id]);
+      await load();
+    } catch {
+      setError("Could not reach the server. Try again.");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  if (fresh.length === 0) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-[230] flex items-center justify-center bg-zinc-950/50 p-4"
+      onPointerDown={armSound}
+    >
+      <div
+        role="alertdialog"
+        aria-labelledby="new-order-title"
+        className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-3xl border-4 border-emerald-400 bg-white shadow-2xl"
+      >
+        <div className="flex items-center gap-3 border-b border-emerald-100 bg-emerald-50 px-5 py-4">
+          <span className="flex h-12 w-12 shrink-0 animate-pulse items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
+            <BellRing className="h-6 w-6" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <h2 id="new-order-title" className="text-lg font-bold text-zinc-900">
+              {fresh.length === 1 ? "New order" : `${fresh.length} new orders`}
+            </h2>
+            <p className="text-xs text-emerald-800">Placed by a guest from the table QR.</p>
+          </div>
+          {!sound ? (
+            <button
+              type="button"
+              onClick={() => {
+                armSound();
+                setSound(true);
+                setSoundState(true);
+                chime();
+              }}
+              className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full border border-emerald-200 bg-white px-2.5 py-1.5 text-[11px] font-bold text-emerald-800"
+            >
+              <Volume2 className="h-3.5 w-3.5" /> Sound
+            </button>
+          ) : null}
+        </div>
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+          {error ? (
+            <p className="rounded-2xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+              {error}
+            </p>
+          ) : null}
+          {fresh.map((order) => (
+            <article key={order.id} className="rounded-2xl border border-zinc-200 p-3">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-base font-bold text-zinc-900">{order.tableName || "Table"}</p>
+                  <p className="text-xs text-zinc-500">
+                    #{order.orderNo}
+                    {order.guestName ? ` · ${order.guestName}` : ""} · {minutesAgo(order.createdAt, now)}
+                  </p>
+                </div>
+                <div className="text-right">
+                  <p className="text-sm font-bold text-zinc-900">{formatMoney(order.totalMinor, "INR")}</p>
+                  <p
+                    className={`text-[10px] font-bold uppercase ${
+                      order.status === "placed" ? "text-amber-600" : "text-emerald-600"
+                    }`}
+                  >
+                    {order.status === "placed" ? "Needs accepting" : "Accepted"}
+                  </p>
+                </div>
+              </div>
+              <ul className="mt-2 space-y-0.5 border-t border-dashed border-zinc-200 pt-2 text-xs text-zinc-700">
+                {order.lines.map((line, index) => (
+                  <li key={index}>
+                    <span className="font-semibold">{line.quantity} ×</span> {line.name}
+                    {line.note ? <span className="block pl-5 text-[11px] text-amber-700">{line.note}</span> : null}
+                  </li>
+                ))}
+              </ul>
+              {order.kitchenNote ? (
+                <p className="mt-2 rounded-xl bg-amber-50 px-2.5 py-1.5 text-[11px] font-semibold text-amber-800">
+                  Note: {order.kitchenNote}
+                </p>
+              ) : null}
+              <div className="mt-3 flex gap-2">
+                {canAccept && order.status === "placed" ? (
+                  <button
+                    type="button"
+                    disabled={busy !== ""}
+                    onClick={() => void accept(order)}
+                    className="flex-1 cursor-pointer rounded-full bg-emerald-600 py-2 text-xs font-bold text-white disabled:opacity-50"
+                  >
+                    {busy === order.id ? "Accepting…" : "Accept order"}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => dismiss([order.id])}
+                  className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2 text-xs font-bold text-zinc-700"
+                >
+                  Got it
+                </button>
+              </div>
+            </article>
+          ))}
+        </div>
+        <div className="flex gap-2 border-t border-zinc-100 px-4 py-3">
+          {onView ? (
+            <button
+              type="button"
+              onClick={() => {
+                dismiss(fresh.map((order) => order.id));
+                onView();
+              }}
+              className="flex-1 cursor-pointer rounded-full bg-zinc-950 py-2.5 text-xs font-bold text-white"
+            >
+              Open Live Orders
+            </button>
+          ) : null}
+          {fresh.length > 1 ? (
+            <button
+              type="button"
+              onClick={() => dismiss(fresh.map((order) => order.id))}
+              className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-xs font-bold text-zinc-700"
+            >
+              Dismiss all
+            </button>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}

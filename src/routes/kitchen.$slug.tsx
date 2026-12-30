@@ -1,6 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 
 import { KitchenBoard } from "../components/restaurant/floor/KitchenBoard";
+import { NewOrderAlert } from "../components/restaurant/floor/NewOrderAlert";
 
 /**
  * The kitchen's own screen. The restaurant name in the address is for people;
@@ -13,5 +14,10 @@ export const Route = createFileRoute("/kitchen/$slug")({
       { name: "robots", content: "noindex, nofollow" },
     ],
   }),
-  component: () => <KitchenBoard fullScreen />,
+  component: () => (
+    <>
+      <KitchenBoard fullScreen />
+      <NewOrderAlert />
+    </>
+  ),
 });
