@@ -1,20 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  Banknote,
   Bell,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CreditCard,
   Download,
   Droplets,
   Eye,
   FileText,
+  Globe,
   HandHelping,
   Pencil,
   Receipt,
   Search,
+  Smartphone,
   Sparkles,
   Trash2,
+  Wallet,
 } from "lucide-react";
 
 import {
@@ -1476,6 +1481,14 @@ type CollectOrder = {
   lines: { quantity: number; name: string; note?: string; lineTotalMinor?: number }[];
 };
 
+const PAY_MODES = [
+  { id: "cash", label: "Cash", icon: Banknote },
+  { id: "upi", label: "UPI", icon: Smartphone },
+  { id: "card", label: "Card", icon: CreditCard },
+  { id: "online", label: "Online", icon: Globe },
+  { id: "other", label: "Other", icon: Wallet },
+] as const;
+
 function CollectBill({
   id,
   role,
@@ -1566,13 +1579,8 @@ function CollectBill({
   useEffect(() => {
     if (!order || seeded.current) return;
     seeded.current = true;
-    const preferred =
-      order.paymentClaimRef && methods.includes("upi")
-        ? "upi"
-        : methods.includes("cash")
-          ? "cash"
-          : (methods[0] ?? "cash");
-    setMethod(preferred);
+    // Staff collecting at the table start on cash; any other mode is one tap away.
+    setMethod(methods.includes("cash") ? "cash" : (methods[0] ?? "cash"));
     setReference(order.paymentClaimRef ?? "");
   }, [order, methods]);
 
@@ -1740,40 +1748,68 @@ function CollectBill({
         </div>
       ) : null}
       {!paidNow ? (
-        <div className="mt-4 space-y-2">
-          <div className="grid grid-cols-2 gap-2">
-            <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-              Amount
-              <input
-                value={amount}
-                onChange={(event) => {
-                  setAmountEdited(true);
-                  setAmount(event.target.value);
-                }}
-                aria-label="Amount"
-                className={inputClass}
-              />
-            </label>
-            <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-              Method
-              <div className="mt-1">
-                <PickMenu
-                  block
-                  value={method}
-                  options={methods.map((item) => ({ value: item, label: item }))}
-                  label="Payment method"
-                  onChange={setMethod}
-                />
-              </div>
-            </label>
+        <div className="mt-4 space-y-3">
+          <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+            Amount
+            <input
+              value={amount}
+              onChange={(event) => {
+                setAmountEdited(true);
+                setAmount(event.target.value);
+              }}
+              aria-label="Amount"
+              inputMode="decimal"
+              className={inputClass}
+            />
+          </label>
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Payment mode</p>
+            <div role="radiogroup" aria-label="Payment mode" className="mt-1 grid grid-cols-5 gap-1.5">
+              {PAY_MODES.map((mode) => {
+                const on = method === mode.id;
+                const enabled = methods.includes(mode.id);
+                return (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={on}
+                    disabled={!enabled}
+                    title={enabled ? mode.label : `${mode.label} is turned off in QR Settings → Payments`}
+                    onClick={() => setMethod(mode.id)}
+                    className={`flex cursor-pointer flex-col items-center gap-1 rounded-2xl border px-1 py-2 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                      on
+                        ? "border-zinc-900 bg-zinc-900 text-white"
+                        : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50"
+                    }`}
+                  >
+                    <mode.icon className="h-4 w-4" />
+                    {mode.label}
+                  </button>
+                );
+              })}
+            </div>
+            {PAY_MODES.some((mode) => !methods.includes(mode.id)) ? (
+              <p className="mt-1 text-[10px] text-zinc-400">
+                Greyed-out modes are turned off. Switch them on in QR Settings → Payments.
+              </p>
+            ) : null}
           </div>
-          <input
-            value={reference}
-            onChange={(event) => setReference(event.target.value)}
-            placeholder="Reference, optional"
-            aria-label="Reference"
-            className={inputClass}
-          />
+          {method !== "cash" ? (
+            <input
+              value={reference}
+              onChange={(event) => setReference(event.target.value)}
+              placeholder={
+                method === "upi"
+                  ? "UPI reference / UTR, optional"
+                  : method === "card"
+                    ? "Card slip or last 4 digits, optional"
+                    : "Reference, optional"
+              }
+              aria-label="Reference"
+              className={inputClass}
+            />
+          ) : null}
           {shortOfDue ? (
             <p className="text-[11px] text-zinc-500">This is less than the due. The bill will still show the balance.</p>
           ) : (
