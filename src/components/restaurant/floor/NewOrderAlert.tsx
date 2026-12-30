@@ -2,14 +2,18 @@
 // from the table QR. Each login dismisses it for itself; the chime repeats
 // until someone looks at it.
 
-import { BellRing, MessageCircle, Receipt, Volume2 } from "lucide-react";
+import { BellRing, Clock, Loader2, MessageCircle, Receipt, Volume2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
 import {
   listBillAlertsServerFn,
+  listIdleTablesServerFn,
   listOrderAlertsServerFn,
+  resolveIdleTableServerFn,
   setOrderStatusServerFn,
 } from "../../../lib/restaurant-ops.server";
+
+const IDLE_MINUTES_LABEL = "15 minutes";
 import { formatMoney } from "../../../lib/restaurant-ops";
 import { armSound, chime, setSound, soundOn, useFloorPoll } from "./floor-hooks";
 
@@ -387,6 +391,149 @@ export function BillAlert({ onView }: { onView?: () => void }) {
             </button>
           </div>
         ) : null}
+      </div>
+    </div>
+  );
+}
+
+type IdleTable = Extract<
+  Awaited<ReturnType<typeof listIdleTablesServerFn>>,
+  { ok: true }
+>["tables"][number];
+
+/**
+ * A guest opened the table QR 15 minutes ago and has not ordered. Staff give
+ * them more time, or free the table (which calls the next guest in line).
+ */
+export function IdleTableAlert() {
+  const [tables, setTables] = useState<IdleTable[]>([]);
+  const [busy, setBusy] = useState<Record<string, "wait" | "free">>({});
+  const [error, setError] = useState("");
+  const [done, setDone] = useState("");
+
+  const load = useCallback(async () => {
+    try {
+      const res = await listIdleTablesServerFn();
+      if (res.ok) setTables(res.tables);
+    } catch {
+      /* retried on the next tick */
+    }
+  }, []);
+  useFloorPoll(load, 30000);
+
+  useEffect(() => {
+    if (tables.length === 0) return;
+    chime();
+  }, [tables.length]);
+
+  useEffect(() => {
+    if (!done) return;
+    const timer = window.setTimeout(() => setDone(""), 3500);
+    return () => window.clearTimeout(timer);
+  }, [done]);
+
+  async function act(table: IdleTable, action: "wait" | "free") {
+    setBusy((current) => ({ ...current, [table.id]: action }));
+    setError("");
+    try {
+      const res = await resolveIdleTableServerFn({ data: { id: table.id, action } });
+      if (!res.ok) setError(res.error);
+      else {
+        setTables((current) => current.filter((row) => row.id !== table.id));
+        setDone(
+          action === "wait"
+            ? `${table.name}: the guest gets 10 more minutes.`
+            : res.called
+              ? `${table.name} is available. The next guest in line was called.`
+              : `${table.name} is available.`,
+        );
+      }
+    } catch {
+      setError("That did not reach the server. Try again.");
+    } finally {
+      setBusy((current) => {
+        const next = { ...current };
+        delete next[table.id];
+        return next;
+      });
+    }
+  }
+
+  if (tables.length === 0) {
+    return done ? (
+      <div
+        role="status"
+        className="fixed bottom-6 left-1/2 z-[226] -translate-x-1/2 rounded-full border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 shadow-lg"
+      >
+        {done}
+      </div>
+    ) : null;
+  }
+
+  return (
+    <div className="fixed inset-0 z-[224] flex items-center justify-center bg-zinc-950/45 p-4" onPointerDown={armSound}>
+      <div
+        role="alertdialog"
+        aria-labelledby="idle-table-title"
+        className="flex max-h-[90vh] w-full max-w-md flex-col overflow-hidden rounded-3xl border-4 border-amber-300 bg-white shadow-2xl"
+      >
+        <div className="flex items-center gap-3 border-b border-amber-100 bg-amber-50 px-5 py-4">
+          <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-700">
+            <Clock className="h-5 w-5" />
+          </span>
+          <div>
+            <h2 id="idle-table-title" className="text-base font-bold text-zinc-900">
+              {tables.length === 1 ? "No order from this table" : `No order from ${tables.length} tables`}
+            </h2>
+            <p className="text-xs text-amber-800">
+              A guest opened the table QR {IDLE_MINUTES_LABEL} ago and has not ordered. They may have left.
+            </p>
+          </div>
+        </div>
+        <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-4">
+          {error ? (
+            <p className="rounded-2xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+              {error}
+            </p>
+          ) : null}
+          {tables.map((table) => {
+            const working = busy[table.id];
+            return (
+              <article key={table.id} className="rounded-2xl border border-zinc-200 p-3">
+                <div className="flex items-baseline justify-between gap-3">
+                  <p className="text-sm font-bold text-zinc-900">
+                    {table.name}
+                    {table.area ? <span className="ml-1.5 text-xs font-medium text-zinc-500">{table.area}</span> : null}
+                  </p>
+                  <span className="text-[11px] font-semibold text-amber-700">{table.idleMinutes} min, no order</span>
+                </div>
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(working)}
+                    onClick={() => void act(table, "wait")}
+                    className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border border-zinc-200 py-2 text-xs font-bold text-zinc-700 disabled:opacity-50"
+                  >
+                    {working === "wait" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                    Wait 10 more min
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(working)}
+                    onClick={() => void act(table, "free")}
+                    className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full bg-emerald-600 py-2 text-xs font-bold text-white disabled:opacity-50"
+                  >
+                    {working === "free" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                    Mark available
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+          <p className="text-[11px] text-zinc-500">
+            Mark available frees the table and calls the next guest in the waiting line.
+          </p>
+        </div>
       </div>
     </div>
   );

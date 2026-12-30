@@ -474,20 +474,63 @@ export const getDinePageServerFn = createServerFn({ method: "GET" })
       // Only opening the page from the QR counts as a guest sitting down. The
       // page's own refreshes must not take back a table a bill just freed.
       if (data.scan) {
+        await ensureOrderColumns();
         if (table.floorStatus === "available" || table.floorStatus === "reserved") {
           await execute(
-            "UPDATE RestaurantTable SET floorStatus = 'occupied' WHERE tenantId = ? AND id = ? AND floorStatus IN ('available', 'reserved')",
+            `UPDATE RestaurantTable SET floorStatus = 'occupied', scanAt = NOW(), idleWaitUntil = NULL
+              WHERE tenantId = ? AND id = ? AND floorStatus IN ('available', 'reserved')`,
+            [table.tenantId, table.id],
+          );
+        } else if (table.floorStatus === "occupied") {
+          await execute(
+            "UPDATE RestaurantTable SET scanAt = NOW() WHERE tenantId = ? AND id = ? AND scanAt IS NULL",
             [table.tenantId, table.id],
           );
         }
         const { seatCalledGuestAtTable } = await import("./restaurant-wait.impl");
         await seatCalledGuestAtTable(table.tenantId, table.id);
       }
-      return await dinePayload(table);
+      const payload = await dinePayload(table);
+      const idle = await tableIdle(table.tenantId, table.id);
+      return { ...payload, idleSeconds: idle.seconds, hasOrder: idle.hasOrder };
     } catch (err) {
       return { ok: false as const, error: schemaHint(err) || "The menu could not be loaded" };
     }
   });
+
+/**
+ * The current sitting has an order when any order on the table is still open
+ * or unbilled-active, or was placed after the guest opened the QR.
+ */
+const SITTING_ORDER_SQL = `
+  SELECT COUNT(*) AS total FROM RestaurantOrder o
+   WHERE o.tenantId = ? AND o.tableId = ? AND o.status <> 'cancelled'
+     AND (o.status IN (${ACTIVE_ORDER_STATUSES.map(() => "?").join(", ")}) OR o.createdAt >= ?)`;
+
+/** Seconds since the guest opened the table QR, and whether they have ordered. */
+async function tableIdle(
+  tenantId: string,
+  tableId: string,
+): Promise<{ seconds: number | null; hasOrder: boolean }> {
+  try {
+    await ensureOrderColumns();
+    const row = await queryOne<any>(
+      `SELECT floorStatus, scanAt, TIMESTAMPDIFF(SECOND, scanAt, NOW()) AS idle
+         FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1`,
+      [tenantId, tableId],
+    );
+    if (!row?.scanAt || String(row.floorStatus) !== "occupied") return { seconds: null, hasOrder: true };
+    const orders = await queryOne<any>(SITTING_ORDER_SQL, [
+      tenantId,
+      tableId,
+      ...ACTIVE_ORDER_STATUSES,
+      row.scanAt,
+    ]);
+    return { seconds: Math.max(0, asNumber(row.idle)), hasOrder: asNumber(orders?.total) > 0 };
+  } catch {
+    return { seconds: null, hasOrder: true };
+  }
+}
 
 interface OrderLineView {
   id: string;
@@ -2470,6 +2513,9 @@ function ensureOrderColumns(): Promise<void> {
         "ALTER TABLE RestaurantOrder ADD COLUMN billedAt DATETIME NULL",
         "ALTER TABLE RestaurantOrder ADD COLUMN lastAddedAt DATETIME NULL",
         "ALTER TABLE RestaurantOrderLine ADD COLUMN batch INT NOT NULL DEFAULT 0",
+        // When a guest opened the table QR, and how long staff chose to wait.
+        "ALTER TABLE RestaurantTable ADD COLUMN scanAt DATETIME NULL",
+        "ALTER TABLE RestaurantTable ADD COLUMN idleWaitUntil DATETIME NULL",
       ]) {
         try {
           await execute(sql);
@@ -3228,6 +3274,12 @@ export const setFloorTableStatusServerFn = createServerFn({ method: "POST" })
           session.tenantId,
           data.id,
         ]);
+        // A status set by hand is staff's call: the no-order timer stops.
+        await ensureOrderColumns();
+        await execute(
+          "UPDATE RestaurantTable SET scanAt = NULL, idleWaitUntil = NULL WHERE tenantId = ? AND id = ?",
+          [session.tenantId, data.id],
+        );
         freed = data.status === "available" && String(table.floorStatus) !== "available";
       }
       // A table made free (or switched back on while free) calls the next guest in line.
@@ -3236,6 +3288,97 @@ export const setFloorTableStatusServerFn = createServerFn({ method: "POST" })
         const { seatNextGuest } = await import("./restaurant-wait.impl");
         called = await seatNextGuest(session.tenantId);
       }
+      return { ok: true as const, called };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+const IDLE_ALERT_MINUTES = 15;
+const IDLE_WAIT_MINUTES = 10;
+
+/** Tables where a guest opened the QR 15+ minutes ago and has not ordered. */
+export const listIdleTablesServerFn = createServerFn({ method: "GET" }).handler(async () => {
+  try {
+    const session = await requireFloor("tables.status");
+    await ensureOrderColumns();
+    const scope = scopeSql(session, "t.locationId");
+    const rows = await query<any>(
+      `SELECT t.id, t.name, t.area, t.scanAt, TIMESTAMPDIFF(MINUTE, t.scanAt, NOW()) AS idleMinutes
+         FROM RestaurantTable t
+        WHERE t.tenantId = ? ${scope.sql}
+          AND t.state = 'active' AND t.floorStatus = 'occupied'
+          AND t.scanAt IS NOT NULL
+          AND t.scanAt <= NOW() - INTERVAL ${IDLE_ALERT_MINUTES} MINUTE
+          AND t.scanAt >= NOW() - INTERVAL 6 HOUR
+          AND (t.idleWaitUntil IS NULL OR t.idleWaitUntil <= NOW())
+        ORDER BY t.scanAt ASC
+        LIMIT 20`,
+      [session.tenantId, ...scope.params],
+    );
+    const tables = [];
+    for (const row of rows) {
+      const orders = await queryOne<any>(SITTING_ORDER_SQL, [
+        session.tenantId,
+        String(row.id),
+        ...ACTIVE_ORDER_STATUSES,
+        row.scanAt,
+      ]);
+      if (asNumber(orders?.total) > 0) continue;
+      tables.push({
+        id: String(row.id),
+        name: String(row.name || ""),
+        area: String(row.area || ""),
+        idleMinutes: asNumber(row.idleMinutes),
+        scanAt: iso(row.scanAt),
+      });
+    }
+    return { ok: true as const, tables };
+  } catch (err) {
+    return fail(err);
+  }
+});
+
+/** Staff answer the no-order alert: give the guest more time, or free the table. */
+export const resolveIdleTableServerFn = createServerFn({ method: "POST" })
+  .validator((data: { id?: string; action?: string }) => ({
+    id: String(data?.id ?? ""),
+    action: data?.action === "free" ? ("free" as const) : ("wait" as const),
+  }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("tables.status");
+      await ensureOrderColumns();
+      const scope = scopeSql(session, "locationId");
+      const table = await queryOne<any>(
+        `SELECT id, name, floorStatus FROM RestaurantTable WHERE tenantId = ? AND id = ? ${scope.sql} LIMIT 1`,
+        [session.tenantId, data.id, ...scope.params],
+      );
+      if (!table) return { ok: false as const, error: "Table not found" };
+      if (data.action === "wait") {
+        await execute(
+          `UPDATE RestaurantTable SET idleWaitUntil = NOW() + INTERVAL ${IDLE_WAIT_MINUTES} MINUTE
+            WHERE tenantId = ? AND id = ?`,
+          [session.tenantId, data.id],
+        );
+        return { ok: true as const, called: false };
+      }
+      const open = await queryOne<any>(
+        `SELECT COUNT(*) AS total FROM RestaurantOrder WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+        [session.tenantId, data.id, ...ACTIVE_ORDER_STATUSES],
+      );
+      if (asNumber(open?.total) > 0) {
+        return { ok: false as const, error: "The guest has just ordered, so the table stays occupied." };
+      }
+      await execute(
+        `UPDATE RestaurantTable SET floorStatus = 'available', scanAt = NULL, idleWaitUntil = NULL
+          WHERE tenantId = ? AND id = ?`,
+        [session.tenantId, data.id],
+      );
+      // The guest from the line left, so they are done; then the next guest is called.
+      const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
+      await completeTableGuests(session.tenantId, String(table.id));
+      const called = await seatNextGuest(session.tenantId);
       return { ok: true as const, called };
     } catch (err) {
       return fail(err);

@@ -90,6 +90,9 @@ type MenuPayload = {
   wifi: { ssid: string; security: "wpa" | "open"; password: string } | null;
   logo?: string;
   serverName?: string | null;
+  /** Seconds since the QR was opened for this sitting; null when not tracked. */
+  idleSeconds?: number | null;
+  hasOrder?: boolean;
   categories: { id: string; name: string; dishes: Dish[] }[];
   more: Dish[];
   chefsPicks: Dish[];
@@ -145,6 +148,9 @@ export function GuestDine({ token }: { token: string }) {
   const [vegOnly, setVegOnly] = useState(false);
   const [category, setCategory] = useState("all");
   const [cart, setCart] = useState<CartLine[]>([]);
+  // Reminders at 5 and 10 minutes when the guest opened the QR but has not ordered.
+  const [nudge, setNudge] = useState<1 | 2 | null>(null);
+  const idleBase = useRef<number | null>(null);
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
   const [kitchenNote, setKitchenNote] = useState("");
@@ -187,6 +193,41 @@ export function GuestDine({ token }: { token: string }) {
     }, 15_000);
     return () => window.clearInterval(timer);
   }, [load]);
+
+  // The server says how long ago the QR was opened; the reminders count from there.
+  useEffect(() => {
+    if (!menu) return;
+    if (menu.hasOrder !== false || menu.idleSeconds == null) {
+      idleBase.current = null;
+      setNudge(null);
+      return;
+    }
+    const base = Date.now() - menu.idleSeconds * 1000;
+    if (idleBase.current == null || Math.abs(idleBase.current - base) > 120_000) {
+      idleBase.current = base;
+    }
+  }, [menu]);
+
+  useEffect(() => {
+    const tick = () => {
+      const base = idleBase.current;
+      if (base == null) return;
+      const minutes = (Date.now() - base) / 60000;
+      const stage = minutes >= 10 ? 2 : minutes >= 5 ? 1 : 0;
+      if (!stage) return;
+      const key = `bmt_order_nudge_${token}_${Math.round(base / 60000)}_${stage}`;
+      try {
+        if (sessionStorage.getItem(key)) return;
+        sessionStorage.setItem(key, "1");
+      } catch {
+        /* without storage the reminder may show again after a reload */
+      }
+      setNudge(stage);
+    };
+    tick();
+    const timer = window.setInterval(tick, 10_000);
+    return () => window.clearInterval(timer);
+  }, [token]);
 
   useEffect(() => {
     localStorage.setItem(cartKey(token), JSON.stringify(cart));
@@ -449,6 +490,58 @@ export function GuestDine({ token }: { token: string }) {
         </AnimatePresence>
         <RequestWatch token={token} />
         <BillDesk open={billAsk} tableToken={token} onClose={() => setBillAsk(false)} />
+        <AnimatePresence>
+          {nudge ? (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-4 sm:items-center"
+              onClick={() => setNudge(null)}
+            >
+              <motion.div
+                role="alertdialog"
+                aria-labelledby="order-nudge-title"
+                initial={{ y: 24, scale: 0.96 }}
+                animate={{ y: 0, scale: 1 }}
+                exit={{ y: 24, opacity: 0 }}
+                className="w-full max-w-sm rounded-3xl bg-white p-5 text-center shadow-2xl"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-amber-50 text-amber-600">
+                  <UtensilsCrossed className="h-6 w-6" />
+                </span>
+                <h2 id="order-nudge-title" className="mt-3 text-lg font-bold text-zinc-900">
+                  You haven&apos;t ordered anything yet
+                </h2>
+                <p className="mt-1 text-sm text-zinc-500">
+                  {nudge === 1
+                    ? "Order now and the kitchen starts on it right away."
+                    : "Still deciding? Order now so your table stays yours."}
+                </p>
+                <div className="mt-4 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNudge(null)}
+                    className="flex-1 cursor-pointer rounded-full border border-zinc-200 py-2.5 text-sm font-semibold text-zinc-700"
+                  >
+                    Not yet
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNudge(null);
+                      setView("menu");
+                    }}
+                    className="flex-1 cursor-pointer rounded-full bg-brand py-2.5 text-sm font-semibold text-white"
+                  >
+                    Order now
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          ) : null}
+        </AnimatePresence>
 
         {view === "home" ? (
           <div className="mt-5 grid grid-cols-2 gap-3">
