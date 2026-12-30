@@ -8,6 +8,7 @@ import {
   hearsStaffRequest,
   pickWaiterForCall,
   computeBill,
+  extrasOnBill,
   parseGstLines,
   PUBLIC_ORDER_LIMIT,
   PUBLIC_REQUEST_LIMIT,
@@ -213,5 +214,46 @@ describe("restaurant audit fixes", () => {
     expect(noticeRecordMissing("order", true)).toBeNull();
     expect(noticeRecordMissing("order", false)).toBe("This order is no longer on this desk");
     expect(noticeRecordMissing("request", false)).toBe("This request is no longer on this desk");
+  });
+
+  it("adds menu extras onto a bill with service and named tax, and keeps the discount", () => {
+    const next = extrasOnBill({
+      subtotalMinor: 20_000,
+      serviceMinor: 1_000,
+      taxMinor: 1_050,
+      discountMinor: 500,
+      totalMinor: 21_550,
+      paidMinor: 10_000,
+      taxLines: [{ name: "CGST", minor: 1_050 }],
+      addedSubtotalMinor: 10_000,
+      serviceHundredths: 500,
+      taxHundredths: 0,
+      taxes: [{ name: "CGST", hundredths: 500 }],
+    });
+    expect(typeof next).not.toBe("string");
+    if (typeof next === "string") return;
+    expect(next.subtotalMinor).toBe(30_000);
+    expect(next.serviceMinor).toBe(1_500);
+    expect(next.taxLines).toEqual([{ name: "CGST", minor: 1_575 }]);
+    expect(next.discountMinor).toBe(500);
+    expect(next.totalMinor).toBe(32_575);
+    expect(next.balanceMinor).toBe(22_575);
+  });
+
+  it("refuses extras that would price the bill below what is already paid", () => {
+    expect(
+      extrasOnBill({
+        subtotalMinor: 1_000,
+        serviceMinor: 0,
+        taxMinor: 0,
+        discountMinor: 0,
+        totalMinor: 1_000,
+        paidMinor: 5_000,
+        taxLines: [],
+        addedSubtotalMinor: 100,
+        serviceHundredths: 0,
+        taxHundredths: 0,
+      }),
+    ).toMatch(/already paid/);
   });
 });

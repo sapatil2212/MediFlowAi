@@ -262,11 +262,22 @@ export async function getPublicWaitPage(slug: string) {
       ORDER BY displayOrder ASC, name ASC`,
     [tenantId],
   );
+  let logo = "";
+  try {
+    const bill = await queryOne<any>(
+      `SELECT logo FROM RestaurantBillProfile WHERE ${cmp("tenantId")} LIMIT 1`,
+      [tenantId],
+    );
+    logo = String(bill?.logo || "");
+  } catch {
+    logo = "";
+  }
   return {
     ok: true as const,
     name: info.name,
     phone: info.phone,
     address: info.address,
+    logo,
     tables: tables.map((row) => ({
       id: String(row.id),
       name: String(row.name),

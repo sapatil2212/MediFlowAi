@@ -428,6 +428,94 @@ export function computeBill(input: BillInput): BillBreakdown {
   };
 }
 
+export interface ExtrasBillInput {
+  subtotalMinor: number;
+  serviceMinor: number;
+  taxMinor: number;
+  discountMinor: number;
+  totalMinor: number;
+  paidMinor: number;
+  taxLines: readonly { name: string; minor: number }[];
+  addedSubtotalMinor: number;
+  serviceHundredths: number;
+  taxHundredths: number;
+  taxes?: readonly { name: string; hundredths: number }[];
+}
+
+export interface ExtrasBill {
+  subtotalMinor: number;
+  serviceMinor: number;
+  taxMinor: number;
+  discountMinor: number;
+  totalMinor: number;
+  balanceMinor: number;
+  taxLines: { name: string; minor: number }[];
+}
+
+/**
+ * Bill after menu items are added at collection. Existing discount stays.
+ * Service and tax apply only to the new dishes, using the current rates.
+ */
+export function extrasOnBill(input: ExtrasBillInput): ExtrasBill | string {
+  const added = Math.trunc(input.addedSubtotalMinor);
+  if (!Number.isFinite(added) || added < 0) return "Extra items cannot reduce the bill";
+  const paidMinor = Math.max(0, Math.trunc(input.paidMinor));
+  if (added === 0) {
+    const totalMinor = Math.max(0, Math.trunc(input.totalMinor));
+    return {
+      subtotalMinor: Math.max(0, Math.trunc(input.subtotalMinor)),
+      serviceMinor: Math.max(0, Math.trunc(input.serviceMinor)),
+      taxMinor: Math.max(0, Math.trunc(input.taxMinor)),
+      discountMinor: Math.max(0, Math.trunc(input.discountMinor)),
+      totalMinor,
+      balanceMinor: Math.max(0, totalMinor - paidMinor),
+      taxLines: input.taxLines.map((line) => ({
+        name: line.name,
+        minor: Math.max(0, Math.trunc(line.minor)),
+      })),
+    };
+  }
+  const extra = computeBill({
+    subtotalMinor: added,
+    serviceHundredths: input.serviceHundredths,
+    taxHundredths: input.taxHundredths,
+    discountMinor: 0,
+    taxes: input.taxes,
+  });
+  const subtotalMinor = Math.max(0, Math.trunc(input.subtotalMinor)) + extra.subtotalMinor;
+  const serviceMinor = Math.max(0, Math.trunc(input.serviceMinor)) + extra.serviceMinor;
+  const seeded =
+    input.taxLines.length > 0
+      ? input.taxLines.map((line) => ({
+          name: line.name,
+          minor: Math.max(0, Math.trunc(line.minor)),
+        }))
+      : [];
+  const seededSum = seeded.reduce((sum, line) => sum + line.minor, 0);
+  const gap = Math.max(0, Math.trunc(input.taxMinor) - seededSum);
+  const taxMap = new Map<string, number>();
+  for (const line of seeded) taxMap.set(line.name, (taxMap.get(line.name) ?? 0) + line.minor);
+  if (gap > 0) taxMap.set("Tax", (taxMap.get("Tax") ?? 0) + gap);
+  for (const line of extra.taxLines) taxMap.set(line.name, (taxMap.get(line.name) ?? 0) + line.minor);
+  const taxLines = [...taxMap.entries()]
+    .filter(([, minor]) => minor > 0)
+    .map(([name, minor]) => ({ name, minor }));
+  const taxMinor = taxLines.reduce((sum, line) => sum + line.minor, 0);
+  const before = subtotalMinor + serviceMinor + taxMinor;
+  const discountMinor = Math.min(before, Math.max(0, Math.trunc(input.discountMinor)));
+  const totalMinor = before - discountMinor;
+  if (totalMinor < paidMinor) return "These items would make the bill less than what is already paid";
+  return {
+    subtotalMinor,
+    serviceMinor,
+    taxMinor,
+    discountMinor,
+    totalMinor,
+    balanceMinor: totalMinor - paidMinor,
+    taxLines,
+  };
+}
+
 export function paymentStatusFrom(
   totalMinor: number,
   paidMinor: number,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Bell } from "lucide-react";
 
 import {
+  addOrderItemsServerFn,
   bulkCreateFloorTablesServerFn,
   createStaffOrderServerFn,
   deleteFloorTableServerFn,
@@ -37,11 +38,13 @@ import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis
 import {
   ageTone,
   billHtml,
+  extrasOnBill,
   floorAllows,
   formatAge,
   formatMoney,
   googleReviewProblem,
   hearsStaffRequest,
+  majorToMinor,
   minorToMajor,
   nextOrderStatus,
   noticeRecordMissing,
@@ -1360,10 +1363,389 @@ function TablesBoard({ role, onNavigate }: { role: string; onNavigate: (tab: str
   );
 }
 
+function CenterModal({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className="fixed inset-0 z-[150] flex items-end justify-center bg-zinc-950/40 p-4 sm:items-center"
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl bg-white p-5 shadow-xl"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div className="mb-3 flex items-start justify-between gap-3">
+          <h2 className="text-lg font-bold text-zinc-900">{title}</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full border border-zinc-200 text-sm font-bold text-zinc-500"
+          >
+            ×
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+type CollectOrder = {
+  id: string;
+  orderNo: number;
+  tableName: string;
+  guestName: string;
+  guestPhone: string;
+  subtotalMinor: number;
+  serviceMinor: number;
+  taxMinor: number;
+  discountMinor: number;
+  totalMinor: number;
+  paidMinor: number;
+  balanceMinor: number;
+  paymentClaimRef?: string;
+  taxLines?: { name: string; minor: number }[];
+  lines: { quantity: number; name: string; note?: string; lineTotalMinor?: number }[];
+};
+
+function CollectBill({
+  id,
+  role,
+  onClose,
+  onDone,
+}: {
+  id: string;
+  role: string;
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const [order, setOrder] = useState<CollectOrder | null>(null);
+  const [methods, setMethods] = useState<string[]>(["cash", "upi", "card"]);
+  const [dishes, setDishes] = useState<{ id: string; name: string; priceMinor: number }[]>([]);
+  const [rates, setRates] = useState({
+    serviceHundredths: 0,
+    taxHundredths: 0,
+    taxes: [] as { name: string; hundredths: number }[],
+  });
+  const [menuQuery, setMenuQuery] = useState("");
+  const [qty, setQty] = useState<Record<string, number>>({});
+  const [method, setMethod] = useState("cash");
+  const [amount, setAmount] = useState("");
+  const [amountEdited, setAmountEdited] = useState(false);
+  const [reference, setReference] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [paidNow, setPaidNow] = useState(false);
+  const seeded = useRef(false);
+  const canAdd = floorAllows(role, "orders.write");
+  const inputClass =
+    "mt-1 w-full rounded-full border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-800 focus:border-zinc-400 focus:outline-none";
+
+  const load = useCallback(async () => {
+    const res = await getFloorOrderServerFn({ data: { id } });
+    if (!res.ok) {
+      setOrder(null);
+      setError(res.error);
+      return;
+    }
+    setOrder(res.order as CollectOrder);
+    setMethods(res.methods.length ? res.methods : ["cash"]);
+    setError(null);
+  }, [id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (!canAdd) return;
+    void listMenuForOrderServerFn().then((res) => {
+      if (!res.ok) return;
+      setDishes(res.dishes);
+      setRates((current) => ({
+        ...current,
+        serviceHundredths: res.serviceHundredths,
+        taxHundredths: res.taxHundredths,
+      }));
+    });
+    if (!floorAllows(role, "billing")) return;
+    void getBillProfileServerFn().then((res) => {
+      if (!res.ok) return;
+      setRates((current) => ({ ...current, taxes: res.profile.taxes }));
+    });
+  }, [canAdd, role]);
+
+  const extraSubtotal = dishes.reduce((sum, dish) => sum + dish.priceMinor * (qty[dish.id] ?? 0), 0);
+  const preview =
+    order && extraSubtotal > 0
+      ? extrasOnBill({
+          subtotalMinor: order.subtotalMinor,
+          serviceMinor: order.serviceMinor,
+          taxMinor: order.taxMinor,
+          discountMinor: order.discountMinor,
+          totalMinor: order.totalMinor,
+          paidMinor: order.paidMinor,
+          taxLines: order.taxLines ?? [],
+          addedSubtotalMinor: extraSubtotal,
+          serviceHundredths: rates.serviceHundredths,
+          taxHundredths: rates.taxHundredths,
+          taxes: rates.taxes,
+        })
+      : null;
+  const previewError = typeof preview === "string" ? preview : null;
+  const due = order ? (preview && typeof preview !== "string" ? preview.balanceMinor : order.balanceMinor) : 0;
+
+  useEffect(() => {
+    if (!order || seeded.current) return;
+    seeded.current = true;
+    const preferred =
+      order.paymentClaimRef && methods.includes("upi")
+        ? "upi"
+        : methods.includes("cash")
+          ? "cash"
+          : (methods[0] ?? "cash");
+    setMethod(preferred);
+    setReference(order.paymentClaimRef ?? "");
+  }, [order, methods]);
+
+  useEffect(() => {
+    if (!amountEdited) setAmount(minorToMajor(due));
+  }, [due, amountEdited]);
+
+  const picked = dishes.filter((dish) => (qty[dish.id] ?? 0) > 0);
+  const shown = dishes
+    .filter((dish) => dish.name.toLowerCase().includes(menuQuery.trim().toLowerCase()))
+    .slice(0, 40);
+  const typed = majorToMinor(amount);
+  const shortOfDue = amountEdited && typed != null && typed < due;
+
+  function bump(itemId: string, delta: number) {
+    setQty((current) => {
+      const next = Math.max(0, Math.min(50, (current[itemId] ?? 0) + delta));
+      return { ...current, [itemId]: next };
+    });
+  }
+
+  async function saveBillPdf() {
+    const [bill, profile] = await Promise.all([
+      getFloorOrderServerFn({ data: { id } }),
+      getBillProfileServerFn(),
+    ]);
+    if (!bill.ok) {
+      setError(bill.error);
+      return false;
+    }
+    if (!profile.ok) {
+      setError(profile.error);
+      return false;
+    }
+    await downloadBillPdf(profile.profile, bill.order, bill.currency);
+    return true;
+  }
+
+  async function generate() {
+    if (!order || busy) return;
+    if (previewError) {
+      setError(previewError);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    let balance = due;
+    const lines = picked.map((dish) => ({
+      itemId: dish.id,
+      quantity: qty[dish.id] ?? 0,
+      note: "",
+    }));
+    if (lines.length) {
+      const added = await addOrderItemsServerFn({ data: { id: order.id, lines } });
+      if (!added.ok) {
+        setError(added.error);
+        setBusy(false);
+        return;
+      }
+      balance = added.order.balanceMinor;
+      setOrder(added.order as CollectOrder);
+      setQty({});
+    }
+    const payAmount = amountEdited ? amount : minorToMajor(balance);
+    const res = await recordOrderPaymentServerFn({
+      data: { id: order.id, method, amount: payAmount, reference },
+    });
+    if (!res.ok) {
+      setError(res.error);
+      setBusy(false);
+      await load();
+      return;
+    }
+    setPaidNow(true);
+    const saved = await saveBillPdf();
+    setBusy(false);
+    if (saved) onDone();
+  }
+
+  if (!order) {
+    return (
+      <CenterModal title="Collect bill" onClose={onClose}>
+        <Note text={error || "Loading…"} />
+      </CenterModal>
+    );
+  }
+
+  return (
+    <CenterModal title={`Collect bill · ${order.tableName || "Counter"}`} onClose={onClose}>
+      <p className="text-xs text-zinc-500">
+        #{order.orderNo} · {order.guestName || "Guest"}
+        {order.guestPhone ? ` · ${order.guestPhone}` : ""}
+      </p>
+      <div className="mt-3">
+        <Note text={error || previewError} />
+      </div>
+      <ul className="mt-3 space-y-1">
+        {order.lines.map((line, index) => (
+          <li key={index} className="flex justify-between gap-3 text-sm">
+            <span className="font-semibold text-zinc-800">
+              {line.quantity} × {line.name}
+            </span>
+            <span className="shrink-0 text-zinc-600">{money(line.lineTotalMinor ?? 0)}</span>
+          </li>
+        ))}
+      </ul>
+      {picked.length ? (
+        <ul className="mt-3 space-y-1 border-t border-dashed border-zinc-200 pt-3">
+          {picked.map((dish) => (
+            <li key={dish.id} className="flex justify-between gap-3 text-xs font-semibold text-zinc-700">
+              <span>
+                {qty[dish.id]} × {dish.name}
+              </span>
+              <span>{money(dish.priceMinor * (qty[dish.id] ?? 0))}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <div className="mt-3 rounded-xl bg-rose-50 px-3 py-2.5">
+        <p className="text-[10px] font-bold uppercase tracking-wider text-rose-300">Due</p>
+        <p className="text-xl font-bold text-rose-400">{money(due)}</p>
+        {preview && typeof preview !== "string" && preview.balanceMinor - order.balanceMinor !== extraSubtotal ? (
+          <p className="text-[11px] text-rose-300">Includes service and tax on the dishes added now.</p>
+        ) : null}
+      </div>
+      {canAdd && !paidNow ? (
+        <div className="mt-4">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Add from the menu</p>
+          <input
+            value={menuQuery}
+            onChange={(event) => setMenuQuery(event.target.value)}
+            placeholder="Search the menu"
+            className={inputClass}
+          />
+          <div className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+            {shown.length === 0 ? <p className="text-xs text-zinc-400">No matching dish.</p> : null}
+            {shown.map((dish) => (
+              <div key={dish.id} className="flex items-center justify-between gap-2 rounded-xl px-1 py-1 text-xs">
+                <span className="min-w-0 truncate text-zinc-700">
+                  {dish.name}
+                  <span className="ml-1 text-zinc-400">{money(dish.priceMinor)}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => bump(dish.id, -1)}
+                    aria-label={`Remove one ${dish.name}`}
+                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-zinc-200 font-bold text-zinc-600"
+                  >
+                    −
+                  </button>
+                  <span className="w-4 text-center font-semibold">{qty[dish.id] ?? 0}</span>
+                  <button
+                    type="button"
+                    onClick={() => bump(dish.id, 1)}
+                    aria-label={`Add one ${dish.name}`}
+                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full border border-zinc-200 font-bold text-zinc-600"
+                  >
+                    +
+                  </button>
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      {!paidNow ? (
+        <div className="mt-4 space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+              Amount
+              <input
+                value={amount}
+                onChange={(event) => {
+                  setAmountEdited(true);
+                  setAmount(event.target.value);
+                }}
+                aria-label="Amount"
+                className={inputClass}
+              />
+            </label>
+            <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+              Method
+              <select
+                value={method}
+                onChange={(event) => setMethod(event.target.value)}
+                aria-label="Payment method"
+                className={inputClass}
+              >
+                {methods.map((item) => (
+                  <option key={item} value={item}>
+                    {item}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <input
+            value={reference}
+            onChange={(event) => setReference(event.target.value)}
+            placeholder="Reference, optional"
+            aria-label="Reference"
+            className={inputClass}
+          />
+          {shortOfDue ? (
+            <p className="text-[11px] text-zinc-500">This is less than the due. The bill will still show the balance.</p>
+          ) : (
+            <p className="text-[11px] text-zinc-400">Amount is the calculated due. Change it only for a part payment.</p>
+          )}
+        </div>
+      ) : null}
+      <button
+        type="button"
+        disabled={busy || (!paidNow && !!previewError)}
+        onClick={() =>
+          void (paidNow ? saveBillPdf().then((saved) => saved && onDone()) : generate())
+        }
+        className="mt-4 w-full cursor-pointer rounded-full bg-zinc-950 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        {busy ? "Generating…" : paidNow ? "Download bill" : "Generate bill"}
+      </button>
+    </CenterModal>
+  );
+}
+
 function PaymentsBoard({ role }: { role: string }) {
   const [orders, setOrders] = useState<OrderCard[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [collectId, setCollectId] = useState<string | null>(null);
   const [range, setRange] = useState("today");
   const [billQuery, setBillQuery] = useState("");
   const [payments, setPayments] = useState<Awaited<
@@ -1375,12 +1757,14 @@ function PaymentsBoard({ role }: { role: string }) {
     else setOrders(res.orders as OrderCard[]);
   }, []);
   useFloorPoll(loadBills, 8000);
-  useEffect(() => {
-    void listFloorPaymentsServerFn({ data: { range } }).then((res) => {
-      if (!res.ok) setError(res.error);
-      else setPayments(res);
-    });
+  const loadPayments = useCallback(async () => {
+    const res = await listFloorPaymentsServerFn({ data: { range } });
+    if (!res.ok) setError(res.error);
+    else setPayments(res);
   }, [range]);
+  useEffect(() => {
+    void loadPayments();
+  }, [loadPayments]);
   const open = orders.filter(
     (order) =>
       order.status !== "cancelled" &&
@@ -1408,8 +1792,7 @@ function PaymentsBoard({ role }: { role: string }) {
       await billPdf(order.id);
     }
     await loadBills();
-    const list = await listFloorPaymentsServerFn({ data: { range } });
-    if (list.ok) setPayments(list);
+    await loadPayments();
   }
 
   async function billPdf(orderId: string) {
@@ -1445,27 +1828,74 @@ function PaymentsBoard({ role }: { role: string }) {
           </button>
         </div>
       ))}
-      <h2 className="text-sm font-semibold">Open bills</h2>
-      <input
-        value={billQuery}
-        onChange={(event) => setBillQuery(event.target.value)}
-        placeholder="Search bill, table or guest"
-        className="w-full max-w-sm rounded-full border border-zinc-200 px-4 py-2 text-xs"
-      />
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-semibold text-zinc-900">Table bills</h2>
+          <p className="text-xs text-zinc-500">Each open table, with what is still due.</p>
+        </div>
+        <input
+          value={billQuery}
+          onChange={(event) => setBillQuery(event.target.value)}
+          placeholder="Search bill, table or guest"
+          className="w-full max-w-xs rounded-full border border-zinc-200 px-4 py-2 text-xs"
+        />
+      </div>
       {visibleBills.length === 0 ? <p className="text-xs text-zinc-400">No balance is due.</p> : null}
-      {visibleBills.map((order) => (
-        <button
-          key={order.id}
-          type="button"
-          onClick={() => setOpenId(order.id)}
-          className="flex w-full justify-between rounded-2xl border border-emerald-100 bg-emerald-50/70 px-4 py-3 text-left text-sm"
-        >
-          <span>
-            #{order.orderNo} · {order.tableName}
-          </span>
-          <span>{money(order.balanceMinor)} due</span>
-        </button>
-      ))}
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        {visibleBills.map((order) => (
+          <article
+            key={order.id}
+            className="flex flex-col rounded-2xl border border-rose-100 bg-white p-4 shadow-sm"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-zinc-400">Table</p>
+                <h3 className="text-base font-bold text-zinc-900">{order.tableName || "Counter"}</h3>
+              </div>
+              <p className="text-right text-[11px] font-semibold text-zinc-400">#{order.orderNo}</p>
+            </div>
+            <p className="mt-1 text-xs text-zinc-500">
+              {order.guestName || "Guest"}
+              {order.guestPhone ? ` · ${order.guestPhone}` : ""} · {order.lines.length} items
+            </p>
+            <ul className="mt-3 space-y-1 border-t border-dashed border-rose-100 pt-3">
+              {order.lines.slice(0, 3).map((line, index) => (
+                <li key={index} className="flex justify-between gap-3 text-xs text-zinc-600">
+                  <span className="truncate">
+                    {line.quantity} × {line.name}
+                  </span>
+                  <span className="shrink-0">{money(line.lineTotalMinor ?? 0)}</span>
+                </li>
+              ))}
+              {order.lines.length > 3 ? (
+                <li className="text-[11px] text-zinc-400">+{order.lines.length - 3} more</li>
+              ) : null}
+            </ul>
+            <div className="mt-3 rounded-xl bg-rose-50 px-3 py-2.5">
+              <p className="text-[10px] font-bold uppercase tracking-wider text-rose-300">Due</p>
+              <p className="text-xl font-bold text-rose-400">{money(order.balanceMinor)}</p>
+            </div>
+            <div className="mt-3 flex items-center gap-2">
+              {floorAllows(role, "payments.record") ? (
+                <button
+                  type="button"
+                  onClick={() => setCollectId(order.id)}
+                  className="flex-1 cursor-pointer rounded-full bg-zinc-950 px-4 py-2 text-xs font-bold text-white"
+                >
+                  Collect payment
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => setOpenId(order.id)}
+                className="cursor-pointer rounded-full border border-zinc-200 px-3 py-2 text-xs font-bold text-zinc-600"
+              >
+                Details
+              </button>
+            </div>
+          </article>
+        ))}
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         {[
           ["today", "Today"],
@@ -1559,6 +1989,18 @@ function PaymentsBoard({ role }: { role: string }) {
           onClose={() => {
             setOpenId(null);
             void loadBills();
+          }}
+        />
+      ) : null}
+      {collectId ? (
+        <CollectBill
+          id={collectId}
+          role={role}
+          onClose={() => setCollectId(null)}
+          onDone={() => {
+            setCollectId(null);
+            void loadBills();
+            void loadPayments();
           }}
         />
       ) : null}

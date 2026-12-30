@@ -22,6 +22,7 @@ import {
   balanceMinor,
   canMoveOrder,
   clip,
+  extrasOnBill,
   PUBLIC_ORDER_LIMIT,
   PUBLIC_REQUEST_LIMIT,
   categoryOwnershipError,
@@ -1928,6 +1929,169 @@ export const createStaffOrderServerFn = createServerFn({ method: "POST" })
       });
       await notifyOrder(session.tenantId, placed, "order_accepted", "", true);
       return { ok: true as const, id: placed.id, orderNo: placed.orderNo };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+export const addOrderItemsServerFn = createServerFn({ method: "POST" })
+  .validator((data: { id?: string; lines?: unknown }) => ({
+    id: String(data?.id ?? ""),
+    lines: data?.lines,
+  }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("orders.write");
+      const lines = normaliseCart(data.lines);
+      if (typeof lines === "string") return { ok: false as const, error: lines };
+      await withTransaction(async (conn) => {
+        const rows = await conn.query(
+          "SELECT * FROM RestaurantOrder WHERE tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
+          [session.tenantId, data.id],
+        );
+        const row = rows?.[0];
+        if (!row) throw new FloorError("Order not found");
+        if (String(row.status) === "cancelled") throw new FloorError("A cancelled order cannot be changed");
+        if (session.locationId && row.locationId && String(row.locationId) !== session.locationId) {
+          throw new FloorError("That order is not at your branch");
+        }
+        const existing = await conn.query(
+          "SELECT COUNT(*) AS total FROM RestaurantOrderLine WHERE orderId = ?",
+          [data.id],
+        );
+        if (asNumber(existing?.[0]?.total) + lines.length > 40) {
+          throw new FloorError("An order can have at most 40 dishes");
+        }
+        const locationId = row.locationId ? String(row.locationId) : session.locationId;
+        const ids = [...new Set(lines.map((line) => line.itemId))];
+        const locked = await conn.query(
+          `SELECT i.id, i.name, i.priceMinor, i.state, i.dietType, c.showOnQr
+           FROM RestaurantMenuItem i
+           LEFT JOIN RestaurantMenuCategory c ON c.id = i.categoryId AND c.tenantId = i.tenantId
+           WHERE i.tenantId = ? AND i.locationId <=> ? AND i.id IN (${ids.map(() => "?").join(", ")})
+           FOR UPDATE`,
+          [session.tenantId, locationId, ...ids],
+        );
+        const lockedRows = (Array.isArray(locked) ? locked : []) as {
+          id: unknown;
+          name: unknown;
+          priceMinor: unknown;
+          state: unknown;
+          dietType: unknown;
+          showOnQr: unknown;
+        }[];
+        const lockedById = new Map(lockedRows.map((item) => [String(item.id), item]));
+        const soldOut: string[] = [];
+        const priced: {
+          itemId: string;
+          name: string;
+          diet: string;
+          unit: number;
+          quantity: number;
+          note: string;
+        }[] = [];
+        for (const line of lines) {
+          const item = lockedById.get(line.itemId);
+          if (!item) throw new FloorError("A dish is no longer on the menu");
+          const hidden = item.showOnQr != null && asNumber(item.showOnQr) === 0;
+          if (String(item.state) !== "available" || hidden) soldOut.push(String(item.name));
+          priced.push({
+            itemId: line.itemId,
+            name: String(item.name),
+            diet: String(item.dietType || "veg"),
+            unit: asNumber(item.priceMinor),
+            quantity: line.quantity,
+            note: line.note,
+          });
+        }
+        if (soldOut.length) throw new FloorError(soldOutMessage(soldOut), [...new Set(soldOut)]);
+        const settings = mapSettings(
+          (
+            await conn.query("SELECT * FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1", [
+              session.tenantId,
+            ])
+          )?.[0],
+        );
+        let taxes: ReturnType<typeof parseGstLines> = [];
+        try {
+          const saved = await conn.query(
+            "SELECT taxes FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1",
+            [session.tenantId],
+          );
+          taxes = parseGstLines(saved?.[0]?.taxes);
+        } catch {
+          taxes = [];
+        }
+        const addedSubtotal = priced.reduce((sum, line) => sum + line.unit * line.quantity, 0);
+        const next = extrasOnBill({
+          subtotalMinor: asNumber(row.subtotalMinor),
+          serviceMinor: asNumber(row.serviceMinor),
+          taxMinor: asNumber(row.taxMinor),
+          discountMinor: asNumber(row.discountMinor),
+          totalMinor: asNumber(row.totalMinor),
+          paidMinor: asNumber(row.paidMinor),
+          taxLines: parseTaxDetail(row.taxDetail),
+          addedSubtotalMinor: addedSubtotal,
+          serviceHundredths: settings.serviceHundredths,
+          taxHundredths: settings.taxHundredths,
+          taxes,
+        });
+        if (typeof next === "string") throw new FloorError(next);
+        const refunds = await conn.query(
+          "SELECT COUNT(*) AS total FROM RestaurantOrderPayment WHERE orderId = ? AND refunded = 1",
+          [data.id],
+        );
+        const status = paymentStatusFrom(
+          next.totalMinor,
+          asNumber(row.paidMinor),
+          asNumber(refunds?.[0]?.total) > 0,
+        );
+        await conn.query(
+          `UPDATE RestaurantOrder
+             SET subtotalMinor = ?, serviceMinor = ?, taxMinor = ?, discountMinor = ?, totalMinor = ?, paymentStatus = ?
+           WHERE tenantId = ? AND id = ?`,
+          [
+            next.subtotalMinor,
+            next.serviceMinor,
+            next.taxMinor,
+            next.discountMinor,
+            next.totalMinor,
+            status,
+            session.tenantId,
+            data.id,
+          ],
+        );
+        try {
+          await conn.query("UPDATE RestaurantOrder SET taxDetail = ? WHERE id = ?", [
+            JSON.stringify(next.taxLines),
+            data.id,
+          ]);
+        } catch {
+          /* The tax breakdown column is added the next time the app starts. */
+        }
+        for (const line of priced) {
+          await conn.query(
+            `INSERT INTO RestaurantOrderLine
+              (id, orderId, tenantId, itemId, name, dietType, unitMinor, quantity, note, lineTotalMinor)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              randomUUID(),
+              data.id,
+              session.tenantId,
+              line.itemId,
+              line.name,
+              line.diet,
+              line.unit,
+              line.quantity,
+              line.note,
+              line.unit * line.quantity,
+            ],
+          );
+        }
+      });
+      const order = await readOrder(session.tenantId, data.id);
+      if (!order) return { ok: false as const, error: "Order not found" };
+      return { ok: true as const, order };
     } catch (err) {
       return fail(err);
     }
