@@ -1,7 +1,13 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import { FloatingMenu } from "../../ui/floating-menu";
-import { getPublicWaitPageServerFn, joinWaitLineServerFn } from "../../../lib/restaurant-wait.server";
+import {
+  getPublicWaitPageServerFn,
+  getWaitScreenServerFn,
+  getWaitTrackServerFn,
+  joinWaitLineServerFn,
+} from "../../../lib/restaurant-wait.server";
 
 function todayIso() {
   const now = new Date();
@@ -357,25 +363,75 @@ export function GuestWait({ slug }: { slug: string }) {
   );
 }
 
-export function WaitScreen({ slug }: { slug: string }) {
-  const [screen, setScreen] = useState<Awaited<ReturnType<typeof import("../../../lib/restaurant-wait.server").getWaitScreenServerFn>> | null>(null);
+export function WaitErrorPanel({ onRetry }: { onRetry?: () => void }) {
+  return (
+    <WaitShell>
+      <div className="py-6 text-center">
+        <p className="text-lg font-bold text-zinc-900">Reconnecting to the line</p>
+        <p className="mt-2 text-sm text-zinc-500">
+          The live view lost its connection. Your place in the line is safe.
+        </p>
+        <button
+          type="button"
+          onClick={() => (onRetry ? onRetry() : window.location.reload())}
+          className="mt-5 rounded-2xl bg-zinc-900 px-5 py-2.5 text-sm font-semibold text-white"
+        >
+          Try again
+        </button>
+      </div>
+    </WaitShell>
+  );
+}
+
+/** Polls a loader. A failed refresh keeps the last good data and flags it stale. */
+function useLive<T>(load: () => Promise<T>, everyMs: number) {
+  const [data, setData] = useState<T | null>(null);
+  const [stale, setStale] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
   useEffect(() => {
     let stop = false;
-    const load = () =>
-      import("../../../lib/restaurant-wait.server").then(({ getWaitScreenServerFn }) =>
-        getWaitScreenServerFn({ data: { slug } }).then((res) => {
-          if (!stop) setScreen(res);
-        }),
-      );
-    void load();
-    const timer = window.setInterval(() => void load(), 4000);
+    const run = async () => {
+      try {
+        const next = await load();
+        if (stop) return;
+        setData(next);
+        setStale(false);
+        setUpdatedAt(Date.now());
+      } catch {
+        if (!stop) setStale(true);
+      }
+    };
+    void run();
+    const timer = window.setInterval(() => void run(), everyMs);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void run();
+    };
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
       stop = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [slug]);
-  if (!screen) return <main className="bg-zinc-950 p-10 text-white">Loading the line…</main>;
-  if (!screen.ok) return <main className="bg-zinc-950 p-10 text-white">{screen.error}</main>;
+  }, [load, everyMs]);
+  return { data, stale, updatedAt };
+}
+
+function useTick(everyMs = 1000) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), everyMs);
+    return () => window.clearInterval(timer);
+  }, [everyMs]);
+  return now;
+}
+
+export function WaitScreen({ slug }: { slug: string }) {
+  const load = useCallback(() => getWaitScreenServerFn({ data: { slug } }), [slug]);
+  const { data: screen, stale } = useLive(load, 4000);
+  if (!screen) {
+    return <main className="min-h-screen bg-zinc-950 p-10 text-white">{stale ? "Reconnecting to the line…" : "Loading the line…"}</main>;
+  }
+  if (!screen.ok) return <main className="min-h-screen bg-zinc-950 p-10 text-white">{screen.error}</main>;
   const called = screen.tickets.filter((ticket) => ticket.status === "called");
   const waiting = screen.tickets.filter((ticket) => ticket.status === "waiting");
   const now = called.length ? called[called.length - 1] : undefined;
@@ -383,6 +439,7 @@ export function WaitScreen({ slug }: { slug: string }) {
     <main className="min-h-screen bg-zinc-950 px-8 py-10 text-white">
       <p className="text-sm uppercase tracking-[0.3em] text-zinc-400">{screen.name}</p>
       <h1 className="mt-2 text-4xl font-black">Waiting area</h1>
+      {stale ? <p className="mt-2 text-xs font-semibold text-amber-300">Reconnecting… showing the last update.</p> : null}
       <div className="mt-8 grid gap-6 lg:grid-cols-[1fr_2fr]">
         <section className="rounded-3xl bg-emerald-500 p-8 text-emerald-950">
           <p className="text-sm font-bold uppercase">Now seating</p>
@@ -417,36 +474,298 @@ export function WaitScreen({ slug }: { slug: string }) {
   );
 }
 
-export function WaitTrack({ trackKey }: { trackKey: string }) {
-  const [view, setView] = useState<Awaited<ReturnType<typeof import("../../../lib/restaurant-wait.server").getWaitTrackServerFn>> | null>(null);
-  useEffect(() => {
-    let stop = false;
-    const load = () =>
-      import("../../../lib/restaurant-wait.server").then(({ getWaitTrackServerFn }) =>
-        getWaitTrackServerFn({ data: { key: trackKey } }).then((res) => {
-          if (!stop) setView(res);
-        }),
-      );
-    void load();
-    const timer = window.setInterval(() => void load(), 5000);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
-  }, [trackKey]);
-  if (!view) return <main className="p-8">Loading your place…</main>;
-  if (!view.ok) return <main className="p-8">{view.error}</main>;
+const BUBBLE_TONES = [
+  "from-sky-200 to-indigo-200 text-indigo-900",
+  "from-rose-200 to-orange-200 text-rose-900",
+  "from-emerald-200 to-teal-200 text-emerald-900",
+  "from-violet-200 to-fuchsia-200 text-violet-900",
+  "from-amber-200 to-yellow-100 text-amber-900",
+];
+
+const JOURNEY = ["Joined", "In line", "Table ready", "Seated"] as const;
+
+function journeyIndex(status: string) {
+  if (status === "seated") return 3;
+  if (status === "called") return 2;
+  return 1;
+}
+
+function agoText(from: number, now: number) {
+  const seconds = Math.max(0, Math.round((now - from) / 1000));
+  if (seconds < 5) return "just now";
+  if (seconds < 60) return `${seconds}s ago`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min ago`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min ago`;
+}
+
+function GlassCard({ children, className = "" }: { children: ReactNode; className?: string }) {
   return (
-    <main className="mx-auto min-h-screen max-w-md bg-slate-50 px-5 py-10 text-center">
-      <p className="text-xs font-semibold uppercase tracking-widest text-brand">{view.name}</p>
-      <p className="mt-6 text-sm text-zinc-500">{view.guest}</p>
-      <p className="text-6xl font-black">{view.tokenNo}</p>
-      <p className="mt-3 text-sm font-semibold capitalize text-zinc-700">{view.status}</p>
-      <p className="mt-1 text-sm text-zinc-500">
-        {view.status === "called"
-          ? `Please come in${view.tableName ? ` · ${view.tableName}` : ""}.`
-          : `${view.ahead} ${view.ahead === 1 ? "guest is" : "guests are"} ahead of you.`}
-      </p>
+    <section
+      className={`rounded-[1.75rem] border border-white/70 bg-white/45 p-4 shadow-[0_18px_44px_-30px_rgba(99,102,241,0.45)] backdrop-blur-xl ${className}`}
+    >
+      {children}
+    </section>
+  );
+}
+
+function TrackBackdrop({ children }: { children: ReactNode }) {
+  return (
+    <main className="relative min-h-screen overflow-hidden bg-gradient-to-br from-sky-50 via-violet-50 to-rose-50 p-4 sm:p-8">
+      <div aria-hidden className="pointer-events-none absolute -left-16 -top-16 h-72 w-72 rounded-full bg-sky-200/50 blur-3xl" />
+      <div aria-hidden className="pointer-events-none absolute -right-20 top-1/3 h-72 w-72 rounded-full bg-rose-200/40 blur-3xl" />
+      <div aria-hidden className="pointer-events-none absolute -bottom-20 left-1/4 h-72 w-72 rounded-full bg-emerald-200/40 blur-3xl" />
+      <div className="relative mx-auto w-full max-w-md space-y-3">{children}</div>
     </main>
+  );
+}
+
+export function WaitTrack({ trackKey }: { trackKey: string }) {
+  const load = useCallback(() => getWaitTrackServerFn({ data: { key: trackKey } }), [trackKey]);
+  const { data: view, stale, updatedAt } = useLive(load, 5000);
+  const now = useTick();
+  const status = view && view.ok ? view.status : "";
+
+  useEffect(() => {
+    if (status !== "called") return;
+    try {
+      navigator.vibrate?.([220, 120, 220]);
+    } catch {
+      /* vibration is not available on this device */
+    }
+    const previous = document.title;
+    document.title = "Your table is ready";
+    return () => {
+      document.title = previous;
+    };
+  }, [status]);
+
+  if (!view) {
+    return (
+      <TrackBackdrop>
+        <GlassCard className="text-center">
+          <p className="py-8 text-sm text-zinc-500">{stale ? "Reconnecting to the line…" : "Finding your place…"}</p>
+        </GlassCard>
+      </TrackBackdrop>
+    );
+  }
+  if (!view.ok) {
+    return (
+      <TrackBackdrop>
+        <GlassCard className="text-center">
+          <p className="py-8 text-sm text-zinc-600">{view.error}</p>
+        </GlassCard>
+      </TrackBackdrop>
+    );
+  }
+
+  const step = journeyIndex(view.status);
+  const ready = view.status === "called";
+  const seated = view.status === "seated";
+  const skipped = view.status === "skipped";
+  const estimate =
+    ready || seated || skipped
+      ? "—"
+      : view.ahead === 0
+        ? "Next up"
+        : `~${view.estimateMinutes} min`;
+  const joinedMinutes = view.joinedAt ? Math.max(0, Math.round((now - new Date(view.joinedAt).getTime()) / 60000)) : null;
+  const initial = (view.guest.trim()[0] || "G").toUpperCase();
+
+  return (
+    <TrackBackdrop>
+      <div className="flex items-center justify-between gap-3 px-1">
+        <div className="flex min-w-0 items-center gap-2.5">
+          {view.logo ? (
+            <img
+              src={view.logo}
+              alt=""
+              className="h-10 w-10 shrink-0 rounded-2xl border border-white/80 bg-white/80 object-contain p-0.5"
+            />
+          ) : null}
+          <p className="truncate text-xs font-semibold uppercase tracking-widest text-zinc-500">{view.name}</p>
+        </div>
+        <span
+          className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold backdrop-blur ${
+            stale
+              ? "border-amber-200 bg-amber-50/70 text-amber-700"
+              : "border-emerald-200 bg-emerald-50/70 text-emerald-700"
+          }`}
+        >
+          <span className="relative flex h-2 w-2">
+            <span
+              className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${
+                stale ? "bg-amber-400" : "bg-emerald-400"
+              }`}
+            />
+            <span className={`relative inline-flex h-2 w-2 rounded-full ${stale ? "bg-amber-500" : "bg-emerald-500"}`} />
+          </span>
+          {stale ? "Reconnecting" : "Live"}
+          {updatedAt && !stale ? <span className="font-medium text-emerald-600/70">· {agoText(updatedAt, now)}</span> : null}
+        </span>
+      </div>
+
+      <GlassCard>
+        <div className="flex items-center gap-3">
+          <div className="relative">
+            <div className="flex h-14 w-14 items-center justify-center rounded-full bg-gradient-to-br from-violet-200 via-sky-200 to-emerald-200 text-xl font-black text-indigo-900 ring-4 ring-white/70">
+              {initial}
+            </div>
+            <span
+              className={`absolute -bottom-0.5 -right-0.5 h-4 w-4 rounded-full border-2 border-white ${
+                ready ? "bg-emerald-400" : seated ? "bg-sky-400" : skipped ? "bg-zinc-300" : "bg-amber-300"
+              }`}
+            />
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-base font-bold text-zinc-900">{view.guest}</p>
+            <p className="text-xs text-zinc-500">
+              Party of {view.partySize}
+              {joinedMinutes !== null ? ` · joined ${joinedMinutes < 1 ? "just now" : `${joinedMinutes} min ago`}` : ""}
+            </p>
+          </div>
+          <div className="rounded-2xl border border-white/80 bg-white/60 px-3 py-1.5 text-center">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Queue</p>
+            <p className="text-2xl font-black leading-none text-zinc-900">{view.tokenNo}</p>
+          </div>
+        </div>
+      </GlassCard>
+
+      {ready ? (
+        <motion.section
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          className="rounded-[1.75rem] border border-emerald-200/80 bg-gradient-to-br from-emerald-100/80 via-teal-50/80 to-sky-50/80 p-5 text-center shadow-[0_18px_44px_-28px_rgba(16,185,129,0.55)] backdrop-blur-xl"
+        >
+          <p className="text-xs font-semibold uppercase tracking-widest text-emerald-700">Your table is ready</p>
+          <p className="mt-2 text-4xl font-black text-emerald-900">{view.tableName || "Please check in"}</p>
+          <p className="mt-2 text-sm text-emerald-800/80">Please come to the host stand now.</p>
+        </motion.section>
+      ) : seated ? (
+        <GlassCard className="text-center">
+          <p className="text-lg font-bold text-zinc-900">Enjoy your meal{view.tableName ? ` at ${view.tableName}` : ""}</p>
+          <p className="mt-1 text-sm text-zinc-500">You can order from the QR code on your table.</p>
+        </GlassCard>
+      ) : skipped ? (
+        <GlassCard className="text-center">
+          <p className="text-lg font-bold text-zinc-900">This place in line was skipped</p>
+          <a
+            href={view.joinUrl}
+            className="mt-3 inline-block rounded-2xl bg-zinc-900 px-5 py-2.5 text-sm font-semibold text-white"
+          >
+            Join the line again
+          </a>
+        </GlassCard>
+      ) : (
+        <div className="grid grid-cols-3 gap-3">
+          <GlassCard className="!p-3 text-center">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Ahead</p>
+            <p className="mt-1 text-2xl font-black text-sky-900">{view.ahead}</p>
+          </GlassCard>
+          <GlassCard className="!p-3 text-center">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Wait</p>
+            <p className="mt-1 text-lg font-black text-violet-900">{estimate}</p>
+          </GlassCard>
+          <GlassCard className="!p-3 text-center">
+            <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">Serving</p>
+            <p className="mt-1 text-2xl font-black text-emerald-900">{view.nowServing || "—"}</p>
+          </GlassCard>
+        </div>
+      )}
+
+      <GlassCard>
+        <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Your journey</p>
+        <div className="mt-3 flex items-start">
+          {JOURNEY.map((label, index) => {
+            const done = index < step || (seated && index === step);
+            const active = index === step && !seated;
+            return (
+              <div key={label} className="flex flex-1 flex-col items-center">
+                <div className="flex w-full items-center">
+                  <span className={`h-0.5 flex-1 ${index === 0 ? "opacity-0" : index <= step ? "bg-emerald-300" : "bg-zinc-200"}`} />
+                  <span
+                    className={`relative flex h-7 w-7 items-center justify-center rounded-full text-[11px] font-bold ${
+                      done
+                        ? "bg-emerald-300 text-emerald-900"
+                        : active
+                          ? "bg-sky-200 text-sky-900 ring-4 ring-sky-100"
+                          : "bg-zinc-100 text-zinc-400"
+                    }`}
+                  >
+                    {done ? "✓" : index + 1}
+                    {active ? (
+                      <span className="absolute inset-0 animate-ping rounded-full bg-sky-200/70" aria-hidden />
+                    ) : null}
+                  </span>
+                  <span
+                    className={`h-0.5 flex-1 ${
+                      index === JOURNEY.length - 1 ? "opacity-0" : index < step ? "bg-emerald-300" : "bg-zinc-200"
+                    }`}
+                  />
+                </div>
+                <p className={`mt-1.5 text-center text-[10px] font-semibold ${active || done ? "text-zinc-700" : "text-zinc-400"}`}>
+                  {label}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      </GlassCard>
+
+      {!ready && !seated && !skipped ? (
+        <GlassCard>
+          <div className="flex items-center justify-between">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Live line</p>
+            <p className="text-[11px] text-zinc-400">{view.waitingTotal} waiting</p>
+          </div>
+          <div className="mt-3 flex items-end gap-2 overflow-x-auto pb-1">
+            <div className="flex shrink-0 flex-col items-center">
+              <span className="flex h-11 w-11 items-center justify-center rounded-2xl border border-emerald-200 bg-emerald-50/80 text-xs font-bold text-emerald-800">
+                {view.nowServing || "—"}
+              </span>
+              <span className="mt-1 text-[10px] font-semibold text-emerald-700">Serving</span>
+            </div>
+            <AnimatePresence initial={false}>
+              {view.queue.map((person) => (
+                <motion.div
+                  key={person.tokenNo}
+                  layout
+                  initial={{ opacity: 0, scale: 0.7 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.6, y: -12 }}
+                  transition={{ type: "spring", stiffness: 260, damping: 22 }}
+                  className="flex shrink-0 flex-col items-center"
+                >
+                  <span
+                    className={`flex items-center justify-center rounded-full bg-gradient-to-br font-bold ${
+                      person.you
+                        ? "h-14 w-14 text-lg text-indigo-950 ring-4 ring-violet-200/80 from-violet-300 to-sky-300"
+                        : `h-10 w-10 text-sm ${BUBBLE_TONES[person.tokenNo % BUBBLE_TONES.length]}`
+                    }`}
+                  >
+                    {person.you ? "You" : person.initial}
+                  </span>
+                  <span className={`mt-1 text-[10px] font-semibold ${person.you ? "text-violet-700" : "text-zinc-400"}`}>
+                    #{person.tokenNo}
+                  </span>
+                </motion.div>
+              ))}
+            </AnimatePresence>
+          </div>
+        </GlassCard>
+      ) : null}
+
+      {view.phone || view.address ? (
+        <GlassCard className="text-xs text-zinc-500">
+          {view.address ? <p>{view.address}</p> : null}
+          {view.phone ? (
+            <a href={`tel:${view.phone}`} className="mt-1 inline-block font-semibold text-zinc-700 underline">
+              Call {view.phone}
+            </a>
+          ) : null}
+        </GlassCard>
+      ) : null}
+      <p className="pb-2 text-center text-[11px] text-zinc-400">This page updates by itself. Keep it open.</p>
+    </TrackBackdrop>
   );
 }

@@ -1,8 +1,9 @@
 import { createFileRoute } from "@tanstack/react-router";
 
-import { WaitTrack } from "../components/restaurant/floor/GuestWait";
+import { WaitErrorPanel, WaitTrack } from "../components/restaurant/floor/GuestWait";
 
 export const Route = createFileRoute("/wait/my/$key")({
+  errorComponent: ({ reset }) => <WaitErrorPanel onRetry={reset} />,
   head: () => ({
     meta: [
       { title: "Your place in line — BookMyTime" },

@@ -262,16 +262,7 @@ export async function getPublicWaitPage(slug: string) {
       ORDER BY displayOrder ASC, name ASC`,
     [tenantId],
   );
-  let logo = "";
-  try {
-    const bill = await queryOne<any>(
-      `SELECT logo FROM RestaurantBillProfile WHERE ${cmp("tenantId")} LIMIT 1`,
-      [tenantId],
-    );
-    logo = String(bill?.logo || "");
-  } catch {
-    logo = "";
-  }
+  const logo = await venueLogo(tenantId);
   return {
     ok: true as const,
     name: info.name,
@@ -369,10 +360,38 @@ export async function getWaitScreen(slug: string) {
   return { ok: true as const, name: info.name, tickets: tickets.map(mapScreenTicket) };
 }
 
+async function venueLogo(tenantId: string): Promise<string> {
+  try {
+    const bill = await queryOne<any>(
+      `SELECT logo FROM RestaurantBillProfile WHERE ${cmp("tenantId")} LIMIT 1`,
+      [tenantId],
+    );
+    return String(bill?.logo || "");
+  } catch {
+    return "";
+  }
+}
+
+/** Minutes between table calls today, used for the wait estimate. */
+function minutesPerGuest(calledAt: unknown[]): number {
+  const times = calledAt
+    .map((value) => new Date(value as string).getTime())
+    .filter((value) => Number.isFinite(value))
+    .sort((a, b) => a - b);
+  const gaps: number[] = [];
+  for (let index = 1; index < times.length; index += 1) {
+    const minutes = (times[index] - times[index - 1]) / 60000;
+    if (minutes >= 1 && minutes <= 40) gaps.push(minutes);
+  }
+  if (gaps.length < 2) return 8;
+  const average = gaps.reduce((sum, gap) => sum + gap, 0) / gaps.length;
+  return Math.min(20, Math.max(3, Math.round(average)));
+}
+
 export async function getWaitTrack(key: string) {
   await ensureSchema();
   const row = await queryOne<any>(
-    `SELECT t.tokenNo, t.name, t.status, t.tableName, t.tenantId,
+    `SELECT t.tokenNo, t.name, t.status, t.tableName, t.tenantId, t.partySize, t.createdAt, t.calledAt,
             (SELECT COUNT(*) FROM RestaurantWaitTicket w
               WHERE w.tenantId COLLATE utf8mb4_unicode_ci = t.tenantId COLLATE utf8mb4_unicode_ci
                 AND w.day = t.day AND w.status = 'waiting' AND w.tokenNo < t.tokenNo) AS ahead
@@ -381,15 +400,71 @@ export async function getWaitTrack(key: string) {
     [key],
   );
   if (!row) return { ok: false as const, error: "This tracking link is not active" };
-  const info = await venue(String(row.tenantId));
+  const tenantId = String(row.tenantId);
+  const [info, logo, waiting, serving, called] = await Promise.all([
+    venue(tenantId),
+    venueLogo(tenantId),
+    query<any>(
+      `SELECT w.tokenNo, w.name, w.partySize
+         FROM RestaurantWaitTicket w
+        WHERE ${cmp("w.tenantId")}
+          AND w.day = (SELECT x.day FROM RestaurantWaitTicket x WHERE ${cmp("x.trackKey")} LIMIT 1)
+          AND w.status = 'waiting'
+        ORDER BY w.tokenNo ASC LIMIT 40`,
+      [tenantId, key],
+    ),
+    queryOne<any>(
+      `SELECT w.tokenNo, w.tableName
+         FROM RestaurantWaitTicket w
+        WHERE ${cmp("w.tenantId")}
+          AND w.day = (SELECT x.day FROM RestaurantWaitTicket x WHERE ${cmp("x.trackKey")} LIMIT 1)
+          AND w.status IN ('called', 'seated')
+        ORDER BY w.calledAt DESC, w.tokenNo DESC LIMIT 1`,
+      [tenantId, key],
+    ),
+    query<any>(
+      `SELECT w.calledAt
+         FROM RestaurantWaitTicket w
+        WHERE ${cmp("w.tenantId")}
+          AND w.day = (SELECT x.day FROM RestaurantWaitTicket x WHERE ${cmp("x.trackKey")} LIMIT 1)
+          AND w.calledAt IS NOT NULL
+        ORDER BY w.calledAt ASC LIMIT 60`,
+      [tenantId, key],
+    ),
+  ]);
+  const myNo = Number(row.tokenNo) || 0;
+  const ahead = Number(row.ahead) || 0;
+  const perGuest = minutesPerGuest(called.map((item) => item.calledAt));
+  const queue = waiting.slice(0, 12).map((item) => {
+    const name = String(item.name || "").trim();
+    return {
+      tokenNo: Number(item.tokenNo) || 0,
+      initial: (name[0] || "G").toUpperCase(),
+      partySize: Number(item.partySize) || 2,
+      you: Number(item.tokenNo) === myNo,
+    };
+  });
   return {
     ok: true as const,
     name: info.name,
+    phone: info.phone,
+    address: info.address,
+    logo,
+    joinUrl: `${origin()}/wait/${await ensureWaitSlug(tenantId, info.name)}`,
     guest: String(row.name),
-    tokenNo: Number(row.tokenNo) || 0,
+    tokenNo: myNo,
     status: String(row.status),
     tableName: String(row.tableName || ""),
-    ahead: Number(row.ahead) || 0,
+    partySize: Number(row.partySize) || 2,
+    joinedAt: row.createdAt ? new Date(row.createdAt).toISOString() : null,
+    calledAt: row.calledAt ? new Date(row.calledAt).toISOString() : null,
+    ahead,
+    waitingTotal: waiting.length,
+    nowServing: serving ? Number(serving.tokenNo) || 0 : 0,
+    nowServingTable: serving ? String(serving.tableName || "") : "",
+    minutesPerGuest: perGuest,
+    estimateMinutes: ahead * perGuest,
+    queue,
   };
 }
 

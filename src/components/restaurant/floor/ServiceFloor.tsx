@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bell,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
+  Droplets,
   Eye,
   FileText,
+  HandHelping,
   Pencil,
+  Receipt,
   Search,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 
@@ -1023,6 +1028,13 @@ function StaffOrder({ tableId, onClose }: { tableId: string | null; onClose: () 
   );
 }
 
+function requestLook(type: string) {
+  if (type === "bill") return { icon: Receipt, tone: "border-violet-100 bg-violet-50/70", chip: "bg-violet-100 text-violet-700" };
+  if (type === "water") return { icon: Droplets, tone: "border-sky-100 bg-sky-50/70", chip: "bg-sky-100 text-sky-700" };
+  if (type === "cleaning") return { icon: Sparkles, tone: "border-amber-100 bg-amber-50/70", chip: "bg-amber-100 text-amber-700" };
+  return { icon: HandHelping, tone: "border-emerald-100 bg-emerald-50/70", chip: "bg-emerald-100 text-emerald-700" };
+}
+
 function RequestsDesk({
   role,
   userId,
@@ -1050,6 +1062,7 @@ function RequestsDesk({
   >([]);
   const [error, setError] = useState<string | null>(null);
   const [loadedView, setLoadedView] = useState<string | null>(null);
+  const now = useNow(15000);
   const seen = useRef<Set<string>>(new Set());
   const viewRef = useRef(view);
   viewRef.current = view;
@@ -1113,69 +1126,99 @@ function RequestsDesk({
         ) : null}
       </div>
       <Note text={error || missing} />
-      {rows.map((row) => {
-        const tone =
-          row.type === "bill"
-            ? "border-violet-200 bg-violet-50"
-            : row.type === "water"
-              ? "border-sky-200 bg-sky-50"
-              : row.type === "cleaning"
-                ? "border-amber-200 bg-amber-50"
-                : "border-emerald-200 bg-emerald-50";
-        return (
-        <article
-          key={row.id}
-          className={`rounded-3xl border p-4 shadow-sm ${tone} ${
-            row.id === focusId ? "ring-2 ring-orange-300" : ""
-          }`}
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-500">{row.type}</p>
-              <p className="text-base font-bold text-zinc-900">{row.tableName}</p>
-              <p className="text-xs text-zinc-600">{row.note || "No note"}</p>
-            </div>
-            <span className="rounded-full bg-white px-2 py-1 text-[10px] font-bold uppercase">{row.status}</span>
-          </div>
-          <p className="mt-2 text-xs text-zinc-500">
-            {requestLabel(row.type)}
-            {row.orderNo ? ` · #${row.orderNo}` : ""}
-            {[row.guestName, row.guestPhone].filter(Boolean).length
-              ? ` · ${[row.guestName, row.guestPhone].filter(Boolean).join(" · ")}`
-              : ""}
-            {row.assigneeName ? ` · ${row.assigneeName}` : ""}
-          </p>
-          {floorAllows(role, "requests.resolveOne") && row.status !== "resolved" ? (
-            <div className="flex gap-2">
-              {row.status === "open" ? (
-                <button
-                  type="button"
-                  className="rounded-full border px-3 py-1 text-xs font-semibold"
-                  onClick={() =>
-                    void setStaffRequestStatusServerFn({
-                      data: { id: row.id, status: "acknowledged" },
-                    }).then(() => load())
-                  }
-                >
-                  On the way
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="rounded-full bg-orange-500 px-3 py-1 text-xs font-semibold text-white"
-                onClick={() =>
-                  void setStaffRequestStatusServerFn({
-                    data: { id: row.id, status: "resolved" },
-                  }).then(() => load())
-                }
+      {rows.length === 0 ? (
+        <p className="rounded-2xl border border-dashed border-zinc-200 px-4 py-8 text-center text-xs text-zinc-400">
+          {view === "open" ? "No open requests. Tables are all taken care of." : "No requests in the last 7 days."}
+        </p>
+      ) : (
+        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
+          {rows.map((row) => {
+            const look = requestLook(row.type);
+            const Icon = look.icon;
+            const done = row.status === "resolved";
+            return (
+              <article
+                key={row.id}
+                className={`flex flex-col gap-1.5 rounded-2xl border p-3 ${look.tone} ${
+                  done ? "opacity-70" : ""
+                } ${row.id === focusId ? "ring-2 ring-orange-300" : ""}`}
               >
-                Done
-              </button>
-            </div>
-          ) : null}
-        </article>
-        );
-      })}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-zinc-500">
+                    <span className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${look.chip}`}>
+                      <Icon className="h-3.5 w-3.5" />
+                    </span>
+                    <span className="truncate">{requestLabel(row.type)}</span>
+                  </span>
+                  <span
+                    className={`shrink-0 rounded-full px-2 py-0.5 text-[9px] font-bold uppercase ${
+                      row.status === "open"
+                        ? "bg-white/80 text-orange-700"
+                        : row.status === "acknowledged"
+                          ? "bg-white/80 text-sky-700"
+                          : "bg-white/60 text-emerald-700"
+                    }`}
+                  >
+                    {row.status === "acknowledged" ? "On the way" : row.status}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2">
+                  <p className="truncate text-sm font-bold text-zinc-900">{row.tableName}</p>
+                  <span className="shrink-0 text-[10px] font-semibold text-zinc-400">
+                    {row.createdAt ? formatAge(ageOf(row.createdAt, now)) : ""}
+                  </span>
+                </div>
+                {row.note ? <p className="line-clamp-2 text-[11px] text-zinc-600">{row.note}</p> : null}
+                {[
+                  row.orderNo ? `#${row.orderNo}` : "",
+                  row.guestName ?? "",
+                  row.guestPhone ?? "",
+                  row.assigneeName ? `Waiter ${row.assigneeName}` : "",
+                ].some(Boolean) ? (
+                  <p className="truncate text-[10px] text-zinc-500">
+                    {[
+                      row.orderNo ? `#${row.orderNo}` : "",
+                      row.guestName ?? "",
+                      row.guestPhone ?? "",
+                      row.assigneeName ? `Waiter ${row.assigneeName}` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </p>
+                ) : null}
+                {floorAllows(role, "requests.resolveOne") && !done ? (
+                  <div className="mt-auto flex gap-1.5 pt-1">
+                    {row.status === "open" ? (
+                      <button
+                        type="button"
+                        className="flex-1 cursor-pointer rounded-full border border-white/80 bg-white/70 px-2.5 py-1 text-[11px] font-semibold text-zinc-700"
+                        onClick={() =>
+                          void setStaffRequestStatusServerFn({
+                            data: { id: row.id, status: "acknowledged" },
+                          }).then(() => load())
+                        }
+                      >
+                        On the way
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="flex-1 cursor-pointer rounded-full bg-orange-500 px-2.5 py-1 text-[11px] font-semibold text-white"
+                      onClick={() =>
+                        void setStaffRequestStatusServerFn({
+                          data: { id: row.id, status: "resolved" },
+                        }).then(() => load())
+                      }
+                    >
+                      Done
+                    </button>
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
@@ -1747,18 +1790,15 @@ function CollectBill({
             </label>
             <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
               Method
-              <select
-                value={method}
-                onChange={(event) => setMethod(event.target.value)}
-                aria-label="Payment method"
-                className={inputClass}
-              >
-                {methods.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </select>
+              <div className="mt-1">
+                <PickMenu
+                  block
+                  value={method}
+                  options={methods.map((item) => ({ value: item, label: item }))}
+                  label="Payment method"
+                  onChange={setMethod}
+                />
+              </div>
             </label>
           </div>
           <input
@@ -1949,46 +1989,17 @@ function PaymentsBoard({ role }: { role: string }) {
           </article>
         ))}
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <select
-          value={range}
-          onChange={(event) => setRange(event.target.value)}
-          aria-label="Date range"
-          className="rounded-full border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700 focus:border-zinc-400 focus:outline-none"
-        >
-          <option value="today">Today</option>
-          <option value="7">Last 7 days</option>
-          <option value="30">Last 30 days</option>
-          <option value="90">Last 90 days</option>
-          <option value="custom">Custom range</option>
-        </select>
-        {range === "custom" ? (
-          <>
-            <DatePick label="From" value={fromDate} max={toDate} onChange={setFromDate} />
-            <DatePick label="To" value={toDate} min={fromDate} onChange={setToDate} />
-          </>
-        ) : null}
-      </div>
       {payments && payments.ok ? (
         <>
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-            {payments.totals.length === 0 ? (
-              <p className="text-xs text-zinc-400">No collections in this range.</p>
-            ) : null}
-            {payments.totals.map((row, index) => (
-              <div
-                key={row.method}
-                className="rounded-2xl border border-white p-3 shadow-sm"
-                style={{ background: ["#e0f2fe", "#d1fae5", "#fef3c7", "#ede9fe", "#ffe4e6"][index % 5] }}
-              >
-                <p className="text-[10px] font-bold uppercase text-zinc-400">{row.method}</p>
-                <p className="text-sm font-semibold">{formatMoney(row.total, payments.currency)}</p>
-              </div>
-            ))}
-          </div>
           <PaymentsTable
             data={payments}
             role={role}
+            range={range}
+            onRange={setRange}
+            fromDate={fromDate}
+            toDate={toDate}
+            onFromDate={setFromDate}
+            onToDate={setToDate}
             onView={(orderId) => setOpenId(orderId)}
             onBill={(orderId) => void billPdf(orderId)}
             onChanged={() => {
@@ -2219,15 +2230,114 @@ function phoneDigits(value: string) {
   return value.replace(/[^\d]/g, "");
 }
 
+const RANGE_OPTIONS = [
+  { value: "today", label: "Today" },
+  { value: "7", label: "Last 7 days" },
+  { value: "30", label: "Last 30 days" },
+  { value: "90", label: "Last 90 days" },
+  { value: "custom", label: "Custom range" },
+];
+
+function PickMenu({
+  value,
+  options,
+  onChange,
+  label,
+  block,
+}: {
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (value: string) => void;
+  label: string;
+  block?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const current = options.find((option) => option.value === value);
+  return (
+    <div className={block ? "w-full" : undefined}>
+      <button
+        type="button"
+        aria-label={label}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((state) => !state)}
+        className={`flex cursor-pointer items-center justify-between gap-2 rounded-full border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700 ${
+          block ? "w-full" : ""
+        }`}
+      >
+        <span className="capitalize">{current?.label ?? value}</span>
+        <ChevronDown className="h-3 w-3 text-zinc-400" />
+      </button>
+      <FloatingMenu
+        open={open}
+        onClose={() => setOpen(false)}
+        matchWidth={!!block}
+        menuWidth={block ? undefined : 180}
+        estimatedHeight={Math.min(280, options.length * 36 + 12)}
+        className="max-h-72 overflow-y-auto rounded-2xl border border-zinc-200 bg-white p-1.5 shadow-xl"
+      >
+        {options.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            role="option"
+            aria-selected={option.value === value}
+            onClick={() => {
+              onChange(option.value);
+              setOpen(false);
+            }}
+            className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs font-semibold capitalize hover:bg-zinc-100 ${
+              option.value === value ? "bg-zinc-50 text-zinc-950" : "text-zinc-700"
+            }`}
+          >
+            {option.label}
+            {option.value === value ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : null}
+          </button>
+        ))}
+      </FloatingMenu>
+    </div>
+  );
+}
+
+const METHOD_FILTER_OPTIONS = [
+  { value: "all", label: "All methods" },
+  ...PAYMENT_METHODS.map((item) => ({ value: item, label: item })),
+];
+const METHOD_OPTIONS = PAYMENT_METHODS.map((item) => ({ value: item, label: item }));
+const STATUS_OPTIONS = [
+  { value: "all", label: "All statuses" },
+  { value: "received", label: "Received" },
+  { value: "deleted", label: "Deleted" },
+];
+const SORT_OPTIONS = [
+  { value: "newest", label: "Newest first" },
+  { value: "oldest", label: "Oldest first" },
+  { value: "highest", label: "Highest amount" },
+  { value: "lowest", label: "Lowest amount" },
+];
+const PAGE_SIZE_OPTIONS = PAGE_SIZES.map((size) => ({ value: String(size), label: `${size} per page` }));
+
 function PaymentsTable({
   data,
   role,
+  range,
+  onRange,
+  fromDate,
+  toDate,
+  onFromDate,
+  onToDate,
   onView,
   onBill,
   onChanged,
 }: {
   data: PaymentsResult;
   role: string;
+  range: string;
+  onRange: (value: string) => void;
+  fromDate: string;
+  toDate: string;
+  onFromDate: (iso: string) => void;
+  onToDate: (iso: string) => void;
   onView: (orderId: string) => void;
   onBill: (orderId: string) => void;
   onChanged: () => void;
@@ -2404,41 +2514,32 @@ function PaymentsTable({
             className={`${fieldClass} w-full pl-8`}
           />
         </label>
-        <select
+        <PickMenu value={range} options={RANGE_OPTIONS} onChange={onRange} label="Date range" />
+        {range === "custom" ? (
+          <>
+            <DatePick label="From" value={fromDate} max={toDate} onChange={onFromDate} />
+            <DatePick label="To" value={toDate} min={fromDate} onChange={onToDate} />
+          </>
+        ) : null}
+        <PickMenu
           value={method}
-          onChange={(event) => {
-            setMethod(event.target.value);
+          options={METHOD_FILTER_OPTIONS}
+          label="Filter by method"
+          onChange={(next) => {
+            setMethod(next);
             setPage(1);
           }}
-          aria-label="Filter by method"
-          className={fieldClass}
-        >
-          <option value="all">All methods</option>
-          {PAYMENT_METHODS.map((item) => (
-            <option key={item} value={item}>
-              {item}
-            </option>
-          ))}
-        </select>
-        <select
+        />
+        <PickMenu
           value={status}
-          onChange={(event) => {
-            setStatus(event.target.value);
+          options={STATUS_OPTIONS}
+          label="Filter by status"
+          onChange={(next) => {
+            setStatus(next);
             setPage(1);
           }}
-          aria-label="Filter by status"
-          className={fieldClass}
-        >
-          <option value="all">All statuses</option>
-          <option value="received">Received</option>
-          <option value="deleted">Deleted</option>
-        </select>
-        <select value={sort} onChange={(event) => setSort(event.target.value)} aria-label="Sort" className={fieldClass}>
-          <option value="newest">Newest first</option>
-          <option value="oldest">Oldest first</option>
-          <option value="highest">Highest amount</option>
-          <option value="lowest">Lowest amount</option>
-        </select>
+        />
+        <PickMenu value={sort} options={SORT_OPTIONS} onChange={setSort} label="Sort" />
         <ExportMenu filename="restaurant-payments" rows={exportRows()} />
         {filtered ? (
           <button
@@ -2592,21 +2693,15 @@ function PaymentsTable({
           {data.payments.length >= 200 ? " · showing the latest 200, narrow the date range for older ones" : ""}
         </p>
         <div className="flex items-center gap-2">
-          <select
-            value={pageSize}
-            onChange={(event) => {
-              setPageSize(Number(event.target.value));
+          <PickMenu
+            value={String(pageSize)}
+            options={PAGE_SIZE_OPTIONS}
+            label="Rows per page"
+            onChange={(next) => {
+              setPageSize(Number(next));
               setPage(1);
             }}
-            aria-label="Rows per page"
-            className={fieldClass}
-          >
-            {PAGE_SIZES.map((size) => (
-              <option key={size} value={size}>
-                {size} per page
-              </option>
-            ))}
-          </select>
+          />
           <button
             type="button"
             disabled={current <= 1}
@@ -2650,18 +2745,15 @@ function PaymentsTable({
             </label>
             <label className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
               Method
-              <select
-                value={form.method}
-                onChange={(event) => setForm({ ...form, method: event.target.value })}
-                aria-label="Payment method"
-                className="mt-1 w-full rounded-full border border-zinc-200 px-3 py-2 text-xs font-semibold text-zinc-800 focus:border-zinc-400 focus:outline-none"
-              >
-                {PAYMENT_METHODS.map((item) => (
-                  <option key={item} value={item}>
-                    {item}
-                  </option>
-                ))}
-              </select>
+              <div className="mt-1">
+                <PickMenu
+                  block
+                  value={form.method}
+                  options={METHOD_OPTIONS}
+                  label="Payment method"
+                  onChange={(next) => setForm({ ...form, method: next })}
+                />
+              </div>
             </label>
           </div>
           <label className="mt-3 block text-[10px] font-bold uppercase tracking-wider text-zinc-400">
