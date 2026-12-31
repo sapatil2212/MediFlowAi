@@ -187,6 +187,14 @@ class StaffApi {
     }
   }
 
+  /// Authenticated JSON call for the waiter screens.
+  Future<Map<String, Object?>> call(
+    String method,
+    String path, {
+    required String token,
+    Map<String, Object?>? body,
+  }) => _send(method: method, path: path, token: token, body: body);
+
   Future<Map<String, Object?>> _send({
     required String method,
     required String path,

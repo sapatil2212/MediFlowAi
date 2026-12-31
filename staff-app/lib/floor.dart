@@ -1,0 +1,247 @@
+import 'staff_api.dart';
+
+int _int(Object? value) => value is num ? value.toInt() : int.tryParse('$value') ?? 0;
+String _str(Object? value) => value == null ? '' : value.toString();
+List<Map<String, Object?>> _list(Object? value) => value is List
+    ? value.whereType<Map>().map((item) => Map<String, Object?>.from(item)).toList()
+    : <Map<String, Object?>>[];
+
+bool isFloorRole(String role) => role == 'resto_waiter' || role == 'resto_manager' || role == 'resto_floor';
+
+class FloorTable {
+  FloorTable(Map<String, Object?> json)
+    : id = _str(json['id']),
+      name = _str(json['name']),
+      area = _str(json['area']),
+      seats = _int(json['seats']),
+      enabled = json['enabled'] != false,
+      status = _str(json['status']),
+      activeOrders = _int(json['activeOrders']),
+      openMinor = _int(json['openMinor']);
+
+  final String id;
+  final String name;
+  final String area;
+  final int seats;
+  final bool enabled;
+  final String status;
+  final int activeOrders;
+  final int openMinor;
+}
+
+class TablesData {
+  TablesData(Map<String, Object?> json)
+    : currency = _str(json['currency']).isEmpty ? 'INR' : _str(json['currency']),
+      tables = _list(json['tables']).map(FloorTable.new).toList();
+
+  final String currency;
+  final List<FloorTable> tables;
+}
+
+class KitchenItem {
+  KitchenItem(Map<String, Object?> json)
+    : name = _str(json['name']),
+      quantity = _int(json['quantity']),
+      note = _str(json['note']),
+      diet = _str(json['diet']);
+
+  final String name;
+  final int quantity;
+  final String note;
+  final String diet;
+}
+
+class KitchenTicket {
+  KitchenTicket(Map<String, Object?> json)
+    : id = _str(json['id']),
+      orderNo = _int(json['orderNo']),
+      table = _str(json['table']),
+      lane = _str(json['lane']),
+      note = _str(json['note']),
+      ageMinutes = _int(json['ageMinutes']),
+      delayMinutes = json['delayMinutes'] == null ? null : _int(json['delayMinutes']),
+      items = _list(json['items']).map(KitchenItem.new).toList();
+
+  final String id;
+  final int orderNo;
+  final String table;
+  final String lane;
+  final String note;
+  final int ageMinutes;
+  final int? delayMinutes;
+  final List<KitchenItem> items;
+}
+
+class WaitTicket {
+  WaitTicket(Map<String, Object?> json)
+    : id = _str(json['id']),
+      tokenNo = _int(json['tokenNo']),
+      name = _str(json['name']),
+      phone = _str(json['phone']),
+      status = _str(json['status']),
+      partySize = _int(json['partySize']),
+      tableName = _str(json['tableName']),
+      createdAt = DateTime.tryParse(_str(json['createdAt'])),
+      calledAt = DateTime.tryParse(_str(json['calledAt']));
+
+  final String id;
+  final int tokenNo;
+  final String name;
+  final String phone;
+  final String status;
+  final int partySize;
+  final String tableName;
+  final DateTime? createdAt;
+  final DateTime? calledAt;
+}
+
+class Dish {
+  Dish(Map<String, Object?> json)
+    : id = _str(json['id']),
+      name = _str(json['name']),
+      description = _str(json['description']),
+      priceMinor = _int(json['priceMinor']),
+      diet = _str(json['diet']),
+      prepMinutes = json['prepMinutes'] == null ? null : _int(json['prepMinutes']),
+      photoUrl = _str(json['photoUrl']).isEmpty ? null : _str(json['photoUrl']),
+      available = json['available'] != false,
+      chefsPick = json['chefsPick'] == true,
+      categoryId = json['categoryId'] == null ? null : _str(json['categoryId']);
+
+  final String id;
+  final String name;
+  final String description;
+  final int priceMinor;
+  final String diet;
+  final int? prepMinutes;
+  final String? photoUrl;
+  final bool available;
+  final bool chefsPick;
+  final String? categoryId;
+}
+
+class MenuCategory {
+  MenuCategory(Map<String, Object?> json) : id = _str(json['id']), name = _str(json['name']);
+
+  final String id;
+  final String name;
+}
+
+class MenuData {
+  MenuData(Map<String, Object?> json)
+    : currency = _str(json['currency']).isEmpty ? 'INR' : _str(json['currency']),
+      categories = _list(json['categories']).map(MenuCategory.new).toList(),
+      dishes = _list(json['dishes']).map(Dish.new).toList();
+
+  final String currency;
+  final List<MenuCategory> categories;
+  final List<Dish> dishes;
+}
+
+class TableQr {
+  TableQr(Map<String, Object?> json)
+    : id = _str(json['id']),
+      name = _str(json['name']),
+      area = _str(json['area']),
+      url = _str(json['url']);
+
+  final String id;
+  final String name;
+  final String area;
+  final String url;
+}
+
+class QrData {
+  QrData(Map<String, Object?> json)
+    : restaurantName = _str(json['restaurantName']),
+      codes = _list(json['codes']).map(TableQr.new).toList(),
+      wifiName = json['wifi'] is Map ? _str((json['wifi'] as Map)['ssid']) : '',
+      wifiPassword = json['wifi'] is Map ? _str((json['wifi'] as Map)['password']) : '';
+
+  final String restaurantName;
+  final List<TableQr> codes;
+  final String wifiName;
+  final String wifiPassword;
+}
+
+class CallRequest {
+  CallRequest(Map<String, Object?> json)
+    : id = _str(json['id']),
+      table = _str(json['table']),
+      type = _str(json['type']),
+      note = _str(json['note']),
+      status = _str(json['status']),
+      createdAt = DateTime.tryParse(_str(json['createdAt'])),
+      assigneeName = _str(json['assigneeName']),
+      alert = json['alert'] == true;
+
+  final String id;
+  final String table;
+  final String type;
+  final String note;
+  final String status;
+  final DateTime? createdAt;
+  final String assigneeName;
+  final bool alert;
+
+  String get label => switch (type) {
+    'waiter' => 'Calling the waiter',
+    'bill' => 'Asking for the bill',
+    'water' => 'Needs water',
+    'cleaning' => 'Table cleaning',
+    _ => 'Needs help',
+  };
+}
+
+class HomeData {
+  HomeData(Map<String, Object?> json)
+    : restaurantName = _str(json['restaurantName']),
+      openCalls = _int(json['openCalls']),
+      tablesTotal = _int((json['tables'] as Map?)?['total']),
+      tablesOccupied = _int((json['tables'] as Map?)?['occupied']),
+      tablesAvailable = _int((json['tables'] as Map?)?['available']),
+      kitchenNew = _int((json['kitchen'] as Map?)?['new']),
+      kitchenPreparing = _int((json['kitchen'] as Map?)?['preparing']),
+      kitchenReady = _int((json['kitchen'] as Map?)?['ready']);
+
+  final String restaurantName;
+  final int openCalls;
+  final int tablesTotal;
+  final int tablesOccupied;
+  final int tablesAvailable;
+  final int kitchenNew;
+  final int kitchenPreparing;
+  final int kitchenReady;
+}
+
+/// Thin typed wrapper over the waiter endpoints.
+class FloorApi {
+  FloorApi(this.api, this.token);
+
+  final StaffApi api;
+  final String token;
+
+  static const _base = '/api/staff/restaurant';
+
+  Future<Map<String, Object?>> _get(String route) => api.call('GET', '$_base/$route', token: token);
+
+  Future<HomeData> home() async => HomeData(await _get('home'));
+  Future<TablesData> tables() async => TablesData(await _get('tables'));
+  Future<List<KitchenTicket>> kitchen() async =>
+      _list((await _get('kitchen'))['tickets']).map(KitchenTicket.new).toList();
+  Future<List<WaitTicket>> waiting() async =>
+      _list((await _get('waiting'))['tickets']).map(WaitTicket.new).toList();
+  Future<MenuData> menu() async => MenuData(await _get('menu'));
+  Future<QrData> qr() async => QrData(await _get('qr'));
+  Future<List<CallRequest>> calls() async =>
+      _list((await _get('calls'))['requests']).map(CallRequest.new).toList();
+
+  Future<void> setCall(String id, String status) async {
+    await api.call(
+      'POST',
+      '$_base/calls',
+      token: token,
+      body: {'id': id, 'status': status},
+    );
+  }
+}

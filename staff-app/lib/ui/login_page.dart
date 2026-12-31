@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../staff_api.dart';
+import 'glass.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key, required this.api, required this.onSignedIn});
@@ -33,6 +34,7 @@ class _LoginPageState extends State<LoginPage> {
       setState(() => _error = 'Enter the email or phone and the password.');
       return;
     }
+    FocusScope.of(context).unfocus();
     setState(() {
       _busy = true;
       _error = null;
@@ -51,111 +53,102 @@ class _LoginPageState extends State<LoginPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Image.asset('assets/bmt-logo.png', height: 72),
-                  const SizedBox(height: 22),
-                  const Text(
-                    'Staff sign in',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 28,
-                      fontWeight: FontWeight.w700,
-                      color: Color(0xFF00246D),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Use the same email or phone and password you already use to sign in as staff.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 15, height: 1.4, color: Color(0xFF3E4C66)),
-                  ),
-                  const SizedBox(height: 28),
-                  TextField(
-                    controller: _username,
-                    enabled: !_busy,
-                    keyboardType: TextInputType.emailAddress,
-                    textInputAction: TextInputAction.next,
-                    autocorrect: false,
-                    decoration: const InputDecoration(
-                      labelText: 'Email or phone',
-                      prefixIcon: Icon(Icons.badge_outlined),
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  TextField(
-                    controller: _password,
-                    enabled: !_busy,
-                    obscureText: _obscure,
-                    textInputAction: TextInputAction.done,
-                    onSubmitted: (_) => _busy ? null : _submit(),
-                    decoration: InputDecoration(
-                      labelText: 'Password',
-                      prefixIcon: const Icon(Icons.lock_outline),
-                      suffixIcon: IconButton(
-                        onPressed: () => setState(() => _obscure = !_obscure),
-                        icon: Icon(_obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+      body: AuroraBackground(
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 28),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Image.asset('assets/bmt-logo.png', height: 64),
+                    const SizedBox(height: 26),
+                    GlassCard(
+                      radius: 30,
+                      padding: const EdgeInsets.fromLTRB(22, 26, 22, 22),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          const Text(
+                            'Staff sign in',
+                            style: TextStyle(
+                              fontSize: 28,
+                              fontWeight: FontWeight.w900,
+                              color: Palette.ink,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          const Text(
+                            'Use the same email or phone and password you use for BookMyTime.',
+                            style: TextStyle(fontSize: 14.5, height: 1.4, color: Palette.muted),
+                          ),
+                          const SizedBox(height: 22),
+                          TextField(
+                            controller: _username,
+                            enabled: !_busy,
+                            keyboardType: TextInputType.emailAddress,
+                            textInputAction: TextInputAction.next,
+                            autocorrect: false,
+                            decoration: const InputDecoration(
+                              labelText: 'Email or phone',
+                              prefixIcon: Icon(Icons.person_outline_rounded),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          TextField(
+                            controller: _password,
+                            enabled: !_busy,
+                            obscureText: _obscure,
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) => _busy ? null : _submit(),
+                            decoration: InputDecoration(
+                              labelText: 'Password',
+                              prefixIcon: const Icon(Icons.lock_outline_rounded),
+                              suffixIcon: IconButton(
+                                onPressed: () => setState(() => _obscure = !_obscure),
+                                icon: Icon(
+                                  _obscure
+                                      ? Icons.visibility_outlined
+                                      : Icons.visibility_off_outlined,
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (_error != null) ...[
+                            const SizedBox(height: 14),
+                            Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: Palette.red.withValues(alpha: 0.10),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(color: Palette.red.withValues(alpha: 0.35)),
+                              ),
+                              child: Text(
+                                _error!,
+                                style: const TextStyle(color: Color(0xFF8A241C), height: 1.35),
+                              ),
+                            ),
+                          ],
+                          const SizedBox(height: 20),
+                          GradientButton(label: 'Sign in', busy: _busy, onPressed: _submit),
+                        ],
                       ),
                     ),
-                  ),
-                  if (_error != null) ...[
-                    const SizedBox(height: 14),
-                    _ErrorNote(message: _error!),
-                  ],
-                  const SizedBox(height: 18),
-                  FilledButton(
-                    onPressed: _busy ? null : _submit,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFF0059C6),
-                      minimumSize: const Size.fromHeight(52),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    const SizedBox(height: 18),
+                    const Text(
+                      'Sign in once on this phone. Your password is never saved.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 13, height: 1.4, color: Palette.muted),
                     ),
-                    child: _busy
-                        ? const SizedBox(
-                            width: 22,
-                            height: 22,
-                            child: CircularProgressIndicator(strokeWidth: 2.4, color: Colors.white),
-                          )
-                        : const Text('Sign in', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-                  ),
-                  const SizedBox(height: 18),
-                  const Text(
-                    'Sign in once on this phone. The session stays here until it ends or you sign out. The password is not saved.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 13, height: 1.4, color: Color(0xFF5C6B84)),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
         ),
       ),
-    );
-  }
-}
-
-class _ErrorNote extends StatelessWidget {
-  const _ErrorNote({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFFF1F0),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFFF3C1BC)),
-      ),
-      child: Text(message, style: const TextStyle(color: Color(0xFF8A241C), height: 1.35)),
     );
   }
 }

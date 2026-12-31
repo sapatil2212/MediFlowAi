@@ -1,0 +1,434 @@
+/**
+ * Waiter app API: read-only restaurant floor screens plus the customer
+ * "call waiter" alert. Auth is the same bearer token /api/staff/login issues.
+ *
+ * Routes (all under /api/staff/restaurant):
+ *   GET  /home      counts for the home screen
+ *   GET  /tables    tables with live status
+ *   GET  /kitchen   active kitchen tickets by lane
+ *   GET  /waiting   today's waiting line
+ *   GET  /menu      categories and dishes
+ *   GET  /qr        table QR links
+ *   GET  /calls     open customer calls (the app polls this for the alert)
+ *   POST /calls     { id, status: "acknowledged" | "resolved" }
+ */
+
+const PREFIX = "/api/staff/restaurant/";
+const PROFESSION_RESTAURANT = "Restaurant and dining";
+const FLOOR_ROLES = new Set(["resto_waiter", "resto_manager", "resto_floor"]);
+const ACTIVE_STATUSES = ["placed", "accepted", "preparing", "ready", "served"] as const;
+const KITCHEN_STATUSES = ["placed", "accepted", "preparing", "ready"] as const;
+
+export type FloorDb = {
+  query: <T = any>(sql: string, params?: any[]) => Promise<T[]>;
+  queryOne: <T = any>(sql: string, params?: any[]) => Promise<T | null>;
+  execute: (sql: string, params?: any[]) => Promise<{ affectedRows?: number } | unknown>;
+};
+
+export type FloorDeps = {
+  db: FloorDb;
+  waitDesk: (actorId: string, tenantId: string) => Promise<any>;
+  origin: () => string;
+  now?: () => Date;
+};
+
+type Floor = { id: string; name: string; role: string; tenantId: string };
+
+export function createFloorHandler(deps: FloorDeps) {
+  return async function handleFloorRequest(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (!url.pathname.startsWith(PREFIX)) return json(404, { ok: false, message: "Not found" });
+    const route = url.pathname.slice(PREFIX.length).replace(/\/+$/, "");
+
+    const who = await resolveFloor(deps.db, request);
+    if (who instanceof Response) return who;
+
+    try {
+      if (request.method === "GET") {
+        switch (route) {
+          case "home":
+            return json(200, { ok: true, ...(await home(deps, who)) });
+          case "tables":
+            return json(200, { ok: true, ...(await tables(deps.db, who)) });
+          case "kitchen":
+            return json(200, { ok: true, ...(await kitchen(deps, who)) });
+          case "waiting":
+            return json(200, { ok: true, ...(await waiting(deps, who)) });
+          case "menu":
+            return json(200, { ok: true, ...(await menu(deps.db, who)) });
+          case "qr":
+            return json(200, { ok: true, ...(await qr(deps, who)) });
+          case "calls":
+            return json(200, { ok: true, ...(await calls(deps, who)) });
+        }
+      }
+      if (request.method === "POST" && route === "calls") {
+        return await setCallStatus(deps.db, who, request);
+      }
+    } catch (error) {
+      console.error("[StaffMobile] floor request failed:", route, error instanceof Error ? error.message : error);
+      return json(500, { ok: false, message: "Could not load this screen. Try again." });
+    }
+    return json(404, { ok: false, message: "Not found" });
+  };
+}
+
+export async function handleFloorRequest(request: Request): Promise<Response> {
+  const db = await import("./db");
+  const { getWaitDesk } = await import("./restaurant-wait.impl");
+  return createFloorHandler({
+    db: { query: db.query, queryOne: db.queryOne, execute: db.execute },
+    waitDesk: getWaitDesk,
+    origin: publicOrigin,
+  })(request);
+}
+
+function publicOrigin(): string {
+  const configured = String(process.env.APP_ORIGIN || process.env.PUBLIC_ORIGIN || "")
+    .trim()
+    .replace(/\/+$/, "");
+  return configured || "https://bookmytime.tech";
+}
+
+async function resolveFloor(db: FloorDb, request: Request): Promise<Floor | Response> {
+  const header = request.headers.get("authorization") || "";
+  const match = /^Bearer\s+([a-f0-9]{64})$/i.exec(header.trim());
+  if (!match) return json(401, { ok: false, message: "Sign in again." });
+
+  const row = await db.queryOne<any>(
+    `SELECT su.id, su.name, su.role, su.tenantId, su.isActive,
+            u.profession, u.subscriptionStatus, u.subscriptionExpiresAt
+     FROM SubUserSession ss
+     JOIN SubUser su ON ss.subUserId = su.id
+     JOIN User u ON su.tenantId COLLATE utf8mb4_unicode_ci = u.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE ss.token = ? AND ss.expiresAt > ?
+     LIMIT 1`,
+    [match[1].toLowerCase(), new Date()],
+  );
+  if (!row || !row.isActive) return json(401, { ok: false, message: "Sign in again." });
+  if (row.subscriptionStatus === "Cancelled" || row.subscriptionStatus === "PaymentPending") {
+    return json(403, { ok: false, message: "This workspace is not active." });
+  }
+  if (row.subscriptionExpiresAt && new Date(row.subscriptionExpiresAt) < new Date()) {
+    return json(403, { ok: false, message: "The clinic subscription has expired." });
+  }
+  if (String(row.profession || "").trim() !== PROFESSION_RESTAURANT) {
+    return json(403, { ok: false, message: "This area is for restaurants." });
+  }
+  if (!FLOOR_ROLES.has(String(row.role))) {
+    return json(403, { ok: false, message: "This login does not have the restaurant floor." });
+  }
+  return {
+    id: String(row.id),
+    name: String(row.name || ""),
+    role: String(row.role),
+    tenantId: String(row.tenantId),
+  };
+}
+
+function num(value: unknown): number {
+  const parsed = Number(value ?? 0);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function iso(value: unknown): string | null {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isFinite(date.getTime()) ? date.toISOString() : null;
+}
+
+async function currencyFor(db: FloorDb, tenantId: string): Promise<string> {
+  try {
+    const row = await db.queryOne<any>(
+      "SELECT currency FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1",
+      [tenantId],
+    );
+    return String(row?.currency || "INR").slice(0, 8) || "INR";
+  } catch {
+    return "INR";
+  }
+}
+
+async function venueName(db: FloorDb, tenantId: string): Promise<string> {
+  const row = await db.queryOne<any>(
+    `SELECT clinicName FROM User WHERE tenantId COLLATE utf8mb4_unicode_ci = ? ORDER BY createdAt ASC LIMIT 1`,
+    [tenantId],
+  );
+  return String(row?.clinicName || "Restaurant").trim() || "Restaurant";
+}
+
+async function tables(db: FloorDb, who: Floor) {
+  const marks = ACTIVE_STATUSES.map(() => "?").join(", ");
+  const rows = await db.query<any>(
+    `SELECT t.id, t.name, t.area, t.seatCapacity, t.state, t.floorStatus,
+            (SELECT COUNT(*) FROM RestaurantOrder o
+              WHERE o.tenantId COLLATE utf8mb4_unicode_ci = t.tenantId COLLATE utf8mb4_unicode_ci
+                AND o.tableId = t.id AND o.status IN (${marks})) AS activeOrders,
+            (SELECT COALESCE(SUM(GREATEST(o.totalMinor - o.paidMinor, 0)), 0) FROM RestaurantOrder o
+              WHERE o.tenantId COLLATE utf8mb4_unicode_ci = t.tenantId COLLATE utf8mb4_unicode_ci
+                AND o.tableId = t.id AND o.status IN (${marks})) AS openMinor
+     FROM RestaurantTable t
+     WHERE t.tenantId = ?
+     ORDER BY t.displayOrder, t.name`,
+    [...ACTIVE_STATUSES, ...ACTIVE_STATUSES, who.tenantId],
+  );
+  return {
+    currency: await currencyFor(db, who.tenantId),
+    tables: rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || ""),
+      area: String(row.area || ""),
+      seats: num(row.seatCapacity),
+      enabled: String(row.state || "active") === "active",
+      status: String(row.floorStatus || "available"),
+      activeOrders: num(row.activeOrders),
+      openMinor: num(row.openMinor),
+    })),
+  };
+}
+
+async function kitchen(deps: FloorDeps, who: Floor) {
+  const { db } = deps;
+  const marks = KITCHEN_STATUSES.map(() => "?").join(", ");
+  const orders = await db.query<any>(
+    `SELECT id, orderNo, tableName, service, status, kitchenNote, delayMinutes, createdAt, acceptedAt
+     FROM RestaurantOrder
+     WHERE tenantId = ? AND status IN (${marks})
+     ORDER BY createdAt ASC LIMIT 120`,
+    [who.tenantId, ...KITCHEN_STATUSES],
+  );
+  const ids = orders.map((row) => String(row.id));
+  const lines = ids.length
+    ? await db.query<any>(
+        `SELECT orderId, name, quantity, note, dietType FROM RestaurantOrderLine
+         WHERE orderId IN (${ids.map(() => "?").join(", ")}) ORDER BY batch, name`,
+        ids,
+      )
+    : [];
+  const byOrder = new Map<string, any[]>();
+  for (const line of lines) {
+    const list = byOrder.get(String(line.orderId)) ?? [];
+    list.push({
+      name: String(line.name || ""),
+      quantity: num(line.quantity),
+      note: String(line.note || ""),
+      diet: String(line.dietType || "veg"),
+    });
+    byOrder.set(String(line.orderId), list);
+  }
+  const now = (deps.now ?? (() => new Date()))().getTime();
+  const tickets = orders.map((row) => {
+    const status = String(row.status);
+    const created = row.createdAt instanceof Date ? row.createdAt : new Date(String(row.createdAt));
+    return {
+      id: String(row.id),
+      orderNo: num(row.orderNo),
+      table: tableLabel(row.tableName, String(row.service || "")),
+      status,
+      lane: status === "preparing" ? "preparing" : status === "ready" ? "ready" : "new",
+      note: String(row.kitchenNote || ""),
+      delayMinutes: row.delayMinutes == null ? null : num(row.delayMinutes),
+      createdAt: iso(row.createdAt),
+      ageMinutes: Number.isFinite(created.getTime())
+        ? Math.max(0, Math.floor((now - created.getTime()) / 60000))
+        : 0,
+      items: byOrder.get(String(row.id)) ?? [],
+    };
+  });
+  return { tickets };
+}
+
+function tableLabel(name: unknown, service: string): string {
+  const value = String(name ?? "").trim();
+  if (value) return value;
+  return service === "takeaway" ? "Takeaway" : "Counter";
+}
+
+async function waiting(deps: FloorDeps, who: Floor) {
+  const desk = await deps.waitDesk(who.id, who.tenantId);
+  if (!desk || desk.ok === false) {
+    return { name: "", tickets: [] as unknown[] };
+  }
+  return {
+    name: String(desk.name || ""),
+    tickets: (desk.tickets ?? []).map((ticket: any) => ({
+      id: String(ticket.id),
+      tokenNo: num(ticket.tokenNo),
+      name: String(ticket.name || ""),
+      phone: String(ticket.phone || ""),
+      status: String(ticket.status || "waiting"),
+      partySize: num(ticket.partySize),
+      tableName: String(ticket.tableName || ""),
+      createdAt: ticket.createdAt ?? null,
+      calledAt: ticket.calledAt ?? null,
+    })),
+  };
+}
+
+async function menu(db: FloorDb, who: Floor) {
+  const categories = await db.query<any>(
+    `SELECT id, name, description, displayOrder FROM RestaurantMenuCategory
+     WHERE tenantId = ? ORDER BY displayOrder, name`,
+    [who.tenantId],
+  );
+  const dishes = await db.query<any>(
+    `SELECT id, name, description, priceMinor, state, dietType, prepMinutes, photoUrl, chefsPick,
+            categoryId, displayOrder
+     FROM RestaurantMenuItem WHERE tenantId = ? ORDER BY displayOrder, name`,
+    [who.tenantId],
+  );
+  return {
+    currency: await currencyFor(db, who.tenantId),
+    categories: categories.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || ""),
+      description: String(row.description || ""),
+    })),
+    dishes: dishes.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || ""),
+      description: String(row.description || ""),
+      priceMinor: num(row.priceMinor),
+      diet: String(row.dietType || "veg"),
+      prepMinutes: row.prepMinutes == null ? null : num(row.prepMinutes),
+      photoUrl: row.photoUrl ? String(row.photoUrl) : null,
+      available: String(row.state || "available") === "available",
+      chefsPick: num(row.chefsPick) === 1,
+      categoryId: row.categoryId ? String(row.categoryId) : null,
+    })),
+  };
+}
+
+async function qr(deps: FloorDeps, who: Floor) {
+  const { db } = deps;
+  const rows = await db.query<any>(
+    `SELECT id, name, area, qrToken FROM RestaurantTable
+     WHERE tenantId = ? AND state = 'active' ORDER BY displayOrder, name`,
+    [who.tenantId],
+  );
+  const origin = deps.origin();
+  const settings = await db.queryOne<any>(
+    "SELECT wifiEnabled, wifiSsid, wifiSecurity, wifiPassword FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1",
+    [who.tenantId],
+  );
+  const wifi =
+    settings && num(settings.wifiEnabled) === 1 && settings.wifiSsid
+      ? {
+          ssid: String(settings.wifiSsid),
+          open: settings.wifiSecurity === "open",
+          password: settings.wifiSecurity === "open" ? "" : String(settings.wifiPassword || ""),
+        }
+      : null;
+  return {
+    restaurantName: await venueName(db, who.tenantId),
+    wifi,
+    codes: rows
+      .filter((row) => row.qrToken)
+      .map((row) => ({
+        id: String(row.id),
+        name: String(row.name || ""),
+        area: String(row.area || ""),
+        url: `${origin}/dine/${String(row.qrToken)}`,
+      })),
+  };
+}
+
+async function home(deps: FloorDeps, who: Floor) {
+  const { db } = deps;
+  const [tableData, kitchenData, callData, name] = await Promise.all([
+    tables(db, who),
+    kitchen(deps, who),
+    calls(deps, who),
+    venueName(db, who.tenantId),
+  ]);
+  const active = tableData.tables.filter((table) => table.enabled);
+  return {
+    restaurantName: name,
+    role: who.role,
+    openCalls: callData.requests.filter((request) => request.status === "open").length,
+    myAlerts: callData.requests.filter((request) => request.alert).length,
+    tables: {
+      total: active.length,
+      occupied: active.filter((table) => table.status === "occupied").length,
+      available: active.filter((table) => table.status === "available").length,
+    },
+    kitchen: {
+      new: kitchenData.tickets.filter((ticket) => ticket.lane === "new").length,
+      preparing: kitchenData.tickets.filter((ticket) => ticket.lane === "preparing").length,
+      ready: kitchenData.tickets.filter((ticket) => ticket.lane === "ready").length,
+    },
+  };
+}
+
+async function calls(deps: FloorDeps, who: Floor) {
+  const { db } = deps;
+  const withAssignee = `SELECT r.id, r.tableName, r.requestType, r.note, r.status, r.createdAt,
+            r.assigneeId, s.name AS assigneeName
+     FROM RestaurantStaffRequest r
+     LEFT JOIN SubUser s ON s.id = r.assigneeId
+       AND s.tenantId COLLATE utf8mb4_unicode_ci = r.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE r.tenantId = ? AND r.status IN ('open','acknowledged')
+     ORDER BY r.createdAt ASC LIMIT 100`;
+  const withoutAssignee = `SELECT r.id, r.tableName, r.requestType, r.note, r.status, r.createdAt
+     FROM RestaurantStaffRequest r
+     WHERE r.tenantId = ? AND r.status IN ('open','acknowledged')
+     ORDER BY r.createdAt ASC LIMIT 100`;
+  const rows = await db.query<any>(withAssignee, [who.tenantId]).catch(async (error) => {
+    if (!/unknown column/i.test(error instanceof Error ? error.message : String(error))) throw error;
+    return db.query<any>(withoutAssignee, [who.tenantId]);
+  });
+  return {
+    requests: rows.map((row) => {
+      const assigneeId = row.assigneeId ? String(row.assigneeId) : "";
+      const type = String(row.requestType || "");
+      const open = String(row.status) === "open";
+      // A waiter hears calls assigned to them or to nobody. Managers and floor
+      // staff hear every waiter call.
+      const forMe = who.role === "resto_waiter" ? !assigneeId || assigneeId === who.id : true;
+      return {
+        id: String(row.id),
+        table: String(row.tableName || "Table"),
+        type,
+        note: String(row.note || ""),
+        status: String(row.status),
+        createdAt: iso(row.createdAt),
+        assigneeId,
+        assigneeName: row.assigneeName ? String(row.assigneeName) : "",
+        alert: type === "waiter" && open && forMe,
+      };
+    }),
+  };
+}
+
+async function setCallStatus(db: FloorDb, who: Floor, request: Request): Promise<Response> {
+  let body: { id?: unknown; status?: unknown };
+  try {
+    body = await request.json();
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const id = typeof body.id === "string" ? body.id : "";
+  const status = body.status;
+  if (!id || (status !== "acknowledged" && status !== "resolved")) {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const column = status === "acknowledged" ? "acknowledgedAt" : "resolvedAt";
+  const result = (await db.execute(
+    `UPDATE RestaurantStaffRequest SET status = ?, ${column} = NOW()
+     WHERE tenantId = ? AND id = ? AND status <> 'resolved'
+       AND (status = 'open' OR ? = 'resolved')`,
+    [status, who.tenantId, id, status],
+  )) as { affectedRows?: number };
+  if (!result || !result.affectedRows) {
+    // Someone else already answered it. The alert should stop, not error.
+    return json(200, { ok: true, already: true });
+  }
+  return json(200, { ok: true });
+}
+
+function json(status: number, body: Record<string, unknown>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+  });
+}

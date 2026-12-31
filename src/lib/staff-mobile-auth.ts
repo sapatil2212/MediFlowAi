@@ -22,7 +22,7 @@ export type StaffDb = {
   execute: (sql: string, params?: any[]) => Promise<unknown>;
 };
 
-type MobileRole = "admin" | "reception" | "doctor" | "location";
+type MobileRole = string;
 
 type MobileUser = {
   id: string;
@@ -125,7 +125,7 @@ async function login(db: StaffDb, request: Request): Promise<Response> {
       }
       const blocked = workspaceBlock(staff, "staff");
       if (blocked) return blocked;
-      const role = staff.role === "doctor" ? "doctor" : "reception";
+      const role = mobileStaffRole(staff.role);
       const issued = await issueToken(db, "SubUserSession", "subUserId", staff.id);
       clearAttempts(clientKey(request));
       return json(200, {
@@ -241,7 +241,7 @@ async function currentSession(db: StaffDb, request: Request): Promise<Response> 
         name: staff.name || "",
         email: staff.email || "",
         phone: staff.phone || null,
-        role: staff.role === "doctor" ? "doctor" : "reception",
+        role: mobileStaffRole(staff.role),
         clinicName: staff.clinicName || "",
         profession: staff.profession || null,
         plan: staff.subscriptionPlan || null,
@@ -292,6 +292,13 @@ async function logout(db: StaffDb, request: Request): Promise<Response> {
     await db.execute("DELETE FROM LocationSession WHERE token = ?", [token]);
   }
   return json(200, { ok: true });
+}
+
+/** Keeps restaurant floor roles (resto_waiter, ...) so the app can open the waiter screens. */
+export function mobileStaffRole(role: unknown): string {
+  const value = String(role ?? "");
+  if (value === "doctor" || value.startsWith("resto_")) return value;
+  return "reception";
 }
 
 function userFromOwner(row: any): MobileUser {

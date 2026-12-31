@@ -91,6 +91,11 @@ export default {
         return handleStaffMobileRequest(request);
       }
 
+      if (url.pathname.startsWith("/api/staff/restaurant/")) {
+        const { handleFloorRequest } = await import("./lib/staff-mobile-restaurant");
+        return handleFloorRequest(request);
+      }
+
       if (request.method === "GET" && url.pathname === "/api/public/queue/events") {
         const room = url.searchParams.get("room") || "";
         if (!/^qd:[a-f0-9]{40}$/.test(room)) {

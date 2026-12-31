@@ -1,12 +1,17 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
+import 'floor.dart';
 import 'session_store.dart';
 import 'staff_api.dart';
+import 'ui/glass.dart';
 import 'ui/login_page.dart';
+import 'ui/waiter/waiter_shell.dart';
 import 'ui/welcome_page.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  FlutterForegroundTask.initCommunicationPort();
   runApp(const StaffApp());
 }
 
@@ -18,20 +23,7 @@ class StaffApp extends StatelessWidget {
     return MaterialApp(
       title: 'BookMyTime Staff',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF0059C6),
-          primary: const Color(0xFF0059C6),
-          surface: const Color(0xFFF4F7FB),
-        ),
-        scaffoldBackgroundColor: const Color(0xFFF4F7FB),
-        inputDecorationTheme: InputDecorationTheme(
-          filled: true,
-          fillColor: Colors.white,
-          border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
-        ),
-      ),
+      theme: buildStaffTheme(),
       home: StaffGate(api: StaffApi(), store: SessionStore()),
     );
   }
@@ -85,6 +77,7 @@ class _StaffGateState extends State<StaffGate> {
         });
       }
     } on StaffApiException {
+      // Offline at launch: keep the saved session so alerts resume when the network returns.
       if (mounted) {
         setState(() {
           _session = saved;
@@ -106,16 +99,33 @@ class _StaffGateState extends State<StaffGate> {
     if (mounted) setState(() => _session = null);
   }
 
+  /// The server no longer accepts this session (expired, switched off, or signed out elsewhere).
+  Future<void> _sessionEnded() async {
+    await widget.store.clear();
+    if (mounted && _session != null) setState(() => _session = null);
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!_ready) {
       return const Scaffold(
-        body: Center(child: CircularProgressIndicator(color: Color(0xFF0059C6))),
+        body: AuroraBackground(
+          child: Center(child: CircularProgressIndicator(color: Palette.violet)),
+        ),
       );
     }
     final session = _session;
     if (session == null) {
       return LoginPage(api: widget.api, onSignedIn: _signedIn);
+    }
+    if (isFloorRole(session.profile.role)) {
+      return WaiterShell(
+        key: ValueKey(session.token),
+        api: widget.api,
+        session: session,
+        onSignOut: _signOut,
+        onSessionEnded: _sessionEnded,
+      );
     }
     return WelcomePage(session: session, onSignOut: _signOut);
   }
