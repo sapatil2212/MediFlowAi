@@ -80,6 +80,17 @@ export default {
         return await handleWaWebhook(request);
       }
 
+      // Staff Android app. Same User / SubUser / Location rows as the website
+      // login, with a stable JSON token instead of the hashed server function.
+      if (
+        url.pathname === "/api/staff/login" ||
+        url.pathname === "/api/staff/session" ||
+        url.pathname === "/api/staff/logout"
+      ) {
+        const { handleStaffMobileRequest } = await import("./lib/staff-mobile-auth");
+        return handleStaffMobileRequest(request);
+      }
+
       if (request.method === "GET" && url.pathname === "/api/public/queue/events") {
         const room = url.searchParams.get("room") || "";
         if (!/^qd:[a-f0-9]{40}$/.test(room)) {
