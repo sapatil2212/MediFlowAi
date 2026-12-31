@@ -2596,6 +2596,24 @@ export const createManualBillServerFn = createServerFn({ method: "POST" })
       }
       const reference = clip(data.reference, 80);
       const applyTaxes = data.applyTaxes !== false;
+      let tableId: string | null = null;
+      let tableName = "";
+      const requestedTable = String(data.tableId ?? "").trim();
+      if (requestedTable) {
+        const row = await queryOne<any>(
+          `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken, assignedStaffId
+           FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1`,
+          [session.tenantId, requestedTable],
+        );
+        if (!row) return { ok: false as const, error: "Table not found" };
+        const table = mapTable(row);
+        if (table.state !== "active") return { ok: false as const, error: "That table is hidden" };
+        if (session.locationId && table.locationId !== session.locationId) {
+          return { ok: false as const, error: "That table is not at your branch" };
+        }
+        tableId = table.id;
+        tableName = table.name;
+      }
 
       const settings = await loadSettings(session.tenantId);
       if (!settings.methods.includes(method as PaymentMethod)) {
@@ -2642,13 +2660,16 @@ export const createManualBillServerFn = createServerFn({ method: "POST" })
             (id, tenantId, locationId, orderNo, trackingToken, tableId, tableName, source, service,
              guestName, guestPhone, contactId, status, paymentStatus, subtotalMinor, serviceMinor,
              taxMinor, discountMinor, totalMinor, paidMinor, kitchenNote, acceptedAt, completedAt, billedAt, createdAt)
-           VALUES (?, ?, ?, ?, ?, NULL, '', 'staff', 'counter', ?, ?, ?, 'completed', 'paid', ?, ?, ?, ?, ?, ?, '', NOW(), NOW(), NOW(), NOW())`,
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'staff', ?, ?, ?, ?, 'completed', 'paid', ?, ?, ?, ?, ?, ?, '', NOW(), NOW(), NOW(), NOW())`,
           [
             id,
             session.tenantId,
             session.locationId,
             no,
             token(),
+            tableId,
+            tableName,
+            tableId ? "dine_in" : "counter",
             guestName,
             phone,
             contactId,

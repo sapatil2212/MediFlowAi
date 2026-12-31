@@ -1858,6 +1858,8 @@ function ManualBillDialog({
   const [methods, setMethods] = useState<string[]>(["cash", "upi", "card"]);
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
+  const [tableId, setTableId] = useState("");
+  const [tables, setTables] = useState<{ id: string; name: string; area: string }[]>([]);
   const [qty, setQty] = useState<Record<string, number>>({});
   const [menuQuery, setMenuQuery] = useState("");
   const [extras, setExtras] = useState<ExtraLine[]>([]);
@@ -1873,6 +1875,7 @@ function ManualBillDialog({
     totalMinor: number;
     whatsapp: string;
     detail: string;
+    tableName: string;
   }>(null);
   const nextKey = useRef(1);
   const fieldClass =
@@ -1895,6 +1898,14 @@ function ManualBillDialog({
     });
     void getBillProfileServerFn().then((res) => {
       if (res.ok) setRates((current) => ({ ...current, taxes: res.profile.taxes }));
+    });
+    void listFloorTablesServerFn().then((res) => {
+      if (!res.ok) return;
+      setTables(
+        res.tables
+          .filter((table) => table.state === "active")
+          .map((table) => ({ id: table.id, name: table.name, area: table.area })),
+      );
     });
   }, []);
 
@@ -1955,6 +1966,7 @@ function ManualBillDialog({
           applyTaxes,
           method,
           reference: method === "cash" ? "" : reference,
+          tableId,
         },
       });
       if (!res.ok) {
@@ -1967,6 +1979,7 @@ function ManualBillDialog({
         totalMinor: res.totalMinor,
         whatsapp: res.whatsapp,
         detail: res.whatsappDetail,
+        tableName: tables.find((table) => table.id === tableId)?.name ?? "",
       });
       onSaved();
       await onPdf(res.id);
@@ -1981,6 +1994,7 @@ function ManualBillDialog({
     setDone(null);
     setName("");
     setPhone("");
+    setTableId("");
     setQty({});
     setExtras([]);
     setDiscount("");
@@ -1998,7 +2012,8 @@ function ManualBillDialog({
             <Check className="h-9 w-9" strokeWidth={3} />
           </span>
           <p className="mt-3 text-base font-bold text-zinc-900">
-            Bill #{done.orderNo} · {money(done.totalMinor)}
+            Bill #{done.orderNo}
+            {done.tableName ? ` · ${done.tableName}` : ""} · {money(done.totalMinor)}
           </p>
           <p className="text-xs text-zinc-500">Saved as paid. The PDF was downloaded.</p>
           <p
@@ -2063,6 +2078,27 @@ function ManualBillDialog({
             />
           </label>
         </div>
+
+        {tables.length ? (
+          <label className="block text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+            Table (optional)
+            <div className="mt-1">
+              <PickMenu
+                block
+                value={tableId}
+                label="Table"
+                options={[
+                  { value: "", label: "No table" },
+                  ...tables.map((table) => ({
+                    value: table.id,
+                    label: table.area ? `${table.name} · ${table.area}` : table.name,
+                  })),
+                ]}
+                onChange={setTableId}
+              />
+            </div>
+          </label>
+        ) : null}
 
         <div>
           <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Dishes</p>
@@ -3429,7 +3465,94 @@ function saveBlob(filename: string, blob: Blob) {
   URL.revokeObjectURL(link.href);
 }
 
-async function exportTable(filename: string, rows: ExportRow[], kind: "csv" | "xlsx" | "pdf" | "doc" | "txt") {
+function columnHeading(key: string) {
+  const label = key.replace(/[_-]+/g, " ");
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+/** Keeps a text table inside a normal window. Longer cells wrap onto the next line. */
+const TEXT_COLUMN_CAP: Record<string, number> = {
+  order: 8,
+  table: 14,
+  guest: 18,
+  phone: 14,
+  method: 10,
+  amount: 12,
+  reference: 18,
+  when: 22,
+  status: 10,
+};
+
+function textColumnWidth(key: string, header: string, values: string[]) {
+  const cap = TEXT_COLUMN_CAP[key] ?? 32;
+  const longest = values.reduce((max, value) => Math.max(max, [...value].length), 0);
+  return Math.max([...header].length, Math.min(cap, longest));
+}
+
+function wrapText(value: string, width: number) {
+  const chars = [...value];
+  if (chars.length <= width) return [value];
+  const lines: string[] = [];
+  for (let index = 0; index < chars.length; index += width) {
+    lines.push(chars.slice(index, index + width).join(""));
+  }
+  return lines;
+}
+
+function padText(value: string, width: number, align: "left" | "right") {
+  const gap = Math.max(0, width - [...value].length);
+  const spaces = " ".repeat(gap);
+  return align === "right" ? spaces + value : value + spaces;
+}
+
+/** Fixed-width columns so a plain-text export lines up in a monospace view. */
+function textTable(keys: string[], rows: ExportRow[]) {
+  const headers = keys.map(columnHeading);
+  const values = rows.map((row) =>
+    keys.map((key) => String(row[key] ?? "").replace(/[\r\n\t]+/g, " ")),
+  );
+  const widths = keys.map((key, index) =>
+    textColumnWidth(
+      key,
+      headers[index],
+      values.map((row) => row[index] ?? ""),
+    ),
+  );
+  const aligns = keys.map((key) => (key === "amount" || key === "order" ? "right" : "left"));
+  const paint = (cells: string[]) =>
+    cells.map((cell, index) => padText(cell, widths[index], aligns[index])).join("  ");
+  const rule = widths.map((width) => "-".repeat(width)).join("  ");
+  const paintRow = (cells: string[]) => {
+    const wrapped = cells.map((cell, index) => wrapText(cell, widths[index]));
+    const height = Math.max(1, ...wrapped.map((lines) => lines.length));
+    const lines: string[] = [];
+    for (let line = 0; line < height; line += 1) {
+      lines.push(paint(wrapped.map((parts) => parts[line] ?? "")));
+    }
+    return lines.join("\r\n");
+  };
+  return ["\uFEFF" + paintRow(headers), rule, ...values.map((row) => paintRow(row)), rule].join(
+    "\r\n",
+  );
+}
+
+const PDF_COLUMN_WIDTH: Record<string, number> = {
+  order: 16,
+  table: 28,
+  guest: 38,
+  phone: 28,
+  method: 22,
+  amount: 24,
+  reference: 42,
+  when: 44,
+  status: 22,
+};
+
+async function exportTable(
+  filename: string,
+  rows: ExportRow[],
+  kind: "csv" | "xlsx" | "pdf" | "doc" | "txt",
+) {
   const keys = rows[0] ? Object.keys(rows[0]) : ["note"];
   const safe = rows.length ? rows : [{ note: "No rows" }];
   if (kind === "csv") {
@@ -3452,38 +3575,62 @@ async function exportTable(filename: string, rows: ExportRow[], kind: "csv" | "x
   }
   if (kind === "pdf") {
     const { jsPDF } = await import("jspdf");
-    const doc = new jsPDF();
-    doc.setFontSize(12);
-    doc.text(filename, 14, 16);
-    doc.setFontSize(9);
-    let y = 26;
-    for (const row of safe) {
-      const line = keys.map((key) => `${key}: ${row[key] ?? ""}`).join("   ");
-      const wrapped = doc.splitTextToSize(line, 180) as string[];
-      if (y > 280) {
-        doc.addPage();
-        y = 16;
-      }
-      doc.text(wrapped, 14, y);
-      y += wrapped.length * 5 + 2;
-    }
+    const { default: autoTable } = await import("jspdf-autotable");
+    const wide = keys.length > 6;
+    const doc = new jsPDF({
+      orientation: wide ? "landscape" : "portrait",
+      unit: "mm",
+      format: "a4",
+    });
+    const title = filename.replace(/[-_]+/g, " ");
+    const headings = keys.map(columnHeading);
+    const body = safe.map((row) =>
+      keys.map((key) =>
+        String(row[key] ?? "")
+          .replace(/₹/g, "Rs. ")
+          .replace(/[\r\n]+/g, " "),
+      ),
+    );
+    const sized = keys.every((key) => PDF_COLUMN_WIDTH[key]);
+    const columnStyles: Record<number, { halign?: "right"; cellWidth?: number }> = {};
+    keys.forEach((key, index) => {
+      const style: { halign?: "right"; cellWidth?: number } = {};
+      if (key === "amount" || key === "order") style.halign = "right";
+      if (sized && PDF_COLUMN_WIDTH[key]) style.cellWidth = PDF_COLUMN_WIDTH[key];
+      if (style.halign || style.cellWidth) columnStyles[index] = style;
+    });
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(13);
+    doc.setTextColor(24);
+    doc.text(title.charAt(0).toUpperCase() + title.slice(1), 10, 12);
+    autoTable(doc, {
+      startY: 16,
+      head: [headings],
+      body,
+      theme: "grid",
+      styles: {
+        font: "helvetica",
+        fontSize: 8,
+        cellPadding: 1.6,
+        overflow: "linebreak",
+        valign: "middle",
+      },
+      headStyles: { fillColor: [24, 24, 27], textColor: 255, fontStyle: "bold", fontSize: 8 },
+      columnStyles,
+      margin: { top: 14, left: 10, right: 10, bottom: 12 },
+      showHead: "everyPage",
+    });
     doc.save(`${filename}.pdf`);
     return;
   }
   if (kind === "txt") {
-    const lines = [
-      keys.join("\t"),
-      ...safe.map((row) => keys.map((key) => String(row[key] ?? "")).join("\t")),
-    ];
-    saveBlob(`${filename}.txt`, new Blob([lines.join("\n")], { type: "text/plain" }));
+    const table = textTable(keys, safe);
+    saveBlob(`${filename}.txt`, new Blob([table], { type: "text/plain;charset=utf-8" }));
     return;
   }
   const header = keys.map((key) => `<th>${key}</th>`).join("");
   const body = safe
-    .map(
-      (row) =>
-        `<tr>${keys.map((key) => `<td>${String(row[key] ?? "")}</td>`).join("")}</tr>`,
-    )
+    .map((row) => `<tr>${keys.map((key) => `<td>${String(row[key] ?? "")}</td>`).join("")}</tr>`)
     .join("");
   saveBlob(
     `${filename}.doc`,
