@@ -60,4 +60,62 @@ class ClinicApi {
     );
     return ClinicDay(body);
   }
+
+  Future<ClinicMenu> menu() async {
+    try {
+      final body = await api.call('GET', '/api/staff/clinic/menu', token: token);
+      return ClinicMenu(body);
+    } on StaffApiException catch (error) {
+      if (error.message == 'Not found') {
+        throw StaffApiException('The clinic menu is not on the server yet. Update bookmytime.tech, then pull to refresh.');
+      }
+      rethrow;
+    }
+  }
+
+  Future<ClinicDesk> desk(String section) async {
+    final body = await api.call('GET', '/api/staff/clinic/desk?section=$section', token: token);
+    return ClinicDesk(body);
+  }
+}
+
+class ClinicSection {
+  ClinicSection(Map<String, Object?> json)
+    : id = _str(json['id']),
+      label = _str(json['label']);
+
+  final String id;
+  final String label;
+}
+
+class ClinicMenu {
+  ClinicMenu(Map<String, Object?> json)
+    : role = _str(json['role']),
+      title = _str(json['title']),
+      sections = _list(json['sections']).map(ClinicSection.new).toList();
+
+  final String role;
+  final String title;
+  final List<ClinicSection> sections;
+}
+
+class ClinicItem {
+  ClinicItem(Map<String, Object?> json)
+    : id = _str(json['id']),
+      title = _str(json['title']),
+      subtitle = _str(json['subtitle']),
+      meta = _str(json['meta']),
+      kind = _str(json['kind']);
+
+  final String id;
+  final String title;
+  final String subtitle;
+  final String meta;
+  final String kind;
+}
+
+class ClinicDesk {
+  ClinicDesk(Map<String, Object?> json) : items = _list(json['items']).map(ClinicItem.new).toList();
+
+  final List<ClinicItem> items;
 }

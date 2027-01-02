@@ -340,6 +340,13 @@ class FloorApi {
       );
 
   Future<SalesData> sales() async => SalesData(await _get('sales'));
+
+  Future<DeskSection> admin(String section) async =>
+      DeskSection(await api.call('GET', '$_base/admin?section=$section', token: token));
+
+  Future<void> setBookingStatus(String id, String status) async {
+    await api.call('POST', '$_base/admin', token: token, body: {'id': id, 'status': status});
+  }
 }
 
 class OpenBill {
@@ -396,4 +403,28 @@ class SalesData {
   final String currency;
   final int collectedMinor;
   final int payments;
+}
+
+class DeskItem {
+  DeskItem(Map<String, Object?> json)
+    : id = _str(json['id']),
+      title = _str(json['title']),
+      subtitle = _str(json['subtitle']),
+      meta = _str(json['meta']),
+      kind = _str(json['kind']);
+
+  final String id;
+  final String title;
+  final String subtitle;
+  final String meta;
+  final String kind;
+}
+
+class DeskSection {
+  DeskSection(Map<String, Object?> json)
+    : title = _str(json['title']),
+      items = _list(json['items']).map(DeskItem.new).toList();
+
+  final String title;
+  final List<DeskItem> items;
 }

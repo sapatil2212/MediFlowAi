@@ -1,7 +1,10 @@
 /**
- * Clinic screens for the staff app: today's appointments for the owner,
- * a doctor, or reception. Doctors only see and update their own patients.
+ * Clinic screens for the staff app. The home list matches the medical
+ * dashboard. Doctors only see and update their own patients. Reception
+ * does not get Consultation, Video Consult, or Manage Plans.
  */
+
+import { normalizePlan, planIncludesFeature, rolePermission, type AccountRole } from "./feature-access";
 
 const PREFIX = "/api/staff/clinic/";
 const HEALTHCARE = "Healthcare and medical";
@@ -25,6 +28,8 @@ export function createClinicHandler(db: ClinicDb) {
     const route = url.pathname.slice(PREFIX.length).replace(/\/+$/, "");
     try {
       if (request.method === "GET" && route === "today") return json(200, { ok: true, ...(await today(db, who)) });
+      if (request.method === "GET" && route === "menu") return json(200, { ok: true, ...(await clinicMenu(db, who)) });
+      if (request.method === "GET" && route === "desk") return desk(db, who, url.searchParams.get("section") || "");
       if (request.method === "POST" && route === "appointments") return await setStatus(db, who, request);
     } catch (error) {
       console.error("[StaffMobile] clinic request failed:", error instanceof Error ? error.message : error);
@@ -99,7 +104,9 @@ async function today(db: ClinicDb, who: Who) {
   const rows = await db.query<any>(
     `SELECT a.id, a.name, a.phone, a.dateTime, a.timeSlot, a.status, a.tokenNo, a.reason, d.name AS doctorName
      FROM Appointment a
-     LEFT JOIN Doctor d ON d.id = a.doctorId
+     LEFT JOIN Doctor d
+       ON d.id COLLATE utf8mb4_unicode_ci = a.doctorId COLLATE utf8mb4_unicode_ci
+      AND d.tenantId COLLATE utf8mb4_unicode_ci = a.tenantId COLLATE utf8mb4_unicode_ci
      WHERE a.tenantId = ? AND DATE(a.dateTime) = CURDATE() ${doctorSql}
      ORDER BY a.dateTime ASC
      LIMIT 200`,
@@ -144,6 +151,407 @@ async function setStatus(db: ClinicDb, who: Who, request: Request): Promise<Resp
   )) as { affectedRows?: number };
   if (!result?.affectedRows) return json(404, { ok: false, message: "That appointment was not found" });
   return json(200, { ok: true, ...(await today(db, who)) });
+}
+
+const CLINIC_SECTIONS: { id: string; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "consultation", label: "Consultation" },
+  { id: "calendar", label: "Calendar" },
+  { id: "appointments", label: "Appointments List" },
+  { id: "liveQueue", label: "Live Queue" },
+  { id: "doctors", label: "Doctor Directory" },
+  { id: "video", label: "Video Consult" },
+  { id: "subLocations", label: "Sub Dep. Bookings" },
+  { id: "patients", label: "Patient Records" },
+  { id: "settings", label: "Settings" },
+  { id: "plans", label: "Manage Plans" },
+  { id: "reviews", label: "Reviews" },
+];
+
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+type DeskItem = { id?: string; title: string; subtitle: string; meta: string; kind?: string };
+
+function accountRole(role: string): AccountRole {
+  if (role === "doctor" || role === "reception" || role === "location") return role;
+  return "admin";
+}
+
+function roleTitle(role: string): string {
+  if (role === "doctor") return "Doctor";
+  if (role === "reception") return "Reception";
+  return "Clinic admin";
+}
+
+function num(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function clip(value: unknown, max = 160): string {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 1)}…`;
+}
+
+function when(value: unknown): string {
+  const date = value instanceof Date ? value : null;
+  if (date && !Number.isNaN(date.getTime())) {
+    const pad = (part: number) => String(part).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  return String(value || "").replace("T", " ").slice(0, 16);
+}
+
+function ownDoctor(who: Who, column: string): { sql: string; params: string[] } {
+  if (who.role !== "doctor") return { sql: "", params: [] };
+  if (!who.doctorId) return { sql: " AND 1 = 0", params: [] };
+  return { sql: ` AND ${column} = ?`, params: [who.doctorId] };
+}
+
+async function planName(db: ClinicDb, tenantId: string): Promise<string | null> {
+  try {
+    const row = await db.queryOne<any>("SELECT subscriptionPlan FROM User WHERE tenantId = ? LIMIT 1", [tenantId]);
+    if (row?.subscriptionPlan) return String(row.subscriptionPlan);
+    const byId = await db.queryOne<any>("SELECT subscriptionPlan FROM User WHERE id = ? LIMIT 1", [tenantId]);
+    return byId?.subscriptionPlan ? String(byId.subscriptionPlan) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function activeLocations(db: ClinicDb, tenantId: string): Promise<number> {
+  try {
+    const row = await db.queryOne<any>(
+      "SELECT COUNT(*) AS total FROM Location WHERE tenantId = ? AND isActive = 1",
+      [tenantId],
+    );
+    return num(row?.total);
+  } catch {
+    return 0;
+  }
+}
+
+async function clinicAccess(db: ClinicDb, who: Who) {
+  const role = accountRole(who.role);
+  const plan = normalizePlan(await planName(db, who.tenantId));
+  const consultation = rolePermission(role, "scribe") !== "none" && planIncludesFeature(plan, "scribe");
+  const video = rolePermission(role, "video") !== "none" && planIncludesFeature(plan, "video");
+  const plans = role === "admin" && rolePermission(role, "plans") !== "none";
+  const subLocations = role === "admin" && (await activeLocations(db, who.tenantId)) > 0;
+  return { consultation, video, plans, subLocations };
+}
+
+function sectionAllowed(id: string, access: { consultation: boolean; video: boolean; plans: boolean; subLocations: boolean }): boolean {
+  if (id === "consultation") return access.consultation;
+  if (id === "video") return access.video;
+  if (id === "plans") return access.plans;
+  if (id === "subLocations") return access.subLocations;
+  return CLINIC_SECTIONS.some((section) => section.id === id);
+}
+
+async function clinicMenu(db: ClinicDb, who: Who) {
+  const access = await clinicAccess(db, who);
+  return {
+    role: who.role,
+    title: roleTitle(who.role),
+    sections: CLINIC_SECTIONS.filter((section) => sectionAllowed(section.id, access)),
+  };
+}
+
+async function desk(db: ClinicDb, who: Who, section: string): Promise<Response> {
+  const access = await clinicAccess(db, who);
+  if (!sectionAllowed(section, access)) {
+    return json(403, { ok: false, message: "This screen is not on your clinic account." });
+  }
+  const items = await deskItems(db, who, section);
+  const label = CLINIC_SECTIONS.find((entry) => entry.id === section)?.label || section;
+  return json(200, { ok: true, title: label, items });
+}
+
+async function deskItems(db: ClinicDb, who: Who, section: string): Promise<DeskItem[]> {
+  try {
+    if (section === "overview") return overviewItems(db, who);
+    if (section === "consultation") return consultationItems(db, who);
+    if (section === "calendar") return appointmentItems(db, who, "upcoming");
+    if (section === "appointments" || section === "liveQueue") return appointmentItems(db, who, section === "liveQueue" ? "today" : "recent");
+    if (section === "doctors") return doctorItems(db, who);
+    if (section === "video") return videoItems(db, who);
+    if (section === "subLocations") return locationItems(db, who);
+    if (section === "patients") return patientItems(db, who);
+    if (section === "settings") return settingsItems(db, who);
+    if (section === "plans") return planItems(db, who);
+    if (section === "reviews") return reviewItems(db, who);
+  } catch (error) {
+    console.error("[StaffMobile] clinic section failed:", error instanceof Error ? error.message : error);
+  }
+  return [{ title: "Could not load this list", subtitle: "Try again in a moment.", meta: "" }];
+}
+
+function visitItem(row: any): DeskItem {
+  return {
+    id: String(row.id || ""),
+    title: String(row.name || "Patient"),
+    subtitle: [row.timeSlot || when(row.dateTime), row.doctorName, row.locationName, clip(row.reason, 80)].filter(Boolean).join(" · "),
+    meta: String(row.status || ""),
+    kind: "visit",
+  };
+}
+
+async function overviewItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  const day = await today(db, who);
+  const scope = ownDoctor(who, "a.doctorId");
+  const upcoming = await db.queryOne<any>(
+    `SELECT COUNT(*) AS total FROM Appointment a
+     WHERE a.tenantId = ? AND a.dateTime >= NOW() AND a.status NOT IN ('Cancelled', 'Completed') ${scope.sql}`,
+    [who.tenantId, ...scope.params],
+  );
+  const patients = who.role === "doctor"
+    ? who.doctorId
+      ? await db.queryOne<any>(
+          `SELECT COUNT(DISTINCT p.id) AS total FROM Patient p
+           WHERE p.tenantId = ? AND EXISTS (
+             SELECT 1 FROM Appointment a
+             WHERE a.patientId COLLATE utf8mb4_unicode_ci = p.id COLLATE utf8mb4_unicode_ci
+               AND a.tenantId COLLATE utf8mb4_unicode_ci = p.tenantId COLLATE utf8mb4_unicode_ci
+               AND a.doctorId = ?
+           )`,
+          [who.tenantId, who.doctorId],
+        )
+      : { total: 0 }
+    : await db.queryOne<any>("SELECT COUNT(*) AS total FROM Patient WHERE tenantId = ?", [who.tenantId]);
+  const doctors = await db.queryOne<any>("SELECT COUNT(*) AS total FROM Doctor WHERE tenantId = ?", [who.tenantId]);
+  return [
+    { title: "Waiting today", subtitle: String(day.waiting), meta: "" },
+    { title: "Completed today", subtitle: String(day.completed), meta: "" },
+    { title: "Cancelled today", subtitle: String(day.cancelled), meta: "" },
+    { title: "Still to come", subtitle: String(num(upcoming?.total)), meta: "" },
+    { title: "Patients", subtitle: String(num(patients?.total)), meta: who.role === "doctor" ? "Your patients" : "" },
+    { title: "Doctors", subtitle: String(num(doctors?.total)), meta: "" },
+  ];
+}
+
+async function appointmentItems(db: ClinicDb, who: Who, span: "today" | "upcoming" | "recent"): Promise<DeskItem[]> {
+  const scope = ownDoctor(who, "a.doctorId");
+  const window = span === "today"
+    ? "DATE(a.dateTime) = CURDATE()"
+    : span === "upcoming"
+      ? "a.dateTime >= CURDATE() AND a.dateTime < DATE_ADD(CURDATE(), INTERVAL 14 DAY)"
+      : "a.dateTime >= DATE_SUB(CURDATE(), INTERVAL 7 DAY) AND a.dateTime < DATE_ADD(CURDATE(), INTERVAL 30 DAY)";
+  const rows = await db.query<any>(
+    `SELECT a.id, a.name, a.dateTime, a.timeSlot, a.status, a.reason, d.name AS doctorName
+     FROM Appointment a
+     LEFT JOIN Doctor d
+       ON d.id COLLATE utf8mb4_unicode_ci = a.doctorId COLLATE utf8mb4_unicode_ci
+      AND d.tenantId COLLATE utf8mb4_unicode_ci = a.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE a.tenantId = ? AND ${window} ${scope.sql}
+     ORDER BY a.dateTime ASC
+     LIMIT 80`,
+    [who.tenantId, ...scope.params],
+  );
+  return rows.map(visitItem);
+}
+
+async function consultationItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  const visits = await appointmentItems(db, who, "today");
+  const scope = who.role !== "doctor"
+    ? { sql: "", params: [] as string[] }
+    : who.doctorId
+      ? {
+          sql: ` AND EXISTS (
+          SELECT 1 FROM Appointment a
+          WHERE a.patientId COLLATE utf8mb4_unicode_ci = p.id COLLATE utf8mb4_unicode_ci
+            AND a.tenantId COLLATE utf8mb4_unicode_ci = s.tenantId COLLATE utf8mb4_unicode_ci
+            AND a.doctorId = ?
+        )`,
+          params: [who.doctorId],
+        }
+      : { sql: " AND 1 = 0", params: [] as string[] };
+  const notes = await db.query<any>(
+    `SELECT p.name, s.assessment, s.plan, s.createdAt
+     FROM SoapNote s
+     JOIN Patient p
+       ON p.id COLLATE utf8mb4_unicode_ci = s.patientId COLLATE utf8mb4_unicode_ci
+      AND p.tenantId COLLATE utf8mb4_unicode_ci = s.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE s.tenantId = ? ${scope.sql}
+     ORDER BY s.createdAt DESC
+     LIMIT 30`,
+    [who.tenantId, ...scope.params],
+  );
+  return [
+    { title: "Today's visits", subtitle: visits.length ? `${visits.length} on the list below` : "No one booked today", meta: "" },
+    ...visits,
+    { title: "Recording a visit", subtitle: "Save & Record EHR, prescriptions and calling the next patient stay on bookmytime.tech", meta: "" },
+    ...notes.map((row) => ({
+      title: String(row.name || "Patient"),
+      subtitle: clip(row.assessment || row.plan || "Clinical note"),
+      meta: when(row.createdAt),
+      kind: "note",
+    })),
+  ];
+}
+
+async function doctorItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  const rows = await db.query<any>(
+    `SELECT d.name, d.designation, d.qualifications, dep.name AS departmentName
+     FROM Doctor d
+     LEFT JOIN Department dep
+       ON dep.id COLLATE utf8mb4_unicode_ci = d.departmentId COLLATE utf8mb4_unicode_ci
+      AND dep.tenantId COLLATE utf8mb4_unicode_ci = d.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE d.tenantId = ?
+     ORDER BY d.name
+     LIMIT 80`,
+    [who.tenantId],
+  );
+  if (!rows.length) return [{ title: "No doctors yet", subtitle: "Add doctors from the clinic dashboard.", meta: "" }];
+  return rows.map((row) => ({
+    title: String(row.name || "Doctor"),
+    subtitle: [row.departmentName, row.designation, clip(row.qualifications, 80)].filter(Boolean).join(" · "),
+    meta: "",
+  }));
+}
+
+async function videoItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  const scope = who.role === "doctor"
+    ? who.doctorId
+      ? { sql: " AND (r.doctorId = ? OR a.doctorId = ?)", params: [who.doctorId, who.doctorId] }
+      : { sql: " AND 1 = 0", params: [] as string[] }
+    : { sql: "", params: [] as string[] };
+  const rows = await db.query<any>(
+    `SELECT r.state, r.title, r.guestName, r.scheduledAt, a.name AS patientName, a.dateTime, a.timeSlot, d.name AS doctorName
+     FROM VideoRoom r
+     LEFT JOIN Appointment a
+       ON a.id COLLATE utf8mb4_unicode_ci = r.appointmentId COLLATE utf8mb4_unicode_ci
+      AND a.tenantId COLLATE utf8mb4_unicode_ci = r.tenantId COLLATE utf8mb4_unicode_ci
+     LEFT JOIN Doctor d
+       ON d.id COLLATE utf8mb4_unicode_ci = COALESCE(r.doctorId, a.doctorId) COLLATE utf8mb4_unicode_ci
+      AND d.tenantId COLLATE utf8mb4_unicode_ci = r.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE r.tenantId = ?
+       AND (r.endedAt IS NULL OR r.endedAt >= DATE_SUB(NOW(), INTERVAL 2 DAY))
+       ${scope.sql}
+     ORDER BY COALESCE(r.scheduledAt, a.dateTime, r.createdAt) DESC
+     LIMIT 40`,
+    [who.tenantId, ...scope.params],
+  );
+  return [
+    ...rows.map((row) => ({
+      title: String(row.patientName || row.guestName || row.title || "Video consult"),
+      subtitle: [row.timeSlot || when(row.scheduledAt || row.dateTime), row.doctorName].filter(Boolean).join(" · "),
+      meta: String(row.state || ""),
+    })),
+    { title: "Join the call", subtitle: "Video calls open on bookmytime.tech", meta: "" },
+  ];
+}
+
+async function locationItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  const rows = await db.query<any>(
+    `SELECT a.id, a.name, a.dateTime, a.timeSlot, a.status, a.reason, l.name AS locationName
+     FROM Appointment a
+     JOIN Location l
+       ON l.id COLLATE utf8mb4_unicode_ci = a.locationId COLLATE utf8mb4_unicode_ci
+      AND l.tenantId COLLATE utf8mb4_unicode_ci = a.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE a.tenantId = ? AND a.locationId IS NOT NULL AND a.locationId <> ''
+     ORDER BY a.dateTime DESC
+     LIMIT 80`,
+    [who.tenantId],
+  );
+  if (!rows.length) return [{ title: "No branch bookings", subtitle: "Bookings for a sub location will show up here.", meta: "" }];
+  return rows.map(visitItem);
+}
+
+async function patientItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  if (who.role === "doctor" && !who.doctorId) return [];
+  const scope = who.role === "doctor"
+    ? ` AND EXISTS (
+        SELECT 1 FROM Appointment a
+        WHERE a.patientId COLLATE utf8mb4_unicode_ci = p.id COLLATE utf8mb4_unicode_ci
+          AND a.tenantId COLLATE utf8mb4_unicode_ci = p.tenantId COLLATE utf8mb4_unicode_ci
+          AND a.doctorId = ?
+      )`
+    : "";
+  const params = who.role === "doctor" ? [who.tenantId, who.doctorId] : [who.tenantId];
+  const rows = await db.query<any>(
+    `SELECT p.patientNo, p.name, p.phone, p.gender, p.age
+     FROM Patient p
+     WHERE p.tenantId = ? ${scope}
+     ORDER BY p.createdAt DESC
+     LIMIT 80`,
+    params,
+  );
+  return rows.map((row) => ({
+    title: String(row.name || "Patient"),
+    subtitle: [row.patientNo, row.phone, row.gender, row.age ? `${row.age} yrs` : ""].filter(Boolean).join(" · "),
+    meta: "",
+  }));
+}
+
+async function settingsItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  const profile = await db.queryOne<any>(
+    "SELECT clinicName, clinicianName, phone, email, address, contactNo, services FROM ClinicProfile WHERE tenantId = ? LIMIT 1",
+    [who.tenantId],
+  );
+  const hours = await db.query<any>(
+    "SELECT dayOfWeek, openTime, closeTime, isClosed FROM ClinicHours WHERE tenantId = ? ORDER BY dayOfWeek",
+    [who.tenantId],
+  );
+  const hourLine = hours.length
+    ? hours.map((row) => {
+        const day = WEEKDAYS[num(row.dayOfWeek)] || "Day";
+        return row.isClosed ? `${day} closed` : `${day} ${row.openTime || ""}–${row.closeTime || ""}`;
+      }).join(", ")
+    : "Hours are set on bookmytime.tech";
+  return [
+    { title: "Clinic", subtitle: String(profile?.clinicName || who.tenantId), meta: "" },
+    { title: "Clinician", subtitle: String(profile?.clinicianName || "Not set"), meta: "" },
+    { title: "Phone", subtitle: String(profile?.phone || profile?.contactNo || "Not set"), meta: "" },
+    { title: "Email", subtitle: String(profile?.email || "Not set"), meta: "" },
+    { title: "Address", subtitle: clip(profile?.address || "Not set"), meta: "" },
+    { title: "Services", subtitle: clip(profile?.services || "Not set"), meta: "" },
+    { title: "Hours", subtitle: clip(hourLine, 240), meta: "" },
+    { title: "Changes", subtitle: who.role === "admin" ? "Editing clinic settings stays on bookmytime.tech" : "Clinic settings are managed by the clinic admin", meta: "" },
+  ];
+}
+
+async function planItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  const row = await db.queryOne<any>(
+    "SELECT subscriptionPlan, subscriptionStatus, subscriptionExpiresAt FROM User WHERE tenantId = ? LIMIT 1",
+    [who.tenantId],
+  );
+  return [
+    { title: "Plan", subtitle: String(row?.subscriptionPlan || "Current plan"), meta: String(row?.subscriptionStatus || "") },
+    { title: "Renews", subtitle: row?.subscriptionExpiresAt ? when(row.subscriptionExpiresAt) : "No date stored", meta: "" },
+    { title: "Change plan", subtitle: "Buying a plan stays on bookmytime.tech", meta: "" },
+  ];
+}
+
+async function reviewItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
+  const businesses = await db.query<any>(
+    "SELECT name, category, status FROM ReviewBusiness WHERE tenantId = ? AND deletedAt IS NULL ORDER BY createdAt DESC LIMIT 20",
+    [who.tenantId],
+  );
+  const feedback = await db.query<any>(
+    "SELECT rating, feedbackText, createdAt FROM ReviewCustomerApproval WHERE tenantId = ? ORDER BY createdAt DESC LIMIT 30",
+    [who.tenantId],
+  );
+  const items: DeskItem[] = [
+    ...businesses.map((row) => ({
+      title: String(row.name || "Business"),
+      subtitle: String(row.category || "Reviews"),
+      meta: String(row.status || ""),
+    })),
+    ...feedback.map((row) => ({
+      title: `${num(row.rating)} / 5`,
+      subtitle: clip(row.feedbackText || "No comment"),
+      meta: when(row.createdAt),
+    })),
+  ];
+  if (!items.length) {
+    return [{ title: "No reviews yet", subtitle: "Reviews collected on bookmytime.tech will show up here.", meta: "" }];
+  }
+  if (who.role !== "admin") {
+    items.push({ title: "Managing reviews", subtitle: "Campaigns and QR codes stay with the clinic admin on bookmytime.tech", meta: "" });
+  }
+  return items;
 }
 
 function json(status: number, body: Record<string, unknown>): Response {

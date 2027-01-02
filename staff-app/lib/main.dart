@@ -161,6 +161,7 @@ class _StaffGateState extends State<StaffGate> {
         api: widget.api,
         session: session,
         onSignOut: _signOut,
+        onProfile: _saveProfile,
       );
     }
     return WelcomePage(session: session, onSignOut: _signOut);

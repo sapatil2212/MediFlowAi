@@ -67,6 +67,8 @@ export function createFloorHandler(deps: FloorDeps) {
             return await listBills(deps.db, who);
           case "sales":
             return await salesToday(deps.db, who);
+          case "admin":
+            return await adminSection(deps, who, url.searchParams.get("section") || "overview");
         }
       }
       if (request.method === "POST" && route === "calls") {
@@ -83,6 +85,9 @@ export function createFloorHandler(deps: FloorDeps) {
       }
       if (request.method === "POST" && route === "bills") {
         return await changeBills(who, request);
+      }
+      if (request.method === "POST" && route === "admin") {
+        return await changeAdmin(deps.db, who, request);
       }
     } catch (error) {
       console.error("[StaffMobile] floor request failed:", route, error instanceof Error ? error.message : error);
@@ -568,6 +573,198 @@ async function changeBills(who: Floor, request: Request): Promise<Response> {
 
 function canBill(role: string): boolean {
   return role === "resto_manager" || role === "resto_admin" || role === "resto_floor";
+}
+
+function canAdmin(role: string): boolean {
+  return role === "resto_manager" || role === "resto_admin";
+}
+
+async function adminSection(deps: FloorDeps, who: Floor, section: string): Promise<Response> {
+  if (!canAdmin(who.role)) return json(403, { ok: false, message: "This screen is for the restaurant manager or admin." });
+  if ((section === "sales" || section === "plans") && who.role !== "resto_admin") {
+    return json(403, { ok: false, message: "Sales and plans stay with the restaurant admin." });
+  }
+  const db = deps.db;
+  const items = await adminItems(deps, who, section);
+  return json(200, { ok: true, title: section, items });
+}
+
+async function adminItems(deps: FloorDeps, who: Floor, section: string) {
+  const db = deps.db;
+  const tenantId = who.tenantId;
+  if (section === "overview") {
+    const homeData = await home(deps, who);
+    const bookings = await db.queryOne<any>(
+      `SELECT COUNT(*) AS total FROM Appointment
+       WHERE tenantId = ? AND DATE(dateTime) = CURDATE() AND (tableId IS NOT NULL OR partySize IS NOT NULL)`,
+      [tenantId],
+    ).catch(() => null);
+    return [
+      { title: "Today's reservations", subtitle: String(num(bookings?.total)), meta: "" },
+      { title: "Open calls", subtitle: String(homeData.openCalls ?? 0), meta: "" },
+      { title: "Tables", subtitle: `${homeData.tables?.occupied ?? 0} occupied · ${homeData.tables?.available ?? 0} free`, meta: "" },
+      { title: "Kitchen", subtitle: `${homeData.kitchen?.new ?? 0} new · ${homeData.kitchen?.preparing ?? 0} cooking · ${homeData.kitchen?.ready ?? 0} ready`, meta: "" },
+    ];
+  }
+  if (section === "calendar" || section === "bookings") {
+    const rows = await db.query<any>(
+      `SELECT a.id, a.name, a.phone, a.dateTime, a.timeSlot, a.status, a.partySize, a.tokenNo, t.name AS tableName
+       FROM Appointment a
+       LEFT JOIN RestaurantTable t
+         ON t.id = a.tableId AND t.tenantId COLLATE utf8mb4_unicode_ci = a.tenantId COLLATE utf8mb4_unicode_ci
+       WHERE a.tenantId = ? AND (a.tableId IS NOT NULL OR a.partySize IS NOT NULL)
+         AND a.dateTime >= DATE_SUB(CURDATE(), INTERVAL 1 DAY)
+       ORDER BY a.dateTime ASC LIMIT 80`,
+      [tenantId],
+    );
+    return rows.map((row) => ({
+      id: String(row.id),
+      title: String(row.name || "Guest"),
+      subtitle: [row.timeSlot || iso(row.dateTime), row.tableName ? `Table ${row.tableName}` : "", row.partySize ? `${row.partySize} guests` : ""].filter(Boolean).join(" · "),
+      meta: String(row.status || ""),
+      kind: "booking",
+    }));
+  }
+  if (section === "guests") {
+    const rows = await db.query<any>(
+      `SELECT name, phone, COUNT(*) AS visits FROM Appointment
+       WHERE tenantId = ? AND name IS NOT NULL AND name <> ''
+       GROUP BY name, phone ORDER BY visits DESC LIMIT 80`,
+      [tenantId],
+    );
+    return rows.map((row) => ({
+      title: String(row.name),
+      subtitle: String(row.phone || "No phone"),
+      meta: `${num(row.visits)} visit${num(row.visits) === 1 ? "" : "s"}`,
+    }));
+  }
+  if (section === "orders") {
+    const rows = await db.query<any>(
+      `SELECT orderNo, tableName, guestName, status, totalMinor, createdAt FROM RestaurantOrder
+       WHERE tenantId = ? AND status IN ('placed','accepted','preparing','ready','served')
+       ORDER BY createdAt DESC LIMIT 60`,
+      [tenantId],
+    );
+    return rows.map((row) => ({
+      title: `#${num(row.orderNo)} · ${row.tableName || "Counter"}`,
+      subtitle: String(row.guestName || "Guest"),
+      meta: String(row.status || ""),
+    }));
+  }
+  if (section === "requests") {
+    const data = await calls(deps, who);
+    return data.requests.map((row) => ({
+      id: row.id,
+      title: row.table,
+      subtitle: `${row.type}${row.note ? ` · ${row.note}` : ""}`,
+      meta: row.status,
+      kind: "request",
+    }));
+  }
+  if (section === "payments") {
+    const rows = await db.query<any>(
+      `SELECT p.method, p.amountMinor, p.createdAt, o.orderNo, o.tableName
+       FROM RestaurantOrderPayment p
+       JOIN RestaurantOrder o ON o.id = p.orderId
+       WHERE p.tenantId = ? AND p.refunded = 0
+       ORDER BY p.createdAt DESC LIMIT 40`,
+      [tenantId],
+    );
+    return rows.map((row) => ({
+      title: `${row.tableName || "Counter"} · #${num(row.orderNo)}`,
+      subtitle: String(row.method || "payment"),
+      meta: `₹${(num(row.amountMinor) / 100).toFixed(0)}`,
+    }));
+  }
+  if (section === "billing" || section === "qr-settings") {
+    const row = await db.queryOne<any>("SELECT * FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1", [tenantId]).catch(() => null);
+    const tax = row ? (num(row.taxHundredths) / 100).toFixed(2) : "0";
+    const service = row ? (num(row.serviceHundredths) / 100).toFixed(2) : "0";
+    return [
+      { title: "Currency", subtitle: String(row?.currency || "INR"), meta: "" },
+      { title: "Tax", subtitle: `${tax}%`, meta: "" },
+      { title: "Service charge", subtitle: `${service}%`, meta: "" },
+      { title: "Payments", subtitle: String(row?.paymentMethods || "cash, upi, card"), meta: "" },
+      { title: "Guest WhatsApp", subtitle: row?.guestNotify ? "On" : "Off", meta: "" },
+      { title: "Wi-Fi", subtitle: row?.wifiEnabled ? String(row.wifiSsid || "On") : "Off", meta: "" },
+    ];
+  }
+  if (section === "sales") {
+    const row = await db.queryOne<any>(
+      `SELECT COALESCE(SUM(amountMinor), 0) AS collected, COUNT(*) AS payments
+       FROM RestaurantOrderPayment WHERE tenantId = ? AND refunded = 0 AND createdAt >= CURDATE()`,
+      [tenantId],
+    );
+    return [
+      { title: "Collected today", subtitle: `₹${(num(row?.collected) / 100).toFixed(0)}`, meta: "" },
+      { title: "Payments today", subtitle: String(num(row?.payments)), meta: "" },
+    ];
+  }
+  if (section === "staff") {
+    const rows = await db.query<any>(
+      `SELECT name, email, role, isActive FROM SubUser
+       WHERE tenantId = ? AND role IN ('resto_manager','resto_waiter','resto_floor')
+       ORDER BY name`,
+      [tenantId],
+    );
+    return rows.map((row) => ({
+      title: String(row.name || "Staff"),
+      subtitle: `${row.role || ""} · ${row.email || ""}`,
+      meta: row.isActive ? "Active" : "Off",
+    }));
+  }
+  if (section === "reviews") {
+    const rows = await db.query<any>(
+      `SELECT overall, comment, createdAt FROM RestaurantOrderFeedback
+       WHERE tenantId = ? ORDER BY createdAt DESC LIMIT 40`,
+      [tenantId],
+    ).catch(() => []);
+    return rows.map((row) => ({
+      title: `${num(row.overall)} / 5`,
+      subtitle: String(row.comment || "No comment"),
+      meta: iso(row.createdAt),
+    }));
+  }
+  if (section === "plans") {
+    const row = await db.queryOne<any>(
+      "SELECT subscriptionPlan, subscriptionStatus, subscriptionExpiresAt FROM User WHERE tenantId = ? LIMIT 1",
+      [tenantId],
+    );
+    return [
+      { title: "Plan", subtitle: String(row?.subscriptionPlan || "Current plan"), meta: String(row?.subscriptionStatus || "") },
+      { title: "Renews", subtitle: row?.subscriptionExpiresAt ? iso(row.subscriptionExpiresAt) : "No date stored", meta: "" },
+      { title: "Change plan", subtitle: "Buying a plan stays on bookmytime.tech", meta: "" },
+    ];
+  }
+  const areas = await db.query<any>(
+    "SELECT DISTINCT area FROM RestaurantTable WHERE tenantId = ? AND area IS NOT NULL AND area <> '' ORDER BY area",
+    [tenantId],
+  ).catch(() => []);
+  return [
+    { title: "Restaurant", subtitle: who.name || "BookMyTime", meta: who.role },
+    { title: "Dining areas", subtitle: areas.map((row) => String(row.area)).join(", ") || "None yet", meta: "" },
+    { title: "Owner login", subtitle: who.role === "resto_admin" ? "Edit your own profile from Profile" : "The owner login cannot be changed from a manager account", meta: "" },
+  ];
+}
+
+async function changeAdmin(db: FloorDb, who: Floor, request: Request): Promise<Response> {
+  if (!canAdmin(who.role)) return json(403, { ok: false, message: "This screen is for the restaurant manager or admin." });
+  let body: Record<string, unknown>;
+  try {
+    body = await readBody(request);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const id = typeof body.id === "string" ? body.id : "";
+  const status = typeof body.status === "string" ? body.status : "";
+  const allowed = ["Pending", "Confirmed", "Seated", "Completed", "Cancelled", "No Show"];
+  if (!id || !allowed.includes(status)) return json(400, { ok: false, message: "Choose a valid booking status" });
+  const result = (await db.execute(
+    "UPDATE Appointment SET status = ? WHERE tenantId = ? AND id = ?",
+    [status, who.tenantId, id],
+  )) as { affectedRows?: number };
+  if (!result?.affectedRows) return json(404, { ok: false, message: "That booking was not found" });
+  return json(200, { ok: true });
 }
 
 async function changeTable(who: Floor, request: Request): Promise<Response> {

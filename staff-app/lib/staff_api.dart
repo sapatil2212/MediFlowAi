@@ -283,7 +283,7 @@ class StaffApi {
       }
       final response = await request.close().timeout(limit);
       final text = await response.transform(utf8.decoder).join().timeout(limit);
-      return _read(response.statusCode, text);
+      return _read(response.statusCode, text, path);
     } on StaffApiException {
       rethrow;
     } on TimeoutException {
@@ -299,7 +299,7 @@ class StaffApi {
     }
   }
 
-  Map<String, Object?> _read(int status, String text) {
+  Map<String, Object?> _read(int status, String text, String path) {
     if (text.trimLeft().startsWith('<')) {
       throw StaffApiException(
         path.contains('/profile')
