@@ -88,6 +88,25 @@ class _QuickHomeState extends State<QuickHome> {
     }
   }
 
+  String _greeting() {
+    final hour = DateTime.now().hour;
+    final part = hour < 12
+        ? 'Good morning'
+        : hour < 17
+        ? 'Good afternoon'
+        : 'Good evening';
+    final name = widget.personName.trim();
+    if (name.isEmpty) return part;
+    return '$part, ${name.split(' ').first}';
+  }
+
+  String _today() {
+    final now = DateTime.now();
+    const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+    const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+    return '${days[now.weekday - 1]}, ${now.day} ${months[now.month - 1]}'.toUpperCase();
+  }
+
   Future<void> _signOut() async {
     final leave = await showDialog<bool>(
       context: context,
@@ -109,7 +128,7 @@ class _QuickHomeState extends State<QuickHome> {
     final medium = widget.choices.where((item) => item.spot == HomeSpot.medium).toList();
     final small = widget.choices.where((item) => item.spot == HomeSpot.small).toList();
     final bottom = [for (final id in widget.bottomIds) _byId(id)].whereType<HomeChoice>().take(4).toList();
-    final hello = widget.personName.trim().isEmpty ? null : 'Hello, ${widget.personName.trim().split(' ').first}';
+    final hello = _greeting();
 
     return Scaffold(
       key: _scaffold,
@@ -132,36 +151,28 @@ class _QuickHomeState extends State<QuickHome> {
         child: Column(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
               child: Row(
                 children: [
-                  Material(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(24),
-                    elevation: 0,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(24),
-                      onTap: _openMenu,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                        child: Row(
-                          children: [
-                            Icon(Icons.menu_rounded, color: Palette.violet),
-                            SizedBox(width: 6),
-                            Text('Menu', style: TextStyle(fontWeight: FontWeight.w800, color: Palette.violet)),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
+                  _MenuButton(onTap: _openMenu),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                        Text(
+                          widget.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: -0.2),
+                        ),
                         if (widget.place.isNotEmpty)
-                          Text(widget.place, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Palette.muted, fontSize: 13)),
+                          Text(
+                            widget.place,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Palette.muted, fontSize: 13),
+                          ),
                       ],
                     ),
                   ),
@@ -177,9 +188,14 @@ class _QuickHomeState extends State<QuickHome> {
                   physics: const AlwaysScrollableScrollPhysics(),
                   padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
                   children: [
-                    if (hello != null)
-                      Text(hello, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
-                    const Text('Tap a card to open it.', style: TextStyle(color: Palette.muted)),
+                    Text(_today(), style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, letterSpacing: 0.6, color: Palette.muted)),
+                    const SizedBox(height: 2),
+                    Text(hello, style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w700, height: 1.12, letterSpacing: -0.5)),
+                    const SizedBox(height: 4),
+                    const Text(
+                      'Tap a card, or open Menu for every option.',
+                      style: TextStyle(color: Palette.muted, fontSize: 14, height: 1.3),
+                    ),
                     if (widget.busy)
                       const Padding(
                         padding: EdgeInsets.only(top: 48),
@@ -210,26 +226,68 @@ class _QuickHomeState extends State<QuickHome> {
               ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-              child: GlassCard(
-                radius: 36,
-                blur: 22,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-                child: Row(
-                  children: [
-                    _RoundButton(icon: Icons.home_rounded, label: 'Home', selected: true, onTap: _goHome),
-                    for (final choice in bottom)
-                      _RoundButton(
-                        icon: choice.icon,
-                        label: choice.bottomLabel,
-                        onTap: () => widget.onOpen(context, choice),
-                      ),
-                    _RoundButton(icon: Icons.menu_rounded, label: 'Menu', onTap: _openMenu),
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 12),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(32),
+                  border: Border.all(color: const Color(0xFFE8E4F2)),
+                  boxShadow: [
+                    BoxShadow(color: Palette.ink.withValues(alpha: 0.07), blurRadius: 22, offset: const Offset(0, 8)),
                   ],
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+                  child: Row(
+                    children: [
+                      _RoundButton(icon: Icons.home_rounded, label: 'Home', selected: true, onTap: _goHome),
+                      for (final choice in bottom)
+                        _RoundButton(
+                          icon: choice.icon,
+                          label: choice.bottomLabel,
+                          onTap: () => widget.onOpen(context, choice),
+                        ),
+                      _RoundButton(icon: Icons.apps_rounded, label: 'Menu', onTap: _openMenu),
+                    ],
+                  ),
                 ),
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MenuButton extends StatelessWidget {
+  const _MenuButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(24),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(24),
+        onTap: onTap,
+        child: Container(
+          height: 46,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: const Color(0xFFE8E4F2)),
+          ),
+          child: const Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.menu_rounded, color: Palette.ink, size: 20),
+              SizedBox(width: 6),
+              Text('Menu', style: TextStyle(fontWeight: FontWeight.w700, color: Palette.ink)),
+            ],
+          ),
         ),
       ),
     );
@@ -245,7 +303,10 @@ class _SpotTitle extends StatelessWidget {
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.only(top: 18, bottom: 10),
-      child: Text(text, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+      child: Text(
+        text.toUpperCase(),
+        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, letterSpacing: 0.8, color: Palette.muted),
+      ),
     );
   }
 }
@@ -283,17 +344,47 @@ class _BigCard extends StatelessWidget {
       label: '${choice.label}. ${choice.hint}',
       child: GlassCard(
         onTap: onTap,
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.zero,
         child: SizedBox(
-          height: 138,
+          height: 148,
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              _IconBadge(icon: choice.icon, color: choice.accent, size: 48),
-              const Spacer(),
-              Text(choice.label, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, height: 1.15)),
-              const SizedBox(height: 4),
-              Text(choice.hint, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Palette.muted, fontSize: 13, height: 1.2)),
+              Container(
+                height: 58,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                color: choice.accent.withValues(alpha: 0.10),
+                child: Row(
+                  children: [
+                    _IconBadge(icon: choice.icon, color: choice.accent, size: 36),
+                    const Spacer(),
+                    Icon(Icons.arrow_forward_rounded, size: 18, color: choice.accent),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        choice.label,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, height: 1.15, letterSpacing: -0.2),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        choice.hint,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Palette.muted, fontSize: 12.5, height: 1.25),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -354,20 +445,20 @@ class _JobCard extends StatelessWidget {
         child: compact
             ? Column(
                 children: [
-                  _IconBadge(icon: choice.icon, color: Palette.violet, size: 36),
+                  _IconBadge(icon: choice.icon, color: choice.accent, size: 36),
                   const SizedBox(height: 8),
-                  Text(choice.label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13, height: 1.15)),
+                  Text(choice.label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13, height: 1.2)),
                 ],
               )
             : Row(
                 children: [
-                  _IconBadge(icon: choice.icon, color: Palette.violet, size: 40),
+                  _IconBadge(icon: choice.icon, color: choice.accent, size: 40),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text(choice.label, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w800, height: 1.15)),
+                        Text(choice.label, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, height: 1.2)),
                         const SizedBox(height: 2),
                         Text(choice.hint, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Palette.muted, fontSize: 12, height: 1.2)),
                       ],
@@ -392,8 +483,12 @@ class _IconBadge extends StatelessWidget {
     return Container(
       width: size,
       height: size,
-      decoration: BoxDecoration(color: color.withValues(alpha: 0.12), shape: BoxShape.circle),
-      child: Icon(icon, color: color, size: size * 0.5),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(size * 0.30),
+      ),
+      child: Icon(icon, color: color, size: size * 0.48),
     );
   }
 }
@@ -420,21 +515,22 @@ class _RoundButton extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Container(
-                  width: 46,
-                  height: 46,
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  width: 40,
+                  height: 40,
                   decoration: BoxDecoration(
+                    color: selected ? Palette.ink : Colors.transparent,
                     shape: BoxShape.circle,
-                    color: selected ? Palette.violet : Palette.violetSoft,
                   ),
-                  child: Icon(icon, color: selected ? Colors.white : Palette.violet, size: 22),
+                  child: Icon(icon, color: selected ? Colors.white : Palette.muted, size: 20),
                 ),
                 const SizedBox(height: 4),
                 Text(
                   label,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: selected ? Palette.violet : Palette.muted),
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: selected ? Palette.ink : Palette.muted),
                 ),
               ],
             ),
@@ -474,71 +570,79 @@ class _MenuDrawer extends StatelessWidget {
     ];
 
     return Drawer(
-      backgroundColor: const Color(0xFFF7F4FF),
+      backgroundColor: const Color(0xFFF7F6FB),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.horizontal(right: Radius.circular(28))),
       child: SafeArea(
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
               child: Row(
                 children: [
                   const Expanded(
-                    child: Text('BookMyTime', style: TextStyle(color: Palette.violet, fontWeight: FontWeight.w800)),
+                    child: Text(
+                      'BookMyTime',
+                      style: TextStyle(color: Palette.violet, fontWeight: FontWeight.w700, letterSpacing: -0.2),
+                    ),
                   ),
-                  IconButton(onPressed: () => Navigator.of(context).pop(), icon: const Icon(Icons.close_rounded)),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded),
+                  ),
                 ],
               ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
-                  if (place.isNotEmpty) Text(place, style: const TextStyle(color: Palette.muted)),
-                ],
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: const Color(0xFFE8E4F2)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700, letterSpacing: -0.3)),
+                    if (place.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(place, style: const TextStyle(color: Palette.muted)),
+                      ),
+                  ],
+                ),
               ),
             ),
             Expanded(
               child: ListView(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
                 children: [
                   for (final name in names) ...[
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(8, 12, 8, 6),
-                      child: Text(name, style: const TextStyle(fontWeight: FontWeight.w800, color: Palette.muted)),
-                    ),
-                    for (final choice in groups[name]!)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 6),
-                        child: Material(
-                          color: Colors.white,
-                          borderRadius: BorderRadius.circular(16),
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(16),
-                            onTap: () => onOpen(choice),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                              child: Row(
-                                children: [
-                                  _IconBadge(icon: choice.icon, color: Palette.violet, size: 36),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Text(choice.label, style: const TextStyle(fontWeight: FontWeight.w800)),
-                                        Text(choice.hint, style: const TextStyle(color: Palette.muted, fontSize: 12)),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
+                      padding: const EdgeInsets.fromLTRB(4, 14, 4, 8),
+                      child: Text(
+                        name.toUpperCase(),
+                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.9, color: Palette.muted),
                       ),
+                    ),
+                    Container(
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(color: const Color(0xFFE8E4F2)),
+                      ),
+                      child: Column(
+                        children: [
+                          for (var i = 0; i < groups[name]!.length; i++) ...[
+                            if (i > 0) const Divider(height: 1, indent: 58, endIndent: 12),
+                            _DrawerRow(choice: groups[name]![i], onTap: () => onOpen(groups[name]![i])),
+                          ],
+                        ],
+                      ),
+                    ),
                   ],
                 ],
               ),
@@ -549,17 +653,59 @@ class _MenuDrawer extends StatelessWidget {
                 width: double.infinity,
                 child: OutlinedButton.icon(
                   onPressed: onSignOut,
-                  icon: const Icon(Icons.logout_rounded, color: Palette.red),
-                  label: const Text('Sign out', style: TextStyle(color: Palette.red, fontWeight: FontWeight.w800)),
+                  icon: const Icon(Icons.logout_rounded, color: Palette.red, size: 18),
+                  label: const Text('Sign out', style: TextStyle(color: Palette.red, fontWeight: FontWeight.w700)),
                   style: OutlinedButton.styleFrom(
                     minimumSize: const Size.fromHeight(48),
                     side: const BorderSide(color: Color(0xFFF3C1C3)),
-                    backgroundColor: const Color(0xFFFFF1F1),
+                    backgroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                   ),
                 ),
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _DrawerRow extends StatelessWidget {
+  const _DrawerRow({required this.choice, required this.onTap});
+
+  final HomeChoice choice;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+          child: Row(
+            children: [
+              _IconBadge(icon: choice.icon, color: choice.accent, size: 36),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(choice.label, style: const TextStyle(fontWeight: FontWeight.w700, height: 1.15)),
+                    Text(
+                      choice.hint,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: Palette.muted, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right_rounded, color: Palette.muted, size: 20),
+            ],
+          ),
         ),
       ),
     );

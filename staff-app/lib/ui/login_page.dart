@@ -74,8 +74,9 @@ class _LoginPageState extends State<LoginPage> {
                           const Text(
                             'Staff sign in',
                             style: TextStyle(
-                              fontSize: 28,
-                              fontWeight: FontWeight.w900,
+                              fontSize: 26,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.4,
                               color: Palette.ink,
                             ),
                           ),

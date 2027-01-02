@@ -136,7 +136,8 @@ class Dish {
       photoUrl = _str(json['photoUrl']).isEmpty ? null : _str(json['photoUrl']),
       available = json['available'] != false,
       chefsPick = json['chefsPick'] == true,
-      categoryId = json['categoryId'] == null ? null : _str(json['categoryId']);
+      categoryId = json['categoryId'] == null ? null : _str(json['categoryId']),
+      sort = _int(json['sort']);
 
   final String id;
   final String name;
@@ -148,24 +149,35 @@ class Dish {
   final bool available;
   final bool chefsPick;
   final String? categoryId;
+  final int sort;
 }
 
 class MenuCategory {
-  MenuCategory(Map<String, Object?> json) : id = _str(json['id']), name = _str(json['name']);
+  MenuCategory(Map<String, Object?> json)
+    : id = _str(json['id']),
+      name = _str(json['name']),
+      description = _str(json['description']),
+      sort = _int(json['sort']),
+      showOnQr = json['showOnQr'] != false;
 
   final String id;
   final String name;
+  final String description;
+  final int sort;
+  final bool showOnQr;
 }
 
 class MenuData {
   MenuData(Map<String, Object?> json)
     : currency = _str(json['currency']).isEmpty ? 'INR' : _str(json['currency']),
       categories = _list(json['categories']).map(MenuCategory.new).toList(),
-      dishes = _list(json['dishes']).map(Dish.new).toList();
+      dishes = _list(json['dishes']).map(Dish.new).toList(),
+      canEdit = json['canEdit'] == true;
 
   final String currency;
   final List<MenuCategory> categories;
   final List<Dish> dishes;
+  final bool canEdit;
 }
 
 class TableQr {
@@ -261,6 +273,26 @@ class FloorApi {
       _list((await _get('kitchen'))['tickets']).map(KitchenTicket.new).toList();
   Future<WaitingData> waiting() async => WaitingData(await _get('waiting'));
   Future<MenuData> menu() async => MenuData(await _get('menu'));
+
+  Future<void> saveDish(Map<String, Object?> body) async {
+    await api.call('POST', '$_base/menu', token: token, body: {'action': 'save-dish', ...body});
+  }
+
+  Future<void> deleteDish(String id) async {
+    await api.call('POST', '$_base/menu', token: token, body: {'action': 'delete-dish', 'id': id});
+  }
+
+  Future<void> setDishAvailable(String id, bool available) async {
+    await api.call('POST', '$_base/menu', token: token, body: {'action': 'available', 'id': id, 'available': available});
+  }
+
+  Future<void> saveCategory(Map<String, Object?> body) async {
+    await api.call('POST', '$_base/menu', token: token, body: {'action': 'save-category', ...body});
+  }
+
+  Future<void> deleteCategory(String id) async {
+    await api.call('POST', '$_base/menu', token: token, body: {'action': 'delete-category', 'id': id});
+  }
   Future<QrData> qr() async => QrData(await _get('qr'));
   Future<List<CallRequest>> calls() async =>
       _list((await _get('calls'))['requests']).map(CallRequest.new).toList();
@@ -339,10 +371,31 @@ class FloorApi {
         }),
       );
 
+  Future<void> collectPayment({
+    required String id,
+    required String method,
+    required num amount,
+    String reference = '',
+  }) async {
+    await api.call('POST', '$_base/bills', token: token, body: {
+      'action': 'collect',
+      'id': id,
+      'method': method,
+      'amount': amount,
+      'reference': reference,
+    });
+  }
+
   Future<SalesData> sales() async => SalesData(await _get('sales'));
 
   Future<DeskSection> admin(String section) async =>
       DeskSection(await api.call('GET', '$_base/admin?section=$section', token: token));
+
+  Future<Map<String, Object?>> setup() async => api.call('GET', '$_base/setup', token: token);
+
+  Future<void> saveSetup(Map<String, Object?> body) async {
+    await api.call('POST', '$_base/setup', token: token, body: body);
+  }
 
   Future<void> setBookingStatus(String id, String status) async {
     await api.call('POST', '$_base/admin', token: token, body: {'id': id, 'status': status});
@@ -368,13 +421,94 @@ class OpenBill {
   final int dueMinor;
 }
 
+class BillLine {
+  BillLine(Map<String, Object?> json)
+    : name = _str(json['name']),
+      quantity = _int(json['quantity']),
+      lineTotalMinor = _int(json['lineTotalMinor']);
+
+  final String name;
+  final int quantity;
+  final int lineTotalMinor;
+}
+
+class PayOrder {
+  PayOrder(Map<String, Object?> json)
+    : id = _str(json['id']),
+      orderNo = _int(json['orderNo']),
+      tableId = _str(json['tableId']),
+      table = _str(json['table']),
+      area = _str(json['area']),
+      guest = _str(json['guest']),
+      phone = _str(json['phone']),
+      status = _str(json['status']),
+      paymentStatus = _str(json['paymentStatus']),
+      totalMinor = _int(json['totalMinor']),
+      paidMinor = _int(json['paidMinor']),
+      dueMinor = _int(json['dueMinor']),
+      claimRef = _str(json['claimRef']),
+      claimed = json['claimed'] == true,
+      lines = _list(json['lines']).map(BillLine.new).toList();
+
+  final String id;
+  final int orderNo;
+  final String tableId;
+  final String table;
+  final String area;
+  final String guest;
+  final String phone;
+  final String status;
+  final String paymentStatus;
+  final int totalMinor;
+  final int paidMinor;
+  final int dueMinor;
+  final String claimRef;
+  final bool claimed;
+  final List<BillLine> lines;
+}
+
+class RecentPayment {
+  RecentPayment(Map<String, Object?> json)
+    : id = _str(json['id']),
+      orderNo = _int(json['orderNo']),
+      table = _str(json['table']),
+      guest = _str(json['guest']),
+      phone = _str(json['phone']),
+      method = _str(json['method']),
+      amountMinor = _int(json['amountMinor']),
+      reference = _str(json['reference']),
+      refunded = json['refunded'] == true,
+      orderTotalMinor = _int(json['orderTotalMinor']),
+      orderPaidMinor = _int(json['orderPaidMinor']);
+
+  final String id;
+  final int orderNo;
+  final String table;
+  final String guest;
+  final String phone;
+  final String method;
+  final int amountMinor;
+  final String reference;
+  final bool refunded;
+  final int orderTotalMinor;
+  final int orderPaidMinor;
+}
+
 class BillsData {
   BillsData(Map<String, Object?> json)
     : currency = _str(json['currency']).isEmpty ? 'INR' : _str(json['currency']),
-      bills = _list(json['bills']).map(OpenBill.new).toList();
+      methods = json['methods'] is List
+          ? (json['methods'] as List).map((item) => item.toString()).where((item) => item.isNotEmpty).toList()
+          : const <String>['cash', 'upi', 'card', 'online', 'other'],
+      bills = _list(json['bills']).map(OpenBill.new).toList(),
+      openOrders = _list(json['openOrders']).map(PayOrder.new).toList(),
+      payments = _list(json['payments']).map(RecentPayment.new).toList();
 
   final String currency;
+  final List<String> methods;
   final List<OpenBill> bills;
+  final List<PayOrder> openOrders;
+  final List<RecentPayment> payments;
 }
 
 class BillResult {

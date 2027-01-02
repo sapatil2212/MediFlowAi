@@ -2199,6 +2199,105 @@ async function issueTableBill(table: TableRow, kind: BillKind, includeOrderId = 
   return { bill, currency: sent.currency, tableFreed, whatsapp: sent.whatsapp };
 }
 
+/** Table card on the dashboard: status, who is seated, and the open orders. */
+export const getFloorTableDeskServerFn = createServerFn({ method: "GET" })
+  .validator((data: { id?: string }) => ({ id: String(data?.id ?? "").trim() }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("tables.read");
+      if (!data.id) return { ok: false as const, error: "Choose a table" };
+      const row = await queryOne<any>(
+        `SELECT id, name, area, seatCapacity, state, floorStatus
+         FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1`,
+        [session.tenantId, data.id],
+      );
+      if (!row) return { ok: false as const, error: "Table not found" };
+      const orders = await query<any>(
+        `SELECT id, orderNo, guestName, guestPhone, status, paymentStatus, totalMinor, paidMinor, billedAt, createdAt
+         FROM RestaurantOrder
+         WHERE tenantId = ? AND tableId = ? AND status <> 'cancelled'
+           AND createdAt >= DATE_SUB(NOW(), INTERVAL 18 HOUR)
+         ORDER BY createdAt DESC LIMIT 12`,
+        [session.tenantId, data.id],
+      );
+      const ids = orders.map((order) => String(order.id));
+      const lineRows = ids.length
+        ? await query<any>(
+            `SELECT orderId, name, quantity, lineTotalMinor FROM RestaurantOrderLine
+              WHERE orderId IN (${ids.map(() => "?").join(",")})`,
+            ids,
+          )
+        : [];
+      let booking: any = null;
+      try {
+        booking = await queryOne<any>(
+          `SELECT name, phone, partySize, status, timeSlot
+           FROM Appointment
+           WHERE tenantId = ? AND tableId = ? AND status IN ('Seated', 'Confirmed')
+             AND DATE(dateTime) = CURDATE()
+           ORDER BY CASE status WHEN 'Seated' THEN 0 ELSE 1 END, dateTime DESC
+           LIMIT 1`,
+          [session.tenantId, data.id],
+        );
+      } catch {
+        booking = null;
+      }
+      const settings = await loadSettings(session.tenantId);
+      const guestOrder = orders.find((order) => order.guestName || order.guestPhone);
+      return {
+        ok: true as const,
+        currency: settings.currency,
+        table: {
+          id: String(row.id),
+          name: String(row.name || "Table"),
+          area: String(row.area || "Main"),
+          seats: asNumber(row.seatCapacity) || 4,
+          state: String(row.state || "active"),
+          status: String(row.floorStatus || "available"),
+        },
+        guest: {
+          name: String(guestOrder?.guestName || booking?.name || ""),
+          phone: String(guestOrder?.guestPhone || booking?.phone || ""),
+          partySize: asNumber(booking?.partySize),
+          bookingStatus: booking ? String(booking.status) : "",
+          time: booking ? String(booking.timeSlot || "") : "",
+        },
+        orders: orders.map((order) => ({
+          id: String(order.id),
+          orderNo: asNumber(order.orderNo),
+          status: String(order.status || ""),
+          paymentStatus: String(order.paymentStatus || ""),
+          totalMinor: asNumber(order.totalMinor),
+          paidMinor: asNumber(order.paidMinor),
+          dueMinor: Math.max(0, asNumber(order.totalMinor) - asNumber(order.paidMinor)),
+          billed: Boolean(order.billedAt),
+          lines: lineRows
+            .filter((line) => String(line.orderId) === String(order.id))
+            .map((line) => ({
+              name: String(line.name || "Item"),
+              quantity: asNumber(line.quantity),
+              lineTotalMinor: asNumber(line.lineTotalMinor),
+            })),
+        })),
+      };
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
+/** Generate the open table bill and send the PDF to the guest's WhatsApp. */
+export const generateFloorTableBillServerFn = createServerFn({ method: "POST" })
+  .validator((data: { id?: string }) => ({ id: String(data?.id ?? "").trim() }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("payments.record");
+      if (!data.id) return { ok: false as const, error: "Choose a table" };
+      return await generateOpenTableBill(session.tenantId, data.id);
+    } catch (err) {
+      return fail(err);
+    }
+  });
+
 /** One tap from the manager app: generate the open table bill and send it. */
 export const generateOpenTableBill = createServerOnlyFn(async (tenantId: string, tableId: string) => {
   const row = await queryOne<any>(
@@ -3343,26 +3442,22 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
     }
   });
 
-export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
-  .validator((data: { id?: string; method?: string; amount?: unknown; reference?: string }) => ({
-    id: String(data?.id ?? ""),
-    method: String(data?.method ?? ""),
-    amount: data?.amount,
-    reference: clip(data?.reference, 80),
-  }))
-  .handler(async ({ data }) => {
-    try {
-      const session = await requireFloor("payments.record");
-      if (!PAYMENT_METHODS.includes(data.method as PaymentMethod))
-        return { ok: false as const, error: "Unknown payment method" };
-      const amount = majorToMinor(data.amount);
-      if (amount == null || amount <= 0)
-        return { ok: false as const, error: "Enter an amount greater than zero" };
-      let becamePaid = false;
-      await withTransaction(async (conn) => {
+/** Same payment rules as the dashboard, for the staff app bearer token. */
+export const recordOrderPaymentForTenant = createServerOnlyFn(async (
+  tenantId: string,
+  input: { id: string; method: string; amount: unknown; reference: string },
+) => {
+  if (!PAYMENT_METHODS.includes(input.method as PaymentMethod))
+    return { ok: false as const, error: "Unknown payment method" };
+  const amount = majorToMinor(input.amount);
+  if (amount == null || amount <= 0)
+    return { ok: false as const, error: "Enter an amount greater than zero" };
+  let becamePaid = false;
+  try {
+    await withTransaction(async (conn) => {
         const rows = await conn.query(
           "SELECT * FROM RestaurantOrder WHERE tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
-          [session.tenantId, data.id],
+          [tenantId, input.id],
         );
         const row = rows?.[0];
         if (!row) throw new FloorError("Order not found");
@@ -3373,18 +3468,18 @@ export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
         const settings = mapSettings(
           (
             await conn.query("SELECT * FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1", [
-              session.tenantId,
+              tenantId,
             ])
           )?.[0],
         );
-        if (!settings.methods.includes(data.method as PaymentMethod)) {
+        if (!settings.methods.includes(input.method as PaymentMethod)) {
           throw new FloorError("That payment method is turned off");
         }
         const priorRows = await conn.query(
           `SELECT reference, createdAt FROM RestaurantOrderPayment
            WHERE orderId = ? AND tenantId = ? AND method = ? AND amountMinor = ? AND reference = ? AND refunded = 0
            ORDER BY createdAt DESC LIMIT 1`,
-          [data.id, session.tenantId, data.method, amount, data.reference],
+          [input.id, tenantId, input.method, amount, input.reference],
         );
         const prior = priorRows?.[0];
         const block = duplicatePaymentBlock(
@@ -3399,12 +3494,12 @@ export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
         await conn.query(
           `INSERT INTO RestaurantOrderPayment (id, orderId, tenantId, method, amountMinor, reference, refunded, createdAt)
            VALUES (?, ?, ?, ?, ?, ?, 0, NOW())`,
-          [randomUUID(), data.id, session.tenantId, data.method, amount, data.reference],
+          [randomUUID(), input.id, tenantId, input.method, amount, input.reference],
         );
         const paid = asNumber(row.paidMinor) + amount;
         const refunds = await conn.query(
           "SELECT COUNT(*) AS total FROM RestaurantOrderPayment WHERE orderId = ? AND refunded = 1",
-          [data.id],
+          [input.id],
         );
         const status = paymentStatusFrom(
           asNumber(row.totalMinor),
@@ -3413,21 +3508,37 @@ export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
         );
         await conn.query(
           "UPDATE RestaurantOrder SET paidMinor = ?, paymentStatus = ? WHERE tenantId = ? AND id = ?",
-          [paid, status, session.tenantId, data.id],
+          [paid, status, tenantId, input.id],
         );
         if (status === "paid") becamePaid = true;
       });
       if (becamePaid) {
-        // A paid bill is closed: the guest's next order starts a new invoice.
         await ensureOrderColumns();
         await execute(
           "UPDATE RestaurantOrder SET billedAt = COALESCE(billedAt, NOW()) WHERE tenantId = ? AND id = ?",
-          [session.tenantId, data.id],
+          [tenantId, input.id],
         );
-        await settleTableIfPaid(session.tenantId, data.id);
-        await notifyPaidBill(session.tenantId, data.id);
+        await settleTableIfPaid(tenantId, input.id);
+        await notifyPaidBill(tenantId, input.id);
       }
       return { ok: true as const };
+    } catch (err) {
+      return fail(err);
+    }
+  },
+);
+
+export const recordOrderPaymentServerFn = createServerFn({ method: "POST" })
+  .validator((data: { id?: string; method?: string; amount?: unknown; reference?: string }) => ({
+    id: String(data?.id ?? ""),
+    method: String(data?.method ?? ""),
+    amount: data?.amount,
+    reference: clip(data?.reference, 80),
+  }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("payments.record");
+      return await recordOrderPaymentForTenant(session.tenantId, data);
     } catch (err) {
       return fail(err);
     }
@@ -4193,37 +4304,46 @@ export const listMenuOpsServerFn = createServerFn({ method: "GET" }).handler(asy
   }
 });
 
+/** Same category rules as the dashboard, for the staff app. */
+export const saveMenuCategoryForTenant = createServerOnlyFn(async (
+  tenantId: string,
+  locationId: string | null,
+  data: Record<string, unknown>,
+) => {
+  const name = clip(data.name, 80);
+  if (!name) return { ok: false as const, error: "Type a category name" };
+  const description = clip(data.description, 300);
+  const sort = Number.isInteger(Number(data.sort)) ? Number(data.sort) : 1;
+  const showOnQr = data.showOnQr === false ? 0 : 1;
+  if (data.id) {
+    const result = await execute(
+      `UPDATE RestaurantMenuCategory SET name = ?, description = ?, displayOrder = ?, showOnQr = ?
+       WHERE tenantId = ? AND id = ?`,
+      [name, description, sort, showOnQr, tenantId, String(data.id)],
+    );
+    if (result.affectedRows === 0) return { ok: false as const, error: "Category not found" };
+    return { ok: true as const };
+  }
+  try {
+    await execute(
+      `INSERT INTO RestaurantMenuCategory
+        (id, tenantId, locationId, name, description, displayOrder, showOnQr, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NOW())`,
+      [randomUUID(), tenantId, locationId, name, description, sort, showOnQr],
+    );
+  } catch (err) {
+    if (isDup(err)) return { ok: false as const, error: "That category name already exists" };
+    throw err;
+  }
+  return { ok: true as const };
+});
+
 export const saveMenuCategoryOpsServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("menu.write");
-      const name = clip(data.name, 80);
-      if (!name) return { ok: false as const, error: "Type a category name" };
-      const description = clip(data.description, 300);
-      const sort = Number.isInteger(Number(data.sort)) ? Number(data.sort) : 1;
-      const showOnQr = data.showOnQr === false ? 0 : 1;
-      if (data.id) {
-        const result = await execute(
-          `UPDATE RestaurantMenuCategory SET name = ?, description = ?, displayOrder = ?, showOnQr = ?
-           WHERE tenantId = ? AND id = ?`,
-          [name, description, sort, showOnQr, session.tenantId, String(data.id)],
-        );
-        if (result.affectedRows === 0) return { ok: false as const, error: "Category not found" };
-        return { ok: true as const };
-      }
-      try {
-        await execute(
-          `INSERT INTO RestaurantMenuCategory
-            (id, tenantId, locationId, name, description, displayOrder, showOnQr, createdAt)
-           VALUES (?, ?, ?, ?, ?, ?, ?, NOW())`,
-          [randomUUID(), session.tenantId, session.locationId, name, description, sort, showOnQr],
-        );
-      } catch (err) {
-        if (isDup(err)) return { ok: false as const, error: "That category name already exists" };
-        throw err;
-      }
-      return { ok: true as const };
+      return await saveMenuCategoryForTenant(session.tenantId, session.locationId, data);
     } catch (err) {
       return fail(err);
     }
@@ -4277,82 +4397,88 @@ async function hostPhoto(photo: string | null, tenantId: string): Promise<string
   }
 }
 
+/** Same dish rules as the dashboard, for the staff app. */
+export const saveMenuDishForTenant = createServerOnlyFn(async (
+  tenantId: string,
+  locationId: string | null,
+  data: Record<string, unknown>,
+) => {
+  const name = clip(data.name, 120);
+  if (!name) return { ok: false as const, error: "Type a dish name" };
+  const price = majorToMinor(data.price);
+  if (price == null) return { ok: false as const, error: "Enter a price" };
+  const diet = DIET_TYPES.includes(data.diet as DietType) ? (data.diet as DietType) : "veg";
+  const description = clip(data.description, 1000);
+  const prep = data.prepMinutes == null || data.prepMinutes === "" ? null : Number(data.prepMinutes);
+  if (prep != null && (!Number.isInteger(prep) || prep < 0 || prep > 300)) {
+    return { ok: false as const, error: "Prep minutes must be from 0 to 300" };
+  }
+  const checked = cleanPhoto(data.photoUrl);
+  if (checked === "bad") return { ok: false as const, error: "Use a PNG, JPEG, or WebP, or an https image link" };
+  const photo = await hostPhoto(checked, tenantId);
+  const categoryId = String(data.categoryId ?? "").trim() || null;
+  const categoryError = await categoryProblem(tenantId, categoryId);
+  if (categoryError) return { ok: false as const, error: categoryError };
+  const sort = Number.isInteger(Number(data.sort)) ? Number(data.sort) : 1;
+  const state = data.available === false ? "unavailable" : "available";
+  const chefsPick = data.chefsPick === true ? 1 : 0;
+  if (data.id) {
+    const result = await execute(
+      `UPDATE RestaurantMenuItem
+       SET name = ?, priceMinor = ?, categoryId = ?, description = ?, displayOrder = ?, state = ?,
+           dietType = ?, prepMinutes = ?, photoUrl = ?, chefsPick = ?
+       WHERE tenantId = ? AND id = ?`,
+      [name, price, categoryId, description, sort, state, diet, prep, photo, chefsPick, tenantId, String(data.id)],
+    );
+    if (result.affectedRows === 0) return { ok: false as const, error: "Dish not found" };
+    return { ok: true as const };
+  }
+  await execute(
+    `INSERT INTO RestaurantMenuItem
+      (id, tenantId, locationId, categoryId, name, priceMinor, description, displayOrder, state,
+       dietType, prepMinutes, photoUrl, chefsPick, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+    [randomUUID(), tenantId, locationId, categoryId, name, price, description, sort, state, diet, prep, photo, chefsPick],
+  );
+  return { ok: true as const };
+});
+
 export const saveMenuDishOpsServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("menu.write");
-      const name = clip(data.name, 120);
-      if (!name) return { ok: false as const, error: "Type a dish name" };
-      const price = majorToMinor(data.price);
-      if (price == null) return { ok: false as const, error: "Enter a price" };
-      const diet = DIET_TYPES.includes(data.diet as DietType) ? (data.diet as DietType) : "veg";
-      const description = clip(data.description, 1000);
-      const prep =
-        data.prepMinutes == null || data.prepMinutes === "" ? null : Number(data.prepMinutes);
-      if (prep != null && (!Number.isInteger(prep) || prep < 0 || prep > 300)) {
-        return { ok: false as const, error: "Prep minutes must be from 0 to 300" };
-      }
-      const checked = cleanPhoto(data.photoUrl);
-      if (checked === "bad")
-        return { ok: false as const, error: "Use a PNG, JPEG, or WebP, or an https image link" };
-      const photo = await hostPhoto(checked, session.tenantId);
-      const categoryId = String(data.categoryId ?? "").trim() || null;
-      const categoryError = await categoryProblem(session.tenantId, categoryId);
-      if (categoryError) return { ok: false as const, error: categoryError };
-      const sort = Number.isInteger(Number(data.sort)) ? Number(data.sort) : 1;
-      const state = data.available === false ? "unavailable" : "available";
-      const chefsPick = data.chefsPick === true ? 1 : 0;
-      if (data.id) {
-        const result = await execute(
-          `UPDATE RestaurantMenuItem
-           SET name = ?, priceMinor = ?, categoryId = ?, description = ?, displayOrder = ?, state = ?,
-               dietType = ?, prepMinutes = ?, photoUrl = ?, chefsPick = ?
-           WHERE tenantId = ? AND id = ?`,
-          [
-            name,
-            price,
-            categoryId,
-            description,
-            sort,
-            state,
-            diet,
-            prep,
-            photo,
-            chefsPick,
-            session.tenantId,
-            String(data.id),
-          ],
-        );
-        if (result.affectedRows === 0) return { ok: false as const, error: "Dish not found" };
-        return { ok: true as const };
-      }
-      await execute(
-        `INSERT INTO RestaurantMenuItem
-          (id, tenantId, locationId, categoryId, name, priceMinor, description, displayOrder, state,
-           dietType, prepMinutes, photoUrl, chefsPick, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
-        [
-          randomUUID(),
-          session.tenantId,
-          session.locationId,
-          categoryId,
-          name,
-          price,
-          description,
-          sort,
-          state,
-          diet,
-          prep,
-          photo,
-          chefsPick,
-        ],
-      );
-      return { ok: true as const };
+      return await saveMenuDishForTenant(session.tenantId, session.locationId, data);
     } catch (err) {
       return fail(err);
     }
   });
+
+export const setDishAvailabilityForTenant = createServerOnlyFn(async (
+  tenantId: string,
+  id: string,
+  available: boolean,
+) => {
+  const result = await execute(
+    "UPDATE RestaurantMenuItem SET state = ? WHERE tenantId = ? AND id = ?",
+    [available ? "available" : "unavailable", tenantId, id],
+  );
+  if (result.affectedRows === 0) return { ok: false as const, error: "Dish not found" };
+  return { ok: true as const };
+});
+
+export const deleteMenuDishForTenant = createServerOnlyFn(async (tenantId: string, id: string) => {
+  const result = await execute("DELETE FROM RestaurantMenuItem WHERE tenantId = ? AND id = ?", [tenantId, id]);
+  if (result.affectedRows === 0) return { ok: false as const, error: "Dish not found" };
+  return { ok: true as const };
+});
+
+export const deleteMenuCategoryForTenant = createServerOnlyFn(async (tenantId: string, id: string) => {
+  await execute("UPDATE RestaurantMenuItem SET categoryId = NULL WHERE tenantId = ? AND categoryId = ?", [tenantId, id]);
+  const result = await execute("DELETE FROM RestaurantMenuCategory WHERE tenantId = ? AND id = ?", [tenantId, id]);
+  if (result.affectedRows === 0) return { ok: false as const, error: "Category not found" };
+  return { ok: true as const };
+});
 
 export const setDishAvailabilityServerFn = createServerFn({ method: "POST" })
   .validator((data: { id?: string; available?: boolean }) => ({
@@ -4362,12 +4488,7 @@ export const setDishAvailabilityServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("menu.write");
-      const result = await execute(
-        "UPDATE RestaurantMenuItem SET state = ? WHERE tenantId = ? AND id = ?",
-        [data.available ? "available" : "unavailable", session.tenantId, data.id],
-      );
-      if (result.affectedRows === 0) return { ok: false as const, error: "Dish not found" };
-      return { ok: true as const };
+      return await setDishAvailabilityForTenant(session.tenantId, data.id, data.available);
     } catch (err) {
       return fail(err);
     }
@@ -4378,12 +4499,7 @@ export const deleteMenuDishOpsServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("menu.write");
-      const result = await execute("DELETE FROM RestaurantMenuItem WHERE tenantId = ? AND id = ?", [
-        session.tenantId,
-        data.id,
-      ]);
-      if (result.affectedRows === 0) return { ok: false as const, error: "Dish not found" };
-      return { ok: true as const };
+      return await deleteMenuDishForTenant(session.tenantId, data.id);
     } catch (err) {
       return fail(err);
     }
@@ -4394,16 +4510,7 @@ export const deleteMenuCategoryOpsServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("menu.write");
-      await execute(
-        "UPDATE RestaurantMenuItem SET categoryId = NULL WHERE tenantId = ? AND categoryId = ?",
-        [session.tenantId, data.id],
-      );
-      const result = await execute(
-        "DELETE FROM RestaurantMenuCategory WHERE tenantId = ? AND id = ?",
-        [session.tenantId, data.id],
-      );
-      if (result.affectedRows === 0) return { ok: false as const, error: "Category not found" };
-      return { ok: true as const };
+      return await deleteMenuCategoryForTenant(session.tenantId, data.id);
     } catch (err) {
       return fail(err);
     }
@@ -4426,85 +4533,90 @@ export const getOpsSettingsServerFn = createServerFn({ method: "GET" }).handler(
   }
 });
 
+/** Same QR and bill settings rules as the dashboard, for the staff app. */
+export const saveOpsSettingsForTenant = createServerOnlyFn(async (
+  tenantId: string,
+  data: Record<string, unknown>,
+) => {
+  const tax = Number(data.taxHundredths);
+  const service = Number(data.serviceHundredths);
+  if (
+    !Number.isInteger(tax) ||
+    tax < 0 ||
+    tax > 10000 ||
+    !Number.isInteger(service) ||
+    service < 0 ||
+    service > 10000
+  ) {
+    return { ok: false as const, error: "Tax and service charge must be from 0 to 100" };
+  }
+  const methods = Array.isArray(data.methods)
+    ? data.methods.filter((method): method is PaymentMethod => PAYMENT_METHODS.includes(method as PaymentMethod))
+    : ["cash", "upi", "card"];
+  if (methods.length === 0) return { ok: false as const, error: "Keep at least one payment method" };
+  const google = clip(data.googleReviewUrl, 500);
+  if (google && !/^https:\/\/\S+$/i.test(google)) {
+    return { ok: false as const, error: "The Google review link must start with https://" };
+  }
+  const phones = String(data.staffPhones ?? "")
+    .split(/[\s,]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const normalised: string[] = [];
+  for (const phone of phones) {
+    const mobile = normaliseMobile(phone);
+    if (!mobile) return { ok: false as const, error: `Not a mobile number: ${phone}` };
+    if (!normalised.includes(mobile)) normalised.push(mobile);
+  }
+  if (normalised.length > 8) return { ok: false as const, error: "You can save at most 8 staff numbers" };
+  const wifiSecurity = data.wifiSecurity === "open" ? "open" : "wpa";
+  await execute(
+    `INSERT INTO RestaurantOpsSettings
+      (tenantId, orderingEnabled, autoAccept, requirePhone, welcomeMessage, currency, taxHundredths,
+       serviceHundredths, paymentMethods, upiId, upiName, wifiEnabled, wifiSsid, wifiSecurity, wifiPassword,
+       feedbackEnabled, googleReviewUrl, guestNotify, staffNotify, staffPhones, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+     ON DUPLICATE KEY UPDATE
+       orderingEnabled = VALUES(orderingEnabled), autoAccept = VALUES(autoAccept),
+       requirePhone = VALUES(requirePhone), welcomeMessage = VALUES(welcomeMessage),
+       currency = VALUES(currency), taxHundredths = VALUES(taxHundredths),
+       serviceHundredths = VALUES(serviceHundredths), paymentMethods = VALUES(paymentMethods),
+       upiId = VALUES(upiId), upiName = VALUES(upiName), wifiEnabled = VALUES(wifiEnabled),
+       wifiSsid = VALUES(wifiSsid), wifiSecurity = VALUES(wifiSecurity), wifiPassword = VALUES(wifiPassword),
+       feedbackEnabled = VALUES(feedbackEnabled), googleReviewUrl = VALUES(googleReviewUrl),
+       guestNotify = VALUES(guestNotify), staffNotify = VALUES(staffNotify), staffPhones = VALUES(staffPhones)`,
+    [
+      tenantId,
+      data.orderingEnabled === false ? 0 : 1,
+      data.autoAccept === true ? 1 : 0,
+      data.requirePhone === true ? 1 : 0,
+      clip(data.welcomeMessage, 500),
+      clip(data.currency, 8) || "INR",
+      tax,
+      service,
+      methods.join(","),
+      clip(data.upiId, 80),
+      clip(data.upiName, 80),
+      data.wifiEnabled === true ? 1 : 0,
+      clip(data.wifiSsid, 32),
+      wifiSecurity,
+      wifiSecurity === "open" ? "" : clip(data.wifiPassword, 64),
+      data.feedbackEnabled === false ? 0 : 1,
+      google,
+      data.guestNotify === false ? 0 : 1,
+      data.staffNotify === true ? 1 : 0,
+      normalised.join(","),
+    ],
+  );
+  return { ok: true as const };
+});
+
 export const saveOpsSettingsServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("qrSettings");
-      const tax = Number(data.taxHundredths);
-      const service = Number(data.serviceHundredths);
-      if (
-        !Number.isInteger(tax) ||
-        tax < 0 ||
-        tax > 10000 ||
-        !Number.isInteger(service) ||
-        service < 0 ||
-        service > 10000
-      ) {
-        return { ok: false as const, error: "Tax and service charge must be from 0 to 100" };
-      }
-      const methods = Array.isArray(data.methods)
-        ? data.methods.filter((method): method is PaymentMethod =>
-            PAYMENT_METHODS.includes(method as PaymentMethod),
-          )
-        : ["cash", "upi", "card"];
-      if (methods.length === 0)
-        return { ok: false as const, error: "Keep at least one payment method" };
-      const google = clip(data.googleReviewUrl, 500);
-      if (google && !/^https:\/\/\S+$/i.test(google))
-        return { ok: false as const, error: "The Google review link must start with https://" };
-      const phones = String(data.staffPhones ?? "")
-        .split(/[\s,]+/)
-        .map((part) => part.trim())
-        .filter(Boolean);
-      const normalised: string[] = [];
-      for (const phone of phones) {
-        const mobile = normaliseMobile(phone);
-        if (!mobile) return { ok: false as const, error: `Not a mobile number: ${phone}` };
-        if (!normalised.includes(mobile)) normalised.push(mobile);
-      }
-      if (normalised.length > 8)
-        return { ok: false as const, error: "You can save at most 8 staff numbers" };
-      const wifiSecurity = data.wifiSecurity === "open" ? "open" : "wpa";
-      await execute(
-        `INSERT INTO RestaurantOpsSettings
-          (tenantId, orderingEnabled, autoAccept, requirePhone, welcomeMessage, currency, taxHundredths,
-           serviceHundredths, paymentMethods, upiId, upiName, wifiEnabled, wifiSsid, wifiSecurity, wifiPassword,
-           feedbackEnabled, googleReviewUrl, guestNotify, staffNotify, staffPhones, createdAt)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
-         ON DUPLICATE KEY UPDATE
-           orderingEnabled = VALUES(orderingEnabled), autoAccept = VALUES(autoAccept),
-           requirePhone = VALUES(requirePhone), welcomeMessage = VALUES(welcomeMessage),
-           currency = VALUES(currency), taxHundredths = VALUES(taxHundredths),
-           serviceHundredths = VALUES(serviceHundredths), paymentMethods = VALUES(paymentMethods),
-           upiId = VALUES(upiId), upiName = VALUES(upiName), wifiEnabled = VALUES(wifiEnabled),
-           wifiSsid = VALUES(wifiSsid), wifiSecurity = VALUES(wifiSecurity), wifiPassword = VALUES(wifiPassword),
-           feedbackEnabled = VALUES(feedbackEnabled), googleReviewUrl = VALUES(googleReviewUrl),
-           guestNotify = VALUES(guestNotify), staffNotify = VALUES(staffNotify), staffPhones = VALUES(staffPhones)`,
-        [
-          session.tenantId,
-          data.orderingEnabled === false ? 0 : 1,
-          data.autoAccept === true ? 1 : 0,
-          data.requirePhone === true ? 1 : 0,
-          clip(data.welcomeMessage, 500),
-          clip(data.currency, 8) || "INR",
-          tax,
-          service,
-          methods.join(","),
-          clip(data.upiId, 80),
-          clip(data.upiName, 80),
-          data.wifiEnabled === true ? 1 : 0,
-          clip(data.wifiSsid, 32),
-          wifiSecurity,
-          wifiSecurity === "open" ? "" : clip(data.wifiPassword, 64),
-          data.feedbackEnabled === false ? 0 : 1,
-          google,
-          data.guestNotify === false ? 0 : 1,
-          data.staffNotify === true ? 1 : 0,
-          normalised.join(","),
-        ],
-      );
-      return { ok: true as const };
+      return await saveOpsSettingsForTenant(session.tenantId, data);
     } catch (err) {
       return fail(err);
     }
@@ -4761,56 +4873,81 @@ async function assignTables(tenantId: string, staffId: string, tableIds: string[
   );
 }
 
+export const saveFloorUserForTenant = createServerOnlyFn(async (
+  tenantId: string,
+  data: Record<string, unknown>,
+) => {
+  const name = clip(data.name, 80);
+  const email = validateEmail(data.email);
+  const role = String(data.role ?? "");
+  if (!name) return { ok: false as const, error: "Type a name" };
+  if (!email) return { ok: false as const, error: "Type a valid email" };
+  if (!FLOOR_ROLES.includes(role as (typeof FLOOR_ROLES)[number])) {
+    return { ok: false as const, error: "Choose Manager, Waiter, or Floor staff" };
+  }
+  if (data.id) {
+    if (await emailTaken(email, String(data.id))) return { ok: false as const, error: "That email is already in use" };
+    const sets = ["name = ?", "email = ?", "role = ?"];
+    const params: unknown[] = [name, email, role];
+    if (data.password) {
+      const problem = validateFloorPassword(data.password);
+      if (problem) return { ok: false as const, error: problem };
+      const bcrypt = await import("bcryptjs");
+      sets.push("password = ?");
+      params.push(await bcrypt.hash(String(data.password), 10));
+    }
+    params.push(tenantId, String(data.id));
+    const result = await execute(
+      `UPDATE SubUser SET ${sets.join(", ")} WHERE tenantId = ? AND id = ? AND role IN ('resto_manager','resto_waiter','resto_floor')`,
+      params,
+    );
+    if (result.affectedRows === 0) return { ok: false as const, error: "Login not found" };
+    const tables = chosenTableIds(data.tableIds);
+    if (tables) await assignTables(tenantId, String(data.id), tables);
+    return { ok: true as const };
+  }
+  const problem = validateFloorPassword(data.password);
+  if (problem) return { ok: false as const, error: problem };
+  if (await emailTaken(email)) return { ok: false as const, error: "That email is already in use" };
+  const bcrypt = await import("bcryptjs");
+  const hash = await bcrypt.hash(String(data.password), 10);
+  const id = randomUUID();
+  await execute(
+    `INSERT INTO SubUser (id, tenantId, name, email, phone, role, password, isActive, createdAt)
+     VALUES (?, ?, ?, ?, NULL, ?, ?, 1, NOW())`,
+    [id, tenantId, name, email, role, hash],
+  );
+  const tables = chosenTableIds(data.tableIds);
+  if (tables) await assignTables(tenantId, id, tables);
+  return { ok: true as const };
+});
+
+export const setFloorUserActiveForTenant = createServerOnlyFn(async (tenantId: string, id: string, active: boolean) => {
+  const result = await execute(
+    `UPDATE SubUser SET isActive = ? WHERE tenantId = ? AND id = ? AND role IN ('resto_manager','resto_waiter','resto_floor')`,
+    [active ? 1 : 0, tenantId, id],
+  );
+  if (result.affectedRows === 0) return { ok: false as const, error: "Login not found" };
+  return { ok: true as const };
+});
+
+export const deleteFloorUserForTenant = createServerOnlyFn(async (tenantId: string, id: string) => {
+  await execute("UPDATE RestaurantTable SET assignedStaffId = NULL WHERE tenantId = ? AND assignedStaffId = ?", [tenantId, id]);
+  await execute("DELETE FROM SubUserSession WHERE subUserId = ?", [id]);
+  const result = await execute(
+    `DELETE FROM SubUser WHERE tenantId = ? AND id = ? AND role IN ('resto_manager','resto_waiter','resto_floor')`,
+    [tenantId, id],
+  );
+  if (result.affectedRows === 0) return { ok: false as const, error: "Login not found" };
+  return { ok: true as const };
+});
+
 export const saveFloorUserServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("team");
-      const name = clip(data.name, 80);
-      const email = validateEmail(data.email);
-      const role = String(data.role ?? "");
-      if (!name) return { ok: false as const, error: "Type a name" };
-      if (!email) return { ok: false as const, error: "Type a valid email" };
-      if (!FLOOR_ROLES.includes(role as (typeof FLOOR_ROLES)[number])) {
-        return { ok: false as const, error: "Choose Manager, Waiter, or Floor staff" };
-      }
-      if (data.id) {
-        if (await emailTaken(email, String(data.id)))
-          return { ok: false as const, error: "That email is already in use" };
-        const sets = ["name = ?", "email = ?", "role = ?"];
-        const params: unknown[] = [name, email, role];
-        if (data.password) {
-          const problem = validateFloorPassword(data.password);
-          if (problem) return { ok: false as const, error: problem };
-          const bcrypt = await import("bcryptjs");
-          sets.push("password = ?");
-          params.push(await bcrypt.hash(String(data.password), 10));
-        }
-        params.push(session.tenantId, String(data.id));
-        const result = await execute(
-          `UPDATE SubUser SET ${sets.join(", ")} WHERE tenantId = ? AND id = ? AND role IN ('resto_manager','resto_waiter','resto_floor')`,
-          params,
-        );
-        if (result.affectedRows === 0) return { ok: false as const, error: "Login not found" };
-        const tables = chosenTableIds(data.tableIds);
-        if (tables) await assignTables(session.tenantId, String(data.id), tables);
-        return { ok: true as const };
-      }
-      const problem = validateFloorPassword(data.password);
-      if (problem) return { ok: false as const, error: problem };
-      if (await emailTaken(email))
-        return { ok: false as const, error: "That email is already in use" };
-      const bcrypt = await import("bcryptjs");
-      const hash = await bcrypt.hash(String(data.password), 10);
-      const id = randomUUID();
-      await execute(
-        `INSERT INTO SubUser (id, tenantId, name, email, phone, role, password, isActive, createdAt)
-         VALUES (?, ?, ?, ?, NULL, ?, ?, 1, NOW())`,
-        [id, session.tenantId, name, email, role, hash],
-      );
-      const tables = chosenTableIds(data.tableIds);
-      if (tables) await assignTables(session.tenantId, id, tables);
-      return { ok: true as const };
+      return await saveFloorUserForTenant(session.tenantId, data);
     } catch (err) {
       const message = err instanceof Error ? err.message : "";
       if (/Data truncated|Incorrect .* value/i.test(message)) {
@@ -4828,12 +4965,7 @@ export const setFloorUserActiveServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("team");
-      const result = await execute(
-        `UPDATE SubUser SET isActive = ? WHERE tenantId = ? AND id = ? AND role IN ('resto_manager','resto_waiter','resto_floor')`,
-        [data.active ? 1 : 0, session.tenantId, data.id],
-      );
-      if (result.affectedRows === 0) return { ok: false as const, error: "Login not found" };
-      return { ok: true as const };
+      return await setFloorUserActiveForTenant(session.tenantId, data.id, data.active);
     } catch (err) {
       return fail(err);
     }
@@ -4844,17 +4976,7 @@ export const deleteFloorUserServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("team");
-      await execute(
-        "UPDATE RestaurantTable SET assignedStaffId = NULL WHERE tenantId = ? AND assignedStaffId = ?",
-        [session.tenantId, data.id],
-      );
-      await execute("DELETE FROM SubUserSession WHERE subUserId = ?", [data.id]);
-      const result = await execute(
-        `DELETE FROM SubUser WHERE tenantId = ? AND id = ? AND role IN ('resto_manager','resto_waiter','resto_floor')`,
-        [session.tenantId, data.id],
-      );
-      if (result.affectedRows === 0) return { ok: false as const, error: "Login not found" };
-      return { ok: true as const };
+      return await deleteFloorUserForTenant(session.tenantId, data.id);
     } catch (err) {
       return fail(err);
     }
@@ -5386,53 +5508,63 @@ export const getBillProfileServerFn = createServerFn({ method: "GET" }).handler(
   }
 });
 
+/** Same bill letterhead rules as the dashboard. Omitted images keep the saved ones. */
+export const saveBillProfileForTenant = createServerOnlyFn(async (
+  tenantId: string,
+  data: Record<string, unknown>,
+) => {
+  const businessName = clip(data.businessName, 160);
+  if (!businessName) return { ok: false as const, error: "Type the business name" };
+  const current = await loadBillProfile(tenantId);
+  const images: (string | null)[] = [];
+  for (const key of ["logo", "signature", "stamp", "paymentQr"] as const) {
+    if (data[key] == null) {
+      images.push(current[key] || null);
+      continue;
+    }
+    const image = cleanPhoto(data[key]);
+    if (image === "bad") return { ok: false as const, error: "Images must be PNG, JPEG or WebP and not too large" };
+    images.push(image);
+  }
+  const upiId = clip(data.upiId, 80);
+  if (upiId && !/^[\w.-]{2,}@[A-Za-z]{2,}$/.test(upiId)) {
+    return { ok: false as const, error: "A UPI ID looks like name@bank" };
+  }
+  const taxes = parseGstLines(data.taxes);
+  await execute(
+    `INSERT INTO RestaurantBillProfile
+      (tenantId, businessName, address, contact, taxId, terms, logo, signature, stamp, paymentQr, taxes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE
+       businessName = VALUES(businessName), address = VALUES(address), contact = VALUES(contact),
+       taxId = VALUES(taxId), terms = VALUES(terms), logo = VALUES(logo),
+       signature = VALUES(signature), stamp = VALUES(stamp), paymentQr = VALUES(paymentQr),
+       taxes = VALUES(taxes)`,
+    [
+      tenantId,
+      businessName,
+      clip(data.address, 500),
+      clip(data.contact, 200),
+      clip(data.taxId, 40),
+      clip(data.terms, 1500),
+      ...images,
+      JSON.stringify(taxes),
+    ],
+  );
+  await execute(
+    `INSERT INTO RestaurantOpsSettings (tenantId, upiId, upiName, taxHundredths) VALUES (?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE upiId = VALUES(upiId), upiName = VALUES(upiName), taxHundredths = VALUES(taxHundredths)`,
+    [tenantId, upiId, clip(data.upiName, 80), gstHundredths(taxes)],
+  );
+  return { ok: true as const };
+});
+
 export const saveBillProfileServerFn = createServerFn({ method: "POST" })
   .validator((data: Record<string, unknown>) => data ?? {})
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("billing");
-      const businessName = clip(data.businessName, 160);
-      if (!businessName) return { ok: false as const, error: "Type the business name" };
-      const images: (string | null)[] = [];
-      for (const key of ["logo", "signature", "stamp", "paymentQr"]) {
-        const image = cleanPhoto(data[key]);
-        if (image === "bad")
-          return {
-            ok: false as const,
-            error: "Images must be PNG, JPEG or WebP and not too large",
-          };
-        images.push(image);
-      }
-      const upiId = clip(data.upiId, 80);
-      if (upiId && !/^[\w.-]{2,}@[A-Za-z]{2,}$/.test(upiId))
-        return { ok: false as const, error: "A UPI ID looks like name@bank" };
-      const taxes = parseGstLines(data.taxes);
-      await execute(
-        `INSERT INTO RestaurantBillProfile
-          (tenantId, businessName, address, contact, taxId, terms, logo, signature, stamp, paymentQr, taxes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           businessName = VALUES(businessName), address = VALUES(address), contact = VALUES(contact),
-           taxId = VALUES(taxId), terms = VALUES(terms), logo = VALUES(logo),
-           signature = VALUES(signature), stamp = VALUES(stamp), paymentQr = VALUES(paymentQr),
-           taxes = VALUES(taxes)`,
-        [
-          session.tenantId,
-          businessName,
-          clip(data.address, 500),
-          clip(data.contact, 200),
-          clip(data.taxId, 40),
-          clip(data.terms, 1500),
-          ...images,
-          JSON.stringify(taxes),
-        ],
-      );
-      await execute(
-        `INSERT INTO RestaurantOpsSettings (tenantId, upiId, upiName, taxHundredths) VALUES (?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE upiId = VALUES(upiId), upiName = VALUES(upiName), taxHundredths = VALUES(taxHundredths)`,
-        [session.tenantId, upiId, clip(data.upiName, 80), gstHundredths(taxes)],
-      );
-      return { ok: true as const };
+      return await saveBillProfileForTenant(session.tenantId, data);
     } catch (err) {
       return fail(err);
     }

@@ -12,6 +12,7 @@ import '../waiter/qr_page.dart';
 import '../waiter/tables_page.dart';
 import '../waiter/waiting_page.dart';
 import 'bills_page.dart';
+import 'setup_pages.dart';
 
 class AdminDestination {
   const AdminDestination(this.label, this.icon, this.kind, {this.adminOnly = false});
@@ -106,6 +107,10 @@ class AdminHome extends StatelessWidget {
       'page-menu' => MenuPage(api: floor, onBack: () => Navigator.of(context).pop()),
       'page-qr' => QrPage(api: floor, onBack: () => Navigator.of(context).pop()),
       'page-payments' => BillsPage(api: floor, title: sales ? 'Admin' : 'Manager'),
+      'billing' => BillingSetupPage(api: floor),
+      'qr-settings' => QrSettingsPage(api: floor),
+      'settings' => RestaurantSettingsPage(api: floor, canEdit: sales),
+      'staff' => StaffPage(api: floor),
       'page-profile' => ProfilePage(
           api: api,
           session: session,
@@ -176,6 +181,56 @@ class _AdminSectionPageState extends State<AdminSectionPage> {
     }
   }
 
+  Future<void> _order(DeskItem item, String status) async {
+    var reason = '';
+    if (status == 'cancelled') {
+      final box = TextEditingController();
+      final yes = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Cancel this order?'),
+          content: TextField(
+            controller: box,
+            decoration: const InputDecoration(labelText: 'Reason'),
+            textCapitalization: TextCapitalization.sentences,
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Keep')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Cancel order')),
+          ],
+        ),
+      );
+      reason = box.text.trim();
+      box.dispose();
+      if (yes != true) return;
+      if (reason.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Type a reason for the cancellation')));
+        }
+        return;
+      }
+    }
+    try {
+      await widget.floor.setOrderStatus(item.id, status, reason: reason);
+      if (mounted) setState(() => _reload++);
+    } on StaffApiException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    }
+  }
+
+  Future<void> _request(DeskItem item, String status) async {
+    try {
+      await widget.floor.setCall(item.id, status);
+      if (mounted) setState(() => _reload++);
+    } on StaffApiException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return LiveScreen<DeskSection>(
@@ -214,8 +269,32 @@ class _AdminSectionPageState extends State<AdminSectionPage> {
                       Wrap(
                         spacing: 8,
                         children: [
-                          for (final status in ['Confirmed', 'Seated', 'Completed', 'Cancelled'])
+                          for (final status in ['Confirmed', 'Seated', 'Completed', 'Cancelled', 'No Show'])
                             OutlinedButton(onPressed: () => _status(item, status), child: Text(status)),
+                        ],
+                      ),
+                    ],
+                    if (item.kind == 'order' && item.id.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          if (item.meta == 'placed') OutlinedButton(onPressed: () => _order(item, 'accepted'), child: const Text('Accept')),
+                          if (item.meta == 'accepted') OutlinedButton(onPressed: () => _order(item, 'preparing'), child: const Text('Cooking')),
+                          if (item.meta == 'preparing') OutlinedButton(onPressed: () => _order(item, 'ready'), child: const Text('Ready')),
+                          if (item.meta == 'ready') OutlinedButton(onPressed: () => _order(item, 'served'), child: const Text('Served')),
+                          if (item.meta == 'served') OutlinedButton(onPressed: () => _order(item, 'completed'), child: const Text('Completed')),
+                          if (item.meta != 'served') OutlinedButton(onPressed: () => _order(item, 'cancelled'), child: const Text('Cancel')),
+                        ],
+                      ),
+                    ],
+                    if (item.kind == 'request' && item.id.isNotEmpty && item.meta != 'resolved') ...[
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        children: [
+                          if (item.meta == 'open') OutlinedButton(onPressed: () => _request(item, 'acknowledged'), child: const Text('On my way')),
+                          OutlinedButton(onPressed: () => _request(item, 'resolved'), child: const Text('Done')),
                         ],
                       ),
                     ],

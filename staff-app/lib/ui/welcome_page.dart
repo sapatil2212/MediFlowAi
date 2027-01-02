@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../staff_api.dart';
+import 'glass.dart';
 
 class WelcomePage extends StatelessWidget {
   const WelcomePage({super.key, required this.session, required this.onSignOut});
@@ -15,7 +16,8 @@ class WelcomePage extends StatelessWidget {
     final clinic = profile.clinicName ?? 'Your clinic';
 
     return Scaffold(
-      body: SafeArea(
+      body: AuroraBackground(
+        child: SafeArea(
         child: Column(
           children: [
             Padding(
@@ -32,13 +34,13 @@ class WelcomePage extends StatelessWidget {
                           'BookMyTime',
                           style: TextStyle(
                             fontWeight: FontWeight.w700,
-                            color: Color(0xFF00246D),
+                            color: Palette.ink,
                             fontSize: 16,
                           ),
                         ),
                         Text(
                           'Staff',
-                          style: TextStyle(color: Color(0xFF5C6B84), fontSize: 12),
+                          style: TextStyle(color: Palette.muted, fontSize: 12),
                         ),
                       ],
                     ),
@@ -57,13 +59,13 @@ class WelcomePage extends StatelessWidget {
                       fontSize: 30,
                       height: 1.15,
                       fontWeight: FontWeight.w700,
-                      color: Color(0xFF00246D),
+                      color: Palette.ink,
                     ),
                   ),
                   const SizedBox(height: 8),
                   Text(
                     profile.welcomeLine(clinic),
-                    style: const TextStyle(fontSize: 16, height: 1.4, color: Color(0xFF3E4C66)),
+                    style: const TextStyle(fontSize: 16, height: 1.4, color: Palette.ink),
                   ),
                   const SizedBox(height: 18),
                   _RoleBanner(profile: profile),
@@ -117,6 +119,7 @@ class WelcomePage extends StatelessWidget {
             ),
           ],
         ),
+        ),
       ),
     );
   }
@@ -149,7 +152,7 @@ class _RoleBanner extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: const Color(0xFF0059C6),
+        color: Palette.violet,
         borderRadius: BorderRadius.circular(18),
       ),
       child: Row(
@@ -179,7 +182,7 @@ class _RoleBanner extends StatelessWidget {
                       : reception
                       ? 'Front desk access for your clinic workspace.'
                       : 'Signed in with your BookMyTime account.',
-                  style: const TextStyle(color: Color(0xFFD6E8FF), height: 1.3),
+                  style: const TextStyle(color: Color(0xFFE8DEFF), height: 1.3),
                 ),
               ],
             ),
@@ -204,19 +207,19 @@ class _StatCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFE1E8F2)),
+        border: Border.all(color: const Color(0xFFE7E4F0)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label, style: const TextStyle(color: Color(0xFF5C6B84), fontSize: 12)),
+          Text(label, style: const TextStyle(color: Palette.muted, fontSize: 12)),
           const SizedBox(height: 6),
           Text(
             value,
-            style: const TextStyle(fontWeight: FontWeight.w700, color: Color(0xFF00246D), fontSize: 15),
+            style: const TextStyle(fontWeight: FontWeight.w700, color: Palette.ink, fontSize: 15),
           ),
           const SizedBox(height: 2),
-          Text(detail, style: const TextStyle(color: Color(0xFF5C6B84), fontSize: 12)),
+          Text(detail, style: const TextStyle(color: Palette.muted, fontSize: 12)),
         ],
       ),
     );
@@ -234,7 +237,7 @@ class _SectionTitle extends StatelessWidget {
       padding: const EdgeInsets.only(bottom: 8),
       child: Text(
         text,
-        style: const TextStyle(fontWeight: FontWeight.w700, color: Color(0xFF00246D)),
+        style: const TextStyle(fontWeight: FontWeight.w700, color: Palette.ink),
       ),
     );
   }
@@ -258,12 +261,12 @@ class _DetailCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFE1E8F2)),
+        border: Border.all(color: const Color(0xFFE7E4F0)),
       ),
       child: Column(
         children: [
           for (var i = 0; i < rows.length; i++) ...[
-            if (i > 0) const Divider(height: 1, color: Color(0xFFE1E8F2)),
+            if (i > 0) const Divider(height: 1, color: Color(0xFFE7E4F0)),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
               child: Row(
@@ -271,12 +274,12 @@ class _DetailCard extends StatelessWidget {
                 children: [
                   SizedBox(
                     width: 88,
-                    child: Text(rows[i].label, style: const TextStyle(color: Color(0xFF5C6B84))),
+                    child: Text(rows[i].label, style: const TextStyle(color: Palette.muted)),
                   ),
                   Expanded(
                     child: Text(
                       rows[i].value,
-                      style: const TextStyle(color: Color(0xFF1C2B48), height: 1.35),
+                      style: const TextStyle(color: Palette.ink, height: 1.35),
                     ),
                   ),
                 ],

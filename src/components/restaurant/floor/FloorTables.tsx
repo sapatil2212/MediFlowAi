@@ -7,6 +7,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import {
   deleteFloorTableServerFn,
+  generateFloorTableBillServerFn,
+  getFloorTableDeskServerFn,
   listFloorTablesServerFn,
   listQrCodesServerFn,
   setFloorTableStatusServerFn,
@@ -78,9 +80,11 @@ export function FloorTables({ role, onNavigate }: { role: string; onNavigate?: (
   const [query, setQuery] = useState("");
   const [deleting, setDeleting] = useState<FloorTable | null>(null);
   const [qrFor, setQrFor] = useState<FloorTable | null>(null);
+  const [deskFor, setDeskFor] = useState<FloorTable | null>(null);
   const canStatus = floorAllows(role, "tables.status");
   const canEdit = floorAllows(role, "tables.write");
   const canQr = floorAllows(role, "qr.read");
+  const canBill = floorAllows(role, "payments.record");
 
   const load = useCallback(async () => {
     try {
@@ -292,7 +296,19 @@ export function FloorTables({ role, onNavigate }: { role: string; onNavigate?: (
             const look = LOOK[keyOf(table)] ?? LOOK.available;
             const working = busy[table.id];
             return (
-              <article key={table.id} className={`flex flex-col gap-3 rounded-2xl border p-3.5 ${look.card}`}>
+              <article
+                key={table.id}
+                role="button"
+                tabIndex={0}
+                onClick={() => setDeskFor(table)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    setDeskFor(table);
+                  }
+                }}
+                className={`flex cursor-pointer flex-col gap-3 rounded-2xl border p-3.5 text-left ${look.card}`}
+              >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <h3 className="truncate text-sm font-bold leading-5 text-zinc-900">{table.name}</h3>
@@ -303,7 +319,7 @@ export function FloorTables({ role, onNavigate }: { role: string; onNavigate?: (
                       {table.seats}
                     </p>
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-1" onClick={(event) => event.stopPropagation()}>
                     {canQr ? (
                       <button
                         type="button"
@@ -358,7 +374,7 @@ export function FloorTables({ role, onNavigate }: { role: string; onNavigate?: (
                   </div>
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center justify-between gap-2" onClick={(event) => event.stopPropagation()}>
                   <span className="flex items-center gap-1.5 whitespace-nowrap text-[10px] font-bold uppercase tracking-wider text-zinc-400">
                     Status of the table
                     {working === "status" ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
@@ -393,7 +409,9 @@ export function FloorTables({ role, onNavigate }: { role: string; onNavigate?: (
                   </span>
                   {table.openMinor > 0 ? (
                     <span className="font-semibold text-rose-500">{formatMoney(table.openMinor, "INR")} due</span>
-                  ) : null}
+                  ) : (
+                    <span className="font-semibold text-zinc-400">Open</span>
+                  )}
                 </div>
               </article>
             );
@@ -434,6 +452,17 @@ export function FloorTables({ role, onNavigate }: { role: string; onNavigate?: (
         </CenterModal>
       ) : null}
 
+      {deskFor ? (
+        <TableDesk
+          tableId={deskFor.id}
+          canBill={canBill}
+          onClose={() => setDeskFor(null)}
+          onBilled={() => {
+            void load();
+          }}
+        />
+      ) : null}
+
       {qrFor ? (
         <TableQrModal
           table={qrFor}
@@ -453,6 +482,154 @@ export function FloorTables({ role, onNavigate }: { role: string; onNavigate?: (
 }
 
 type QrData = Extract<Awaited<ReturnType<typeof listQrCodesServerFn>>, { ok: true }>;
+
+type Desk = Extract<Awaited<ReturnType<typeof getFloorTableDeskServerFn>>, { ok: true }>;
+
+function TableDesk({
+  tableId,
+  canBill,
+  onClose,
+  onBilled,
+}: {
+  tableId: string;
+  canBill: boolean;
+  onClose: () => void;
+  onBilled: () => void;
+}) {
+  const [desk, setDesk] = useState<Desk | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    void getFloorTableDeskServerFn({ data: { id: tableId } }).then((res) => {
+      if (!live) return;
+      if (!res.ok) setError(res.error);
+      else setDesk(res);
+    }).catch(() => {
+      if (live) setError("This table could not be loaded. Try again.");
+    });
+    return () => {
+      live = false;
+    };
+  }, [tableId]);
+
+  async function generate() {
+    if (!desk || busy) return;
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      const res = await generateFloorTableBillServerFn({ data: { id: desk.table.id } });
+      if (!res.ok) {
+        setError(res.error);
+        return;
+      }
+      const sent =
+        res.whatsapp === "accepted"
+          ? "The bill PDF was sent to the guest on WhatsApp."
+          : res.whatsapp === "no_phone"
+            ? "The bill is saved. This guest has no WhatsApp number."
+            : "The bill is saved. WhatsApp did not confirm delivery.";
+      setNote(`${desk.table.name} bill generated. ${sent}`);
+      onBilled();
+      const next = await getFloorTableDeskServerFn({ data: { id: tableId } });
+      if (next.ok) setDesk(next);
+    } catch {
+      setError("The bill could not be generated. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const status = LOOK[desk?.table.state === "active" ? desk.table.status : "inactive"] ?? LOOK.available;
+  const openOrders = (desk?.orders ?? []).filter((order) => !order.billed && order.paymentStatus !== "paid");
+  const guest = desk?.guest;
+
+  return (
+    <CenterModal title={desk?.table.name ?? "Table"} onClose={onClose}>
+      {!desk && !error ? <p className="text-xs text-zinc-400">Loading this table…</p> : null}
+      {error ? <p className="text-xs font-semibold text-rose-600">{error}</p> : null}
+      {note ? <p className="mb-3 text-xs font-semibold text-emerald-700">{note}</p> : null}
+      {desk ? (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Status of the table</p>
+              <p className="text-xs text-zinc-500">
+                {desk.table.area} · {desk.table.seats} seats
+              </p>
+            </div>
+            <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold ${status.pill}`}>
+              <span className={`h-2 w-2 rounded-full ${status.dot}`} />
+              {status.label}
+            </span>
+          </div>
+
+          <div className="rounded-2xl border border-zinc-200 p-3">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Customer</p>
+            {guest?.name || guest?.phone ? (
+              <div className="mt-1">
+                <p className="text-sm font-bold text-zinc-900">{guest.name || "Guest"}</p>
+                <p className="text-xs text-zinc-500">
+                  {[guest.phone, guest.partySize ? `${guest.partySize} guests` : "", guest.bookingStatus, guest.time]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </p>
+              </div>
+            ) : (
+              <p className="mt-1 text-sm text-zinc-500">No one is seated at this table.</p>
+            )}
+          </div>
+
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Orders</p>
+            {desk.orders.length === 0 ? (
+              <p className="mt-1 text-sm text-zinc-500">No order in the last 18 hours.</p>
+            ) : (
+              <ul className="mt-2 space-y-3">
+                {desk.orders.map((order) => (
+                  <li key={order.id} className="rounded-2xl border border-zinc-200 p-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm font-bold text-zinc-900">#{order.orderNo}</p>
+                      <p className="text-[11px] font-semibold text-zinc-500">
+                        {order.status} · {order.billed ? "billed" : order.paymentStatus}
+                      </p>
+                    </div>
+                    <ul className="mt-2 space-y-1">
+                      {order.lines.map((line, index) => (
+                        <li key={index} className="flex justify-between gap-3 text-xs text-zinc-600">
+                          <span className="truncate">{line.quantity} × {line.name}</span>
+                          <span>{formatMoney(line.lineTotalMinor, desk.currency)}</span>
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="mt-2 text-right text-sm font-bold text-rose-500">
+                      Due {formatMoney(order.dueMinor, desk.currency)}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {canBill && openOrders.length > 0 ? (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void generate()}
+              className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-zinc-950 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+            >
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+              Generate bill and send on WhatsApp
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </CenterModal>
+  );
+}
 
 function TableQrModal({
   table,

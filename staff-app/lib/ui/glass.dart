@@ -1,5 +1,3 @@
-import 'dart:ui';
-
 import 'package:flutter/material.dart';
 
 /// Colours taken from the approved mock-up: violet on lavender glass.
@@ -28,21 +26,71 @@ ThemeData buildStaffTheme() {
     colorScheme: scheme,
     scaffoldBackgroundColor: Palette.bg,
     fontFamily: 'Roboto',
+    splashFactory: InkSparkle.splashFactory,
     textTheme: const TextTheme().apply(bodyColor: Palette.ink, displayColor: Palette.ink),
+    dividerTheme: const DividerThemeData(color: Color(0xFFE8E4F2), thickness: 1, space: 1),
+    appBarTheme: const AppBarTheme(
+      backgroundColor: Colors.transparent,
+      foregroundColor: Palette.ink,
+      elevation: 0,
+      centerTitle: false,
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        backgroundColor: Palette.ink,
+        foregroundColor: Colors.white,
+        minimumSize: const Size(64, 48),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: Palette.ink,
+        minimumSize: const Size(48, 40),
+        side: const BorderSide(color: Color(0xFFE4E0F0)),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        textStyle: const TextStyle(fontWeight: FontWeight.w700),
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+    ),
+    bottomSheetTheme: const BottomSheetThemeData(
+      backgroundColor: Colors.white,
+      surfaceTintColor: Colors.white,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+    ),
+    chipTheme: ChipThemeData(
+      side: const BorderSide(color: Color(0xFFE6E3F0)),
+      selectedColor: Palette.violetSoft,
+      labelStyle: const TextStyle(fontWeight: FontWeight.w700, color: Palette.ink),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+    ),
+    snackBarTheme: SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: Palette.ink,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+    ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: Colors.white.withValues(alpha: 0.85),
+      fillColor: const Color(0xFFF8F7FC),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+      labelStyle: const TextStyle(color: Palette.muted, fontWeight: FontWeight.w600),
       border: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(16),
-        borderSide: const BorderSide(color: Color(0xFFE2DAF8)),
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: Color(0xFFE6E3F0)),
       ),
       enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(16),
-        borderSide: const BorderSide(color: Color(0xFFE2DAF8)),
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: Color(0xFFE6E3F0)),
       ),
       focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(16),
-        borderSide: const BorderSide(color: Palette.violet, width: 1.6),
+        borderRadius: BorderRadius.circular(14),
+        borderSide: const BorderSide(color: Palette.violet, width: 1.5),
       ),
     ),
   );
@@ -64,15 +112,14 @@ class AuroraBackground extends StatelessWidget {
               gradient: LinearGradient(
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
-                colors: [Color(0xFFE4D8FF), Color(0xFFF3EEFF), Palette.bg],
+                colors: [Color(0xFFF4F1FB), Color(0xFFF8F7FC), Palette.bg],
                 stops: [0, 0.35, 0.7],
               ),
             ),
           ),
         ),
-        Positioned(top: -70, right: -50, child: _blob(220, const Color(0xFFB79CFF), 0.45)),
-        Positioned(top: 140, left: -90, child: _blob(240, const Color(0xFF8FB8FF), 0.30)),
-        Positioned(bottom: 120, right: -80, child: _blob(260, const Color(0xFFD7A8FF), 0.28)),
+        Positioned(top: -80, right: -60, child: _blob(200, const Color(0xFFC8B6FF), 0.28)),
+        Positioned(bottom: 80, left: -80, child: _blob(180, const Color(0xFFB9D4FF), 0.22)),
         child,
       ],
     );
@@ -100,7 +147,7 @@ class GlassCard extends StatelessWidget {
     super.key,
     required this.child,
     this.padding = const EdgeInsets.all(16),
-    this.radius = 22,
+    this.radius = 18,
     this.onTap,
     this.tint,
     this.blur = 16,
@@ -122,33 +169,29 @@ class GlassCard extends StatelessWidget {
         borderRadius: shape,
         boxShadow: [
           BoxShadow(
-            color: Palette.violet.withValues(alpha: 0.10),
-            blurRadius: 24,
-            offset: const Offset(0, 10),
+            color: const Color(0xFF1A1647).withValues(alpha: 0.045),
+            blurRadius: 20,
+            offset: const Offset(0, 8),
+          ),
+          BoxShadow(
+            color: const Color(0xFF1A1647).withValues(alpha: 0.03),
+            blurRadius: 1,
+            offset: const Offset(0, 1),
           ),
         ],
       ),
-      child: ClipRRect(
+      child: Material(
+        color: base.withValues(alpha: tint == null ? 1 : 0.96),
         borderRadius: shape,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              onTap: onTap,
-              child: Ink(
-                decoration: BoxDecoration(
-                  borderRadius: shape,
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [base.withValues(alpha: 0.82), base.withValues(alpha: 0.52)],
-                  ),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.9), width: 1.2),
-                ),
-                child: Padding(padding: padding, child: child),
-              ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Ink(
+            decoration: BoxDecoration(
+              borderRadius: shape,
+              border: Border.all(color: const Color(0xFFE8E4F2)),
             ),
+            child: Padding(padding: padding, child: child),
           ),
         ),
       ),
@@ -169,16 +212,12 @@ class IconBadge extends StatelessWidget {
     return Container(
       width: size,
       height: size,
+      alignment: Alignment.center,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(size * 0.34),
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [color.withValues(alpha: 0.20), color.withValues(alpha: 0.08)],
-        ),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.8)),
+        color: color.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(size * 0.30),
       ),
-      child: Icon(icon, color: color, size: size * 0.5),
+      child: Icon(icon, color: color, size: size * 0.48),
     );
   }
 }
@@ -220,7 +259,7 @@ class SectionTitle extends StatelessWidget {
           Expanded(
             child: Text(
               text,
-              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Palette.ink),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, letterSpacing: -0.2, color: Palette.ink),
             ),
           ),
           ?trailing,
@@ -251,26 +290,26 @@ class GradientButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final enabled = onPressed != null && !busy;
     return Opacity(
-      opacity: enabled || busy ? 1 : 0.5,
+      opacity: enabled || busy ? 1 : 0.45,
       child: DecoratedBox(
         decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(18),
-          gradient: LinearGradient(colors: colors),
+          borderRadius: BorderRadius.circular(16),
+          color: colors.first,
           boxShadow: [
             BoxShadow(
-              color: colors.first.withValues(alpha: 0.35),
-              blurRadius: 18,
-              offset: const Offset(0, 8),
+              color: colors.first.withValues(alpha: 0.22),
+              blurRadius: 16,
+              offset: const Offset(0, 6),
             ),
           ],
         ),
         child: Material(
           color: Colors.transparent,
           child: InkWell(
-            borderRadius: BorderRadius.circular(18),
+            borderRadius: BorderRadius.circular(16),
             onTap: enabled ? onPressed : null,
             child: SizedBox(
-              height: 54,
+              height: 52,
               child: Center(
                 child: busy
                     ? const SizedBox(

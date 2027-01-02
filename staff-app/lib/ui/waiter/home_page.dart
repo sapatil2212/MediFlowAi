@@ -147,28 +147,23 @@ class _Header extends StatelessWidget {
       child: Row(
         children: [
           Container(
-            width: 64,
-            height: 64,
+            width: 52,
+            height: 52,
             alignment: Alignment.center,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              gradient: const LinearGradient(
-                colors: [Palette.violet, Color(0xFF8B5CF6)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-              border: Border.all(color: Colors.white, width: 3),
+              color: Palette.violet,
               boxShadow: [
                 BoxShadow(
-                  color: Palette.violet.withValues(alpha: 0.30),
-                  blurRadius: 16,
-                  offset: const Offset(0, 6),
+                  color: Palette.violet.withValues(alpha: 0.22),
+                  blurRadius: 12,
+                  offset: const Offset(0, 4),
                 ),
               ],
             ),
             child: Text(
               _initials,
-              style: const TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w800),
+              style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w700),
             ),
           ),
           const SizedBox(width: 14),
@@ -184,11 +179,9 @@ class _Header extends StatelessWidget {
                         profile.name.isEmpty ? 'there' : profile.name,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w900, height: 1.15),
+                        style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700, height: 1.15, letterSpacing: -0.3),
                       ),
                     ),
-                    const SizedBox(width: 6),
-                    const Icon(Icons.verified_rounded, color: Palette.amber, size: 20),
                   ],
                 ),
                 Text(

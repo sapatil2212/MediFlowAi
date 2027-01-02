@@ -182,7 +182,7 @@ class _NavBar extends StatelessWidget {
                       padding: const EdgeInsets.symmetric(vertical: 8),
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(20),
-                        color: i == index ? Palette.violetSoft : Colors.transparent,
+                        color: Colors.transparent,
                       ),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -190,10 +190,19 @@ class _NavBar extends StatelessWidget {
                           Stack(
                             clipBehavior: Clip.none,
                             children: [
-                              Icon(
-                                i == index ? _items[i].$2 : _items[i].$1,
-                                color: i == index ? Palette.violet : Palette.muted,
-                                size: 25,
+                              AnimatedContainer(
+                                duration: const Duration(milliseconds: 200),
+                                width: 42,
+                                height: 30,
+                                decoration: BoxDecoration(
+                                  color: i == index ? Palette.ink : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(15),
+                                ),
+                                child: Icon(
+                                  i == index ? _items[i].$2 : _items[i].$1,
+                                  color: i == index ? Colors.white : Palette.muted,
+                                  size: 20,
+                                ),
                               ),
                               if (i == 0) Positioned(right: -2, top: -1, child: badge),
                             ],
@@ -204,7 +213,7 @@ class _NavBar extends StatelessWidget {
                             style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.w700,
-                              color: i == index ? Palette.violet : Palette.muted,
+                              color: i == index ? Palette.ink : Palette.muted,
                             ),
                           ),
                         ],

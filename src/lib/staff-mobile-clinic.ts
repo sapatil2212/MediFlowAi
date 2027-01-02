@@ -9,7 +9,7 @@ import { normalizePlan, planIncludesFeature, rolePermission, type AccountRole } 
 const PREFIX = "/api/staff/clinic/";
 const HEALTHCARE = "Healthcare and medical";
 const CLINIC_ROLES = new Set(["admin", "doctor", "reception"]);
-const STATUSES = new Set(["Pending", "Confirmed", "Completed", "Cancelled"]);
+const STATUSES = new Set(["Pending", "Confirmed", "Completed", "Cancelled", "No Show"]);
 
 type ClinicDb = {
   query: <T = any>(sql: string, params?: any[]) => Promise<T[]>;
@@ -30,7 +30,11 @@ export function createClinicHandler(db: ClinicDb) {
       if (request.method === "GET" && route === "today") return json(200, { ok: true, ...(await today(db, who)) });
       if (request.method === "GET" && route === "menu") return json(200, { ok: true, ...(await clinicMenu(db, who)) });
       if (request.method === "GET" && route === "desk") return desk(db, who, url.searchParams.get("section") || "");
+      if (request.method === "GET" && route === "profile") return json(200, { ok: true, ...(await clinicProfile(db, who)) });
       if (request.method === "POST" && route === "appointments") return await setStatus(db, who, request);
+      if (request.method === "POST" && route === "profile") return await saveClinicProfile(db, who, request);
+      if (request.method === "POST" && route === "patients") return await addPatient(db, who, request);
+      if (request.method === "POST" && route === "doctors") return await saveDoctor(db, who, request);
     } catch (error) {
       console.error("[StaffMobile] clinic request failed:", error instanceof Error ? error.message : error);
       return json(500, { ok: false, message: "Could not load the clinic. Try again." });
@@ -552,6 +556,183 @@ async function reviewItems(db: ClinicDb, who: Who): Promise<DeskItem[]> {
     items.push({ title: "Managing reviews", subtitle: "Campaigns and QR codes stay with the clinic admin on bookmytime.tech", meta: "" });
   }
   return items;
+}
+
+async function readJson(request: Request): Promise<Record<string, unknown> | Response> {
+  try {
+    const body = await request.json();
+    if (!body || typeof body !== "object" || Array.isArray(body)) return json(400, { ok: false, message: "Invalid request" });
+    return body as Record<string, unknown>;
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+}
+
+async function clinicProfile(db: ClinicDb, who: Who) {
+  const profile = await db.queryOne<any>(
+    "SELECT clinicName, clinicianName, phone, email, address, whatsappNo, services FROM ClinicProfile WHERE tenantId = ? LIMIT 1",
+    [who.tenantId],
+  ).catch(() => null);
+  const hours = await db.query<any>(
+    "SELECT dayOfWeek, openTime, closeTime, isClosed FROM ClinicHours WHERE tenantId = ? ORDER BY dayOfWeek",
+    [who.tenantId],
+  ).catch(() => []);
+  return {
+    canEdit: who.role === "admin",
+    clinic: {
+      name: String(profile?.clinicName || ""),
+      owner: String(profile?.clinicianName || ""),
+      phone: String(profile?.phone || ""),
+      email: String(profile?.email || ""),
+      address: String(profile?.address || ""),
+      whatsapp: String(profile?.whatsappNo || ""),
+      services: String(profile?.services || ""),
+    },
+    hours: hours.map((row) => ({
+      day: num(row.dayOfWeek),
+      open: String(row.openTime || "09:00"),
+      close: String(row.closeTime || "17:00"),
+      closed: row.isClosed === 1 || row.isClosed === true,
+    })),
+  };
+}
+
+async function saveClinicProfile(db: ClinicDb, who: Who, request: Request): Promise<Response> {
+  if (who.role !== "admin") return json(403, { ok: false, message: "Clinic settings stay with the clinic admin." });
+  const body = await readJson(request);
+  if (body instanceof Response) return body;
+  const name = clip(body.name, 255);
+  if (!name) return json(400, { ok: false, message: "Type the clinic name" });
+  const owner = clip(body.owner, 255);
+  const phone = clip(body.phone, 50);
+  const email = clip(body.email, 255);
+  const address = clip(body.address, 500);
+  const whatsapp = clip(body.whatsapp, 50);
+  const services = clip(body.services, 2000);
+  const updated = (await db.execute(
+    `UPDATE ClinicProfile SET clinicName = ?, clinicianName = ?, phone = ?, email = ?, address = ?, whatsappNo = ?, services = ? WHERE tenantId = ?`,
+    [name, owner, phone, email, address, whatsapp, services, who.tenantId],
+  )) as { affectedRows?: number };
+  if (!updated?.affectedRows) {
+    const { randomUUID } = await import("crypto");
+    await db.execute(
+      `INSERT INTO ClinicProfile (id, tenantId, clinicName, clinicianName, phone, practiceSize, email, address, whatsappNo, services)
+       VALUES (?, ?, ?, ?, ?, 'Team', ?, ?, ?, ?)`,
+      [randomUUID(), who.tenantId, name, owner || name, phone || "-", email, address, whatsapp, services],
+    );
+  }
+  if (Array.isArray(body.hours)) {
+    const { randomUUID } = await import("crypto");
+    for (const row of body.hours) {
+      if (!row || typeof row !== "object") continue;
+      const day = num((row as { day?: unknown }).day);
+      if (day < 0 || day > 6) continue;
+      const open = clip((row as { open?: unknown }).open, 8) || "09:00";
+      const close = clip((row as { close?: unknown }).close, 8) || "17:00";
+      const closed = (row as { closed?: unknown }).closed === true ? 1 : 0;
+      await db.execute(
+        `INSERT INTO ClinicHours (id, tenantId, dayOfWeek, openTime, closeTime, isClosed)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE openTime = ?, closeTime = ?, isClosed = ?`,
+        [randomUUID(), who.tenantId, day, open, close, closed, open, close, closed],
+      );
+    }
+  }
+  return json(200, { ok: true });
+}
+
+async function addPatient(db: ClinicDb, who: Who, request: Request): Promise<Response> {
+  const body = await readJson(request);
+  if (body instanceof Response) return body;
+  const name = clip(body.name, 255);
+  if (!name) return json(400, { ok: false, message: "Type the patient name" });
+  const age = body.age == null || body.age === "" ? null : num(body.age);
+  if (age != null && (age < 0 || age > 150)) return json(400, { ok: false, message: "Enter a valid age" });
+  const plan = await planName(db, who.tenantId);
+  if (plan === "Solo" || plan === "Basic" || !plan) {
+    const count = await db.queryOne<any>("SELECT COUNT(*) AS total FROM Patient WHERE tenantId = ?", [who.tenantId]);
+    if (num(count?.total) >= 500) {
+      return json(400, { ok: false, message: "The Basic plan allows 500 patients. Upgrade on bookmytime.tech to add more." });
+    }
+  }
+  const maxRow = await db.queryOne<any>(
+    `SELECT MAX(CAST(SUBSTRING(patientNo, 3) AS UNSIGNED)) AS maxNo FROM Patient WHERE tenantId = ? AND patientNo LIKE 'P-%'`,
+    [who.tenantId],
+  );
+  const patientNo = `P-${String(num(maxRow?.maxNo) + 1).padStart(3, "0")}`;
+  const { randomUUID } = await import("crypto");
+  await db.execute(
+    `INSERT INTO Patient (id, tenantId, patientNo, name, age, gender, phone, email, address, chiefComplaint, notes, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+    [
+      randomUUID(),
+      who.tenantId,
+      patientNo,
+      name,
+      age,
+      clip(body.gender, 20) || null,
+      clip(body.phone, 50) || null,
+      clip(body.email, 255) || null,
+      clip(body.address, 500) || null,
+      clip(body.complaint, 1000) || null,
+      clip(body.notes, 1000) || null,
+    ],
+  );
+  return json(200, { ok: true, patientNo });
+}
+
+async function saveDoctor(db: ClinicDb, who: Who, request: Request): Promise<Response> {
+  if (who.role !== "admin") return json(403, { ok: false, message: "The doctor directory stays with the clinic admin." });
+  const body = await readJson(request);
+  if (body instanceof Response) return body;
+  const name = clip(body.name, 255);
+  const email = clip(body.email, 255);
+  const phone = clip(body.phone, 50);
+  const qualifications = clip(body.qualifications, 255);
+  if (!name || !email || !phone || !qualifications) {
+    return json(400, { ok: false, message: "Name, email, phone and qualifications are required" });
+  }
+  const id = typeof body.id === "string" ? body.id : "";
+  if (!id) {
+    const plan = normalizePlan(await planName(db, who.tenantId));
+    if (plan === "Basic") {
+      const count = await db.queryOne<any>("SELECT COUNT(*) AS total FROM Doctor WHERE tenantId = ?", [who.tenantId]);
+      if (num(count?.total) >= 1) {
+        return json(400, { ok: false, message: "The Basic plan allows 1 doctor. Upgrade on bookmytime.tech to add more." });
+      }
+    }
+  }
+  let departmentId = "";
+  const department = await db.queryOne<any>("SELECT id FROM Department WHERE tenantId = ? ORDER BY createdAt LIMIT 1", [who.tenantId]).catch(() => null);
+  if (department?.id) departmentId = String(department.id);
+  else {
+    const { randomUUID } = await import("crypto");
+    departmentId = randomUUID();
+    await db.execute("INSERT INTO Department (id, tenantId, name, createdAt) VALUES (?, ?, 'General', NOW())", [departmentId, who.tenantId]);
+  }
+  const { randomUUID } = await import("crypto");
+  if (id) {
+    const result = (await db.execute(
+      `UPDATE Doctor SET name = ?, email = ?, phone = ?, qualifications = ?, designation = ? WHERE tenantId = ? AND id = ?`,
+      [name, email, phone, qualifications, clip(body.designation, 255) || null, who.tenantId, id],
+    )) as { affectedRows?: number };
+    if (!result?.affectedRows) return json(404, { ok: false, message: "Doctor not found" });
+    return json(200, { ok: true });
+  }
+  const doctorId = randomUUID();
+  await db.execute(
+    `INSERT INTO Doctor (id, tenantId, name, email, phone, qualifications, departmentId, designation, createdAt)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW())`,
+    [doctorId, who.tenantId, name, email, phone, qualifications, departmentId, clip(body.designation, 255) || null],
+  );
+  for (let day = 1; day <= 6; day += 1) {
+    await db.execute(
+      `INSERT INTO DoctorSchedule (id, doctorId, dayOfWeek, startTime, endTime, slotDuration, createdAt)
+       VALUES (?, ?, ?, '09:00', '17:00', 30, NOW())`,
+      [randomUUID(), doctorId, day],
+    ).catch(() => undefined);
+  }
+  return json(200, { ok: true });
 }
 
 function json(status: number, body: Record<string, unknown>): Response {

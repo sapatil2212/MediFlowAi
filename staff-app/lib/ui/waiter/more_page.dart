@@ -28,45 +28,57 @@ class MorePage extends StatelessWidget {
         children: [
           const Text(
             'More',
-            style: TextStyle(fontSize: 28, fontWeight: FontWeight.w800, height: 1.1),
+            style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700, letterSpacing: -0.4, height: 1.1),
           ),
           const SizedBox(height: 4),
           const Text('Menu, QR codes and your account', style: TextStyle(color: Palette.muted)),
           const SizedBox(height: 18),
-          _Row(
-            icon: Icons.person_rounded,
-            color: Palette.violet,
-            title: 'Profile',
-            subtitle: session.profile.name.isEmpty ? 'Photo, name and password' : session.profile.name,
-            onTap: () => onOpen('profile'),
-          ),
-          const SizedBox(height: 12),
-          _Row(
-            icon: Icons.restaurant_menu_rounded,
-            color: Palette.green,
-            title: 'Menu',
-            subtitle: 'Dishes, prices and availability',
-            onTap: () => onOpen('menu'),
-          ),
-          const SizedBox(height: 12),
-          _Row(
-            icon: Icons.qr_code_2_rounded,
-            color: Palette.blue,
-            title: 'QR codes',
-            subtitle: 'Table codes and guest Wi-Fi',
-            onTap: () => onOpen('qr'),
-          ),
-          const SizedBox(height: 12),
-          ListenableBuilder(
-            listenable: calls,
-            builder: (context, _) => _Row(
-              icon: Icons.notifications_active_rounded,
-              color: Palette.amber,
-              title: 'Customer calls',
-              subtitle: calls.activeCalls.isEmpty
-                  ? 'No one is calling'
-                  : '${calls.activeCalls.length} active',
-              onTap: () => showCallsSheet(context, calls),
+          Material(
+            color: Colors.white,
+            clipBehavior: Clip.antiAlias,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+              side: const BorderSide(color: Color(0xFFE8E4F2)),
+            ),
+            child: Column(
+              children: [
+                _Row(
+                  icon: Icons.person_rounded,
+                  color: Palette.violet,
+                  title: 'Profile',
+                  subtitle: session.profile.name.isEmpty ? 'Photo, name and password' : session.profile.name,
+                  onTap: () => onOpen('profile'),
+                ),
+                const Divider(height: 1, indent: 68, endIndent: 16),
+                _Row(
+                  icon: Icons.restaurant_menu_rounded,
+                  color: Palette.green,
+                  title: 'Menu',
+                  subtitle: 'Dishes, prices and availability',
+                  onTap: () => onOpen('menu'),
+                ),
+                const Divider(height: 1, indent: 68, endIndent: 16),
+                _Row(
+                  icon: Icons.qr_code_2_rounded,
+                  color: Palette.blue,
+                  title: 'QR codes',
+                  subtitle: 'Table codes and guest Wi-Fi',
+                  onTap: () => onOpen('qr'),
+                ),
+                const Divider(height: 1, indent: 68, endIndent: 16),
+                ListenableBuilder(
+                  listenable: calls,
+                  builder: (context, _) => _Row(
+                    icon: Icons.notifications_active_rounded,
+                    color: Palette.amber,
+                    title: 'Customer calls',
+                    subtitle: calls.activeCalls.isEmpty
+                        ? 'No one is calling'
+                        : '${calls.activeCalls.length} active',
+                    onTap: () => showCallsSheet(context, calls),
+                  ),
+                ),
+              ],
             ),
           ),
           const SizedBox(height: 22),
@@ -126,23 +138,29 @@ class _Row extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return GlassCard(
-      onTap: onTap,
-      child: Row(
-        children: [
-          IconBadge(icon: icon, color: color),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-                Text(subtitle, style: const TextStyle(color: Palette.muted, fontSize: 13)),
-              ],
-            ),
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+          child: Row(
+            children: [
+              IconBadge(icon: icon, color: color, size: 42),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                    Text(subtitle, style: const TextStyle(color: Palette.muted, fontSize: 13)),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right_rounded, color: Palette.muted),
+            ],
           ),
-          const Icon(Icons.chevron_right_rounded, color: Palette.muted),
-        ],
+        ),
       ),
     );
   }

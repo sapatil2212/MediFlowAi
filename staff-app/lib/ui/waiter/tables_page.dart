@@ -236,10 +236,16 @@ class _TableCard extends StatelessWidget {
     return Opacity(
       opacity: table.enabled ? 1 : 0.72,
       child: GlassCard(
-        padding: const EdgeInsets.all(14),
-        radius: 22,
-        tint: Color.lerp(Colors.white, color, 0.06),
+        padding: EdgeInsets.zero,
+        radius: 18,
         child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(height: 4, color: color),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 12, 14, 10),
+                child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
@@ -249,17 +255,13 @@ class _TableCard extends StatelessWidget {
                     table.name,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+                    style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700, letterSpacing: -0.2),
                   ),
                 ),
-                Container(
-                  width: 10,
-                  height: 10,
-                  decoration: BoxDecoration(
-                    color: color,
-                    shape: BoxShape.circle,
-                    boxShadow: [BoxShadow(color: color.withValues(alpha: 0.6), blurRadius: 8)],
-                  ),
+                InkWell(
+                  onTap: busy ? null : onStatus,
+                  borderRadius: BorderRadius.circular(20),
+                  child: StatusPill(label: tableLabelFor(table.status), color: color),
                 ),
               ],
             ),
@@ -276,11 +278,6 @@ class _TableCard extends StatelessWidget {
                 padding: EdgeInsets.only(bottom: 6),
                 child: StatusPill(label: 'Off', color: Palette.muted),
               ),
-            InkWell(
-              onTap: busy ? null : onStatus,
-              borderRadius: BorderRadius.circular(20),
-              child: StatusPill(label: tableLabelFor(table.status), color: color),
-            ),
             if (table.openMinor > 0) ...[
               const SizedBox(height: 6),
               Text(
@@ -309,6 +306,10 @@ class _TableCard extends StatelessWidget {
                   onPressed: onDelete,
                 ),
               ],
+            ),
+          ],
+                ),
+              ),
             ),
           ],
         ),

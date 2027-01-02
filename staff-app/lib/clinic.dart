@@ -77,6 +77,20 @@ class ClinicApi {
     final body = await api.call('GET', '/api/staff/clinic/desk?section=$section', token: token);
     return ClinicDesk(body);
   }
+
+  Future<Map<String, Object?>> profile() async => api.call('GET', '/api/staff/clinic/profile', token: token);
+
+  Future<void> saveProfile(Map<String, Object?> body) async {
+    await api.call('POST', '/api/staff/clinic/profile', token: token, body: body);
+  }
+
+  Future<void> addPatient(Map<String, Object?> body) async {
+    await api.call('POST', '/api/staff/clinic/patients', token: token, body: body);
+  }
+
+  Future<void> saveDoctor(Map<String, Object?> body) async {
+    await api.call('POST', '/api/staff/clinic/doctors', token: token, body: body);
+  }
 }
 
 class ClinicSection {

@@ -103,35 +103,51 @@ class _LiveScreenState<T> extends State<LiveScreen<T>> {
             widget.header!
           else
             Padding(
-            padding: const EdgeInsets.fromLTRB(20, 14, 16, 8),
-            child: Row(
-              children: [
-                if (widget.leading != null) ...[widget.leading!, const SizedBox(width: 6)],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: const Color(0xFFE8E4F2)),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(6, 8, 8, 8),
+                  child: Row(
                     children: [
-                      Text(
-                        widget.title,
-                        style: const TextStyle(
-                          fontSize: 28,
-                          fontWeight: FontWeight.w800,
-                          color: Palette.ink,
-                          height: 1.1,
+                      if (widget.leading != null) widget.leading!,
+                      Expanded(
+                        child: Padding(
+                          padding: EdgeInsets.only(left: widget.leading == null ? 10 : 2),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                widget.title,
+                                style: const TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: -0.3,
+                                  color: Palette.ink,
+                                  height: 1.1,
+                                ),
+                              ),
+                              if (widget.subtitle.isNotEmpty) ...[
+                                const SizedBox(height: 2),
+                                Text(
+                                  widget.subtitle,
+                                  style: const TextStyle(color: Palette.muted, fontSize: 13),
+                                ),
+                              ],
+                            ],
+                          ),
                         ),
                       ),
-                      const SizedBox(height: 4),
-                      Text(
-                        widget.subtitle,
-                        style: const TextStyle(color: Palette.muted, fontSize: 14),
-                      ),
+                      ?widget.trailing,
                     ],
                   ),
                 ),
-                ?widget.trailing,
-              ],
+              ),
             ),
-          ),
           Expanded(
             child: RefreshIndicator(
               color: Palette.violet,
@@ -220,23 +236,8 @@ class FilterChips extends StatelessWidget {
               alignment: Alignment.center,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(99),
-                gradient: on
-                    ? const LinearGradient(colors: [Palette.violet, Palette.violetDeep])
-                    : null,
-                color: on ? null : Colors.white.withValues(alpha: 0.75),
-                border: Border.all(
-                  color: on ? Colors.transparent : Colors.white,
-                  width: 1.2,
-                ),
-                boxShadow: on
-                    ? [
-                        BoxShadow(
-                          color: Palette.violet.withValues(alpha: 0.30),
-                          blurRadius: 12,
-                          offset: const Offset(0, 5),
-                        ),
-                      ]
-                    : null,
+                color: on ? Palette.ink : Colors.white,
+                border: Border.all(color: on ? Palette.ink : const Color(0xFFE6E3F0)),
               ),
               child: Text(
                 count == null ? labels[index] : '${labels[index]}  $count',

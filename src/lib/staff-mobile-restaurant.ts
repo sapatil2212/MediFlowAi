@@ -67,6 +67,8 @@ export function createFloorHandler(deps: FloorDeps) {
             return await listBills(deps.db, who);
           case "sales":
             return await salesToday(deps.db, who);
+          case "setup":
+            return await restaurantSetup(deps.db, who);
           case "admin":
             return await adminSection(deps, who, url.searchParams.get("section") || "overview");
         }
@@ -83,8 +85,14 @@ export function createFloorHandler(deps: FloorDeps) {
       if (request.method === "POST" && route === "waiting") {
         return await changeWaiting(deps, who, request);
       }
+      if (request.method === "POST" && route === "menu") {
+        return await changeMenu(who, request);
+      }
       if (request.method === "POST" && route === "bills") {
         return await changeBills(who, request);
+      }
+      if (request.method === "POST" && route === "setup") {
+        return await changeSetup(who, request);
       }
       if (request.method === "POST" && route === "admin") {
         return await changeAdmin(deps.db, who, request);
@@ -327,7 +335,7 @@ async function waiting(deps: FloorDeps, who: Floor) {
 
 async function menu(db: FloorDb, who: Floor) {
   const categories = await db.query<any>(
-    `SELECT id, name, description, displayOrder FROM RestaurantMenuCategory
+    `SELECT id, name, description, displayOrder, showOnQr FROM RestaurantMenuCategory
      WHERE tenantId = ? ORDER BY displayOrder, name`,
     [who.tenantId],
   );
@@ -343,6 +351,8 @@ async function menu(db: FloorDb, who: Floor) {
       id: String(row.id),
       name: String(row.name || ""),
       description: String(row.description || ""),
+      sort: num(row.displayOrder) || 1,
+      showOnQr: row.showOnQr !== 0 && row.showOnQr !== false,
     })),
     dishes: dishes.map((row) => ({
       id: String(row.id),
@@ -355,8 +365,43 @@ async function menu(db: FloorDb, who: Floor) {
       available: String(row.state || "available") === "available",
       chefsPick: num(row.chefsPick) === 1,
       categoryId: row.categoryId ? String(row.categoryId) : null,
+      sort: num(row.displayOrder) || 1,
     })),
+    canEdit: who.role === "resto_admin" || who.role === "resto_manager",
   };
+}
+
+async function changeMenu(who: Floor, request: Request): Promise<Response> {
+  if (who.role !== "resto_admin" && who.role !== "resto_manager") {
+    return json(403, { ok: false, message: "Only the restaurant admin or manager can change the menu." });
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = await readBody(request, 2_000_000);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const {
+    saveMenuDishForTenant,
+    saveMenuCategoryForTenant,
+    deleteMenuDishForTenant,
+    deleteMenuCategoryForTenant,
+    setDishAvailabilityForTenant,
+  } = await import("./restaurant-ops.server");
+  const action = String(body.action || "");
+  const id = typeof body.id === "string" ? body.id : "";
+  const result = action === "save-dish"
+    ? await saveMenuDishForTenant(who.tenantId, null, body)
+    : action === "save-category"
+      ? await saveMenuCategoryForTenant(who.tenantId, null, body)
+      : action === "delete-dish"
+        ? await deleteMenuDishForTenant(who.tenantId, id)
+        : action === "delete-category"
+          ? await deleteMenuCategoryForTenant(who.tenantId, id)
+          : action === "available"
+            ? await setDishAvailabilityForTenant(who.tenantId, id, body.available !== false)
+            : { ok: false as const, error: "Unknown menu action" };
+  return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
 }
 
 async function qr(deps: FloorDeps, who: Floor) {
@@ -486,7 +531,7 @@ async function setCallStatus(db: FloorDb, who: Floor, request: Request): Promise
   return json(200, { ok: true });
 }
 
-async function readBody(request: Request): Promise<Record<string, unknown>> {
+async function readBody(request: Request, max = 20_000): Promise<Record<string, unknown>> {
   const text = await request.text();
   if (text.length > 20_000) throw new Error("Request is too large.");
   const parsed = JSON.parse(text);
@@ -518,6 +563,7 @@ async function listBills(db: FloorDb, who: Floor): Promise<Response> {
   return json(200, {
     ok: true,
     currency: await currencyFor(db, who.tenantId),
+    methods: await paymentMethods(db, who.tenantId),
     bills: rows.map((row) => ({
       tableId: String(row.id),
       table: String(row.name || "Table"),
@@ -527,7 +573,91 @@ async function listBills(db: FloorDb, who: Floor): Promise<Response> {
       totalMinor: num(row.totalMinor),
       dueMinor: Math.max(0, num(row.totalMinor) - num(row.paidMinor)),
     })),
+    openOrders: await openOrders(db, who.tenantId),
+    payments: await recentPayments(db, who.tenantId),
   });
+}
+
+async function paymentMethods(db: FloorDb, tenantId: string): Promise<string[]> {
+  const row = await db.queryOne<any>("SELECT paymentMethods FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1", [tenantId]).catch(() => null);
+  const raw = String(row?.paymentMethods || "cash,upi,card,online,other");
+  const allowed = ["cash", "upi", "card", "online", "other"];
+  const methods = raw.split(",").map((item) => item.trim().toLowerCase()).filter((item) => allowed.includes(item));
+  return methods.length ? methods : ["cash"];
+}
+
+async function openOrders(db: FloorDb, tenantId: string) {
+  const rows = await db.query<any>(
+    `SELECT o.id, o.orderNo, o.tableId, o.tableName, o.guestName, o.guestPhone, o.status, o.paymentStatus,
+            o.totalMinor, o.paidMinor, o.paymentClaimRef, o.paymentClaimedAt, t.area
+     FROM RestaurantOrder o
+     LEFT JOIN RestaurantTable t
+       ON t.id = o.tableId
+      AND t.tenantId COLLATE utf8mb4_unicode_ci = o.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE o.tenantId = ? AND o.status <> 'cancelled' AND o.paymentStatus IN ('unpaid', 'partial')
+     ORDER BY o.createdAt DESC LIMIT 80`,
+    [tenantId],
+  );
+  const ids = rows.map((row) => String(row.id));
+  const lines = ids.length
+    ? await db.query<any>(
+        `SELECT orderId, name, quantity, lineTotalMinor FROM RestaurantOrderLine
+          WHERE orderId IN (${ids.map(() => "?").join(",")})`,
+        ids,
+      )
+    : [];
+  return rows.map((row) => ({
+    id: String(row.id),
+    orderNo: num(row.orderNo),
+    tableId: String(row.tableId || ""),
+    table: String(row.tableName || "Counter"),
+    area: String(row.area || ""),
+    guest: String(row.guestName || ""),
+    phone: String(row.guestPhone || ""),
+    status: String(row.status || ""),
+    paymentStatus: String(row.paymentStatus || ""),
+    totalMinor: num(row.totalMinor),
+    paidMinor: num(row.paidMinor),
+    dueMinor: Math.max(0, num(row.totalMinor) - num(row.paidMinor)),
+    claimRef: String(row.paymentClaimRef || ""),
+    claimed: Boolean(row.paymentClaimedAt),
+    lines: lines
+      .filter((line) => String(line.orderId) === String(row.id))
+      .map((line) => ({
+        name: String(line.name || "Item"),
+        quantity: num(line.quantity),
+        lineTotalMinor: num(line.lineTotalMinor),
+      })),
+  }));
+}
+
+async function recentPayments(db: FloorDb, tenantId: string) {
+  const rows = await db.query<any>(
+    `SELECT p.id, p.method, p.amountMinor, p.reference, p.refunded, p.createdAt,
+            o.id AS orderId, o.orderNo, o.tableName, o.guestName, o.guestPhone, o.totalMinor, o.paidMinor
+     FROM RestaurantOrderPayment p
+     JOIN RestaurantOrder o
+       ON o.id = p.orderId
+      AND o.tenantId COLLATE utf8mb4_unicode_ci = p.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE p.tenantId = ? AND p.createdAt >= CURDATE()
+     ORDER BY p.createdAt DESC LIMIT 40`,
+    [tenantId],
+  );
+  return rows.map((row) => ({
+    id: String(row.id),
+    orderId: String(row.orderId),
+    orderNo: num(row.orderNo),
+    table: String(row.tableName || "Counter"),
+    guest: String(row.guestName || ""),
+    phone: String(row.guestPhone || ""),
+    method: String(row.method || ""),
+    amountMinor: num(row.amountMinor),
+    reference: String(row.reference || ""),
+    refunded: num(row.refunded) === 1,
+    orderTotalMinor: num(row.totalMinor),
+    orderPaidMinor: num(row.paidMinor),
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt || ""),
+  }));
 }
 
 async function salesToday(db: FloorDb, who: Floor): Promise<Response> {
@@ -556,7 +686,9 @@ async function changeBills(who: Floor, request: Request): Promise<Response> {
   } catch {
     return json(400, { ok: false, message: "Invalid request" });
   }
-  const { createQuickBillForTenant, generateOpenTableBill } = await import("./restaurant-ops.server");
+  const { createQuickBillForTenant, generateOpenTableBill, recordOrderPaymentForTenant } = await import(
+    "./restaurant-ops.server"
+  );
   if (body.action === "quick") {
     const result = await createQuickBillForTenant(who.tenantId, {
       name: typeof body.name === "string" ? body.name : "",
@@ -564,6 +696,15 @@ async function changeBills(who: Floor, request: Request): Promise<Response> {
       amount: Number(body.amount),
     });
     return result.ok ? json(200, { ...result }) : json(400, { ok: false, message: result.error });
+  }
+  if (body.action === "collect") {
+    const result = await recordOrderPaymentForTenant(who.tenantId, {
+      id: typeof body.id === "string" ? body.id : "",
+      method: typeof body.method === "string" ? body.method : "cash",
+      amount: body.amount,
+      reference: typeof body.reference === "string" ? body.reference : "",
+    });
+    return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
   }
   const tableId = typeof body.tableId === "string" ? body.tableId : "";
   if (!tableId) return json(400, { ok: false, message: "Choose a table" });
@@ -577,6 +718,173 @@ function canBill(role: string): boolean {
 
 function canAdmin(role: string): boolean {
   return role === "resto_manager" || role === "resto_admin";
+}
+
+function flag(value: unknown): boolean {
+  return value === true || value === 1 || value === "1";
+}
+
+async function restaurantSetup(db: FloorDb, who: Floor): Promise<Response> {
+  if (!canAdmin(who.role)) return json(403, { ok: false, message: "Settings stay with the restaurant admin or manager." });
+  const ops = await db.queryOne<any>("SELECT * FROM RestaurantOpsSettings WHERE tenantId = ? LIMIT 1", [who.tenantId]).catch(() => null);
+  const bill = await db.queryOne<any>(
+    "SELECT businessName, address, contact, taxId, terms, taxes FROM RestaurantBillProfile WHERE tenantId = ? LIMIT 1",
+    [who.tenantId],
+  ).catch(() => null);
+  const profile = await db.queryOne<any>(
+    "SELECT clinicName, clinicianName, phone, email, address, whatsappNo, services FROM ClinicProfile WHERE tenantId = ? LIMIT 1",
+    [who.tenantId],
+  ).catch(() => null);
+  const people = await db.query<any>(
+    `SELECT id, name, email, role, isActive FROM SubUser
+     WHERE tenantId = ? AND role IN ('resto_manager','resto_waiter','resto_floor') ORDER BY name`,
+    [who.tenantId],
+  );
+  const tables = await db.query<any>(
+    `SELECT id, name, area, assignedStaffId FROM RestaurantTable
+     WHERE tenantId = ? AND state = 'active' ORDER BY displayOrder, name`,
+    [who.tenantId],
+  );
+  let taxes: { name: string; percent: string }[] = [];
+  try {
+    const parsed = typeof bill?.taxes === "string" ? JSON.parse(bill.taxes) : bill?.taxes;
+    if (Array.isArray(parsed)) {
+      taxes = parsed.map((line) => ({
+        name: String(line?.name || ""),
+        percent: String(Number(line?.hundredths || 0) / 100),
+      }));
+    }
+  } catch {
+    taxes = [];
+  }
+  return json(200, {
+    ok: true,
+    ops: {
+      orderingEnabled: ops ? flag(ops.orderingEnabled) : true,
+      autoAccept: flag(ops?.autoAccept),
+      requirePhone: flag(ops?.requirePhone),
+      welcomeMessage: String(ops?.welcomeMessage || ""),
+      currency: String(ops?.currency || "INR"),
+      taxPercent: ops ? num(ops.taxHundredths) / 100 : 0,
+      servicePercent: ops ? num(ops.serviceHundredths) / 100 : 0,
+      methods: String(ops?.paymentMethods || "cash,upi,card").split(",").map((item) => item.trim()).filter(Boolean),
+      upiId: String(ops?.upiId || ""),
+      upiName: String(ops?.upiName || ""),
+      wifiEnabled: flag(ops?.wifiEnabled),
+      wifiSsid: String(ops?.wifiSsid || ""),
+      wifiSecurity: ops?.wifiSecurity === "open" ? "open" : "wpa",
+      wifiPassword: String(ops?.wifiPassword || ""),
+      guestNotify: ops ? flag(ops.guestNotify) : true,
+      staffNotify: flag(ops?.staffNotify),
+      staffPhones: String(ops?.staffPhones || ""),
+      feedbackEnabled: ops ? flag(ops.feedbackEnabled) : true,
+      googleReviewUrl: String(ops?.googleReviewUrl || ""),
+    },
+    bill: {
+      businessName: String(bill?.businessName || profile?.clinicName || ""),
+      address: String(bill?.address || profile?.address || ""),
+      contact: String(bill?.contact || profile?.phone || ""),
+      taxId: String(bill?.taxId || ""),
+      terms: String(bill?.terms || ""),
+      taxes,
+    },
+    restaurant: {
+      name: String(profile?.clinicName || ""),
+      owner: String(profile?.clinicianName || ""),
+      phone: String(profile?.phone || ""),
+      email: String(profile?.email || ""),
+      address: String(profile?.address || ""),
+      whatsapp: String(profile?.whatsappNo || ""),
+      services: String(profile?.services || ""),
+    },
+    team: people.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || ""),
+      email: String(row.email || ""),
+      role: String(row.role || ""),
+      active: flag(row.isActive) || row.isActive == null,
+    })),
+    tables: tables.map((row) => ({
+      id: String(row.id),
+      name: String(row.name || "Table"),
+      area: String(row.area || ""),
+      staffId: row.assignedStaffId ? String(row.assignedStaffId) : "",
+    })),
+  });
+}
+
+async function changeSetup(who: Floor, request: Request): Promise<Response> {
+  if (!canAdmin(who.role)) return json(403, { ok: false, message: "Settings stay with the restaurant admin or manager." });
+  let body: Record<string, unknown>;
+  try {
+    body = await readBody(request, 2_000_000);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const action = String(body.action || "");
+  if (action === "save-restaurant" && who.role !== "resto_admin") {
+    return json(403, { ok: false, message: "Restaurant details stay with the owner." });
+  }
+  const {
+    saveOpsSettingsForTenant,
+    saveBillProfileForTenant,
+    saveFloorUserForTenant,
+    setFloorUserActiveForTenant,
+    deleteFloorUserForTenant,
+  } = await import("./restaurant-ops.server");
+  if (action === "save-ops") {
+    const result = await saveOpsSettingsForTenant(who.tenantId, body);
+    return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
+  }
+  if (action === "save-bill") {
+    const result = await saveBillProfileForTenant(who.tenantId, body);
+    return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
+  }
+  if (action === "save-staff") {
+    try {
+      const result = await saveFloorUserForTenant(who.tenantId, body);
+      return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "";
+      if (/Data truncated|Incorrect .* value/i.test(message)) {
+        return json(400, { ok: false, message: "Restart the app once so floor logins can be saved." });
+      }
+      return json(500, { ok: false, message: "That login could not be saved." });
+    }
+  }
+  if (action === "staff-active") {
+    const result = await setFloorUserActiveForTenant(who.tenantId, String(body.id || ""), body.active !== false);
+    return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
+  }
+  if (action === "delete-staff") {
+    const result = await deleteFloorUserForTenant(who.tenantId, String(body.id || ""));
+    return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
+  }
+  if (action === "save-restaurant") {
+    const name = String(body.name || "").trim().slice(0, 255);
+    if (!name) return json(400, { ok: false, message: "Type the restaurant name" });
+    const owner = String(body.owner || "").trim().slice(0, 255);
+    const phone = String(body.phone || "").trim().slice(0, 50);
+    const email = String(body.email || "").trim().slice(0, 255);
+    const address = String(body.address || "").trim().slice(0, 500);
+    const whatsapp = String(body.whatsapp || "").trim().slice(0, 50);
+    const services = String(body.services || "").trim().slice(0, 2000);
+    const db = await import("./db");
+    const updated = (await db.execute(
+      `UPDATE ClinicProfile SET clinicName = ?, clinicianName = ?, phone = ?, email = ?, address = ?, whatsappNo = ?, services = ?
+       WHERE tenantId = ?`,
+      [name, owner, phone, email, address, whatsapp, services, who.tenantId],
+    )) as { affectedRows?: number };
+    if (!updated?.affectedRows) {
+      await db.execute(
+        `INSERT INTO ClinicProfile (id, tenantId, clinicName, clinicianName, phone, practiceSize, email, address, whatsappNo, services)
+         VALUES (?, ?, ?, ?, ?, 'Team', ?, ?, ?, ?)`,
+        [crypto.randomUUID(), who.tenantId, name, owner || name, phone || "-", email, address, whatsapp, services],
+      );
+    }
+    return json(200, { ok: true });
+  }
+  return json(400, { ok: false, message: "Unknown settings action" });
 }
 
 async function adminSection(deps: FloorDeps, who: Floor, section: string): Promise<Response> {
@@ -640,15 +948,17 @@ async function adminItems(deps: FloorDeps, who: Floor, section: string) {
   }
   if (section === "orders") {
     const rows = await db.query<any>(
-      `SELECT orderNo, tableName, guestName, status, totalMinor, createdAt FROM RestaurantOrder
+      `SELECT id, orderNo, tableName, guestName, status FROM RestaurantOrder
        WHERE tenantId = ? AND status IN ('placed','accepted','preparing','ready','served')
        ORDER BY createdAt DESC LIMIT 60`,
       [tenantId],
     );
     return rows.map((row) => ({
+      id: String(row.id),
       title: `#${num(row.orderNo)} · ${row.tableName || "Counter"}`,
       subtitle: String(row.guestName || "Guest"),
       meta: String(row.status || ""),
+      kind: "order",
     }));
   }
   if (section === "requests") {
