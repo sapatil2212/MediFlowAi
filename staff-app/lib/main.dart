@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
 import 'floor.dart';
+import 'overlay_main.dart';
 import 'session_store.dart';
 import 'staff_api.dart';
 import 'ui/glass.dart';
@@ -12,6 +13,10 @@ import 'ui/welcome_page.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   FlutterForegroundTask.initCommunicationPort();
+  // overlayMain is the entry point for the call-alert overlay window.
+  // Keeping the reference here ensures the compiler does not tree-shake it.
+  // ignore: unused_local_variable
+  const overlayEntryPoint = overlayMain;
   runApp(const StaffApp());
 }
 

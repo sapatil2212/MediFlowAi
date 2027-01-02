@@ -1,21 +1,14 @@
 import 'dart:async';
 
-import 'package:audioplayers/audioplayers.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
-import 'package:flutter_local_notifications/flutter_local_notifications.dart';
-import 'package:vibration/vibration.dart';
-import 'package:wakelock_plus/wakelock_plus.dart';
+import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 
 import 'floor.dart';
 import 'staff_api.dart';
 
-const _channelId = 'waiter_calls_v1';
-const _notificationId = 4101;
-
-/// Runs inside the foreground service. It only ticks, so Android keeps the app
-/// process (and its polling) alive while the phone is locked or in a pocket.
+/// Runs inside the foreground service. It only ticks so Android keeps the app
+/// process alive while the screen is locked.
 @pragma('vm:entry-point')
 void waiterServiceCallback() {
   FlutterForegroundTask.setTaskHandler(_TickHandler());
@@ -27,15 +20,16 @@ class _TickHandler extends TaskHandler {
 
   @override
   void onRepeatEvent(DateTime timestamp) {
-    FlutterForegroundTask.sendDataToMain({'tick': timestamp.millisecondsSinceEpoch});
+    FlutterForegroundTask.sendDataToMain({
+      'tick': timestamp.millisecondsSinceEpoch,
+    });
   }
 
   @override
   Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {}
 }
 
-/// Watches for customers calling the waiter. A call rings and shows a pop-up
-/// until the waiter accepts it or closes it by hand.
+/// Polls for customer calls and shows the overlay pop-up when one arrives.
 class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
   CallAlertController({
     required this.api,
@@ -50,46 +44,39 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
   final VoidCallback onSessionEnded;
 
   late final FloorApi _floor = FloorApi(api, token);
-  final AudioPlayer _player = AudioPlayer();
-  final FlutterLocalNotificationsPlugin _notifications = FlutterLocalNotificationsPlugin();
 
   Timer? _timer;
+  StreamSubscription<dynamic>? _overlaySub;
   bool _polling = false;
-  bool _ringing = false;
-  bool _resumed = true;
   bool _started = false;
   bool _disposed = false;
+  bool _overlayVisible = false;
+  String? _currentOverlayId;
   final Set<String> _closedByHand = {};
 
   List<CallRequest> activeCalls = const [];
   List<CallRequest> openCalls = const [];
   List<CallRequest> alerts = const [];
-  bool get ringing => _ringing;
 
   Future<void> start() async {
     if (_started) return;
     _started = true;
     WidgetsBinding.instance.addObserver(this);
-    await _initNotifications();
+    _overlaySub = FlutterOverlayWindow.overlayListener.listen(_onOverlayMessage);
     await _startService();
     FlutterForegroundTask.addTaskDataCallback(_onServiceTick);
     _timer = Timer.periodic(const Duration(seconds: 3), (_) => poll());
+    await _requestOverlayPermission();
     unawaited(poll());
   }
 
-  Future<void> _initNotifications() async {
+  Future<void> _requestOverlayPermission() async {
     try {
-      await _notifications.initialize(
-        settings: const InitializationSettings(
-          android: AndroidInitializationSettings('@mipmap/ic_launcher'),
-        ),
-      );
-      final android = _notifications
-          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-      await android?.requestNotificationsPermission();
-      await android?.requestFullScreenIntentPermission();
-    } catch (error) {
-      debugPrint('notification setup failed: $error');
+      if (!await FlutterOverlayWindow.isPermissionGranted()) {
+        await FlutterOverlayWindow.requestPermission();
+      }
+    } catch (e) {
+      debugPrint('overlay permission: $e');
     }
   }
 
@@ -104,9 +91,10 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
       }
       FlutterForegroundTask.init(
         androidNotificationOptions: AndroidNotificationOptions(
-          channelId: 'waiter_service',
-          channelName: 'Waiter alerts running',
-          channelDescription: 'Keeps customer call alerts working while the phone is locked.',
+          channelId: 'waiter_service_v2',
+          channelName: 'BookMyTime Staff',
+          channelDescription:
+              'Keeps customer call alerts working while the phone is locked.',
           channelImportance: NotificationChannelImportance.LOW,
           priority: NotificationPriority.LOW,
         ),
@@ -119,13 +107,13 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
       );
       if (!await FlutterForegroundTask.isRunningService) {
         await FlutterForegroundTask.startService(
-          notificationTitle: 'BookMyTime Staff is on duty',
-          notificationText: 'Customer calls will alert you here.',
+          notificationTitle: 'BookMyTime Staff on duty',
+          notificationText: 'Watching for customer calls…',
           callback: waiterServiceCallback,
         );
       }
-    } catch (error) {
-      debugPrint('foreground service failed: $error');
+    } catch (e) {
+      debugPrint('foreground service: $e');
     }
   }
 
@@ -138,167 +126,144 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
       final all = await _floor.calls();
       if (_disposed) return;
       activeCalls = all;
-      openCalls = all.where((call) => call.status == 'open').toList();
-      final live = all.where((call) => call.alert).toList();
-      // A call the waiter closed by hand stays quiet. If it was answered by
-      // someone else, forget it so the set does not grow forever.
-      _closedByHand.removeWhere((id) => !live.any((call) => call.id == id));
-      alerts = live.where((call) => !_closedByHand.contains(call.id)).toList();
-      _applyRinging();
+      openCalls = all.where((c) => c.status == 'open').toList();
+      _closedByHand.removeWhere((id) => !all.any((c) => c.id == id));
+      alerts = all
+          .where((c) => c.alert && !_closedByHand.contains(c.id))
+          .toList();
+      await _applyOverlay();
       notifyListeners();
-    } on StaffApiException catch (error) {
-      if (error.message == 'Sign in again.' && !_disposed) onSessionEnded();
-      debugPrint('call poll: ${error.message}');
-    } catch (error) {
-      debugPrint('call poll failed: $error');
+    } on StaffApiException catch (e) {
+      if (e.message == 'Sign in again.' && !_disposed) onSessionEnded();
+      debugPrint('call poll: ${e.message}');
+    } catch (e) {
+      debugPrint('call poll failed: $e');
     } finally {
       _polling = false;
     }
   }
 
-  /// Waiter taps Accept. The call is answered for everyone, so every phone stops.
-  Future<void> accept(CallRequest call) async {
+  Future<void> _applyOverlay() async {
+    if (alerts.isEmpty) {
+      await _closeOverlay();
+      return;
+    }
+    final call = alerts.first;
+    // Already showing this call — just update the badge count if needed.
+    if (_overlayVisible && _currentOverlayId == call.id) return;
+    // Show/update overlay.
+    _currentOverlayId = call.id;
+    await _showOverlay(call, alerts.length - 1);
+  }
+
+  Future<void> _showOverlay(CallRequest call, int extraCount) async {
+    try {
+      final data = {
+        'id': call.id,
+        'table': call.table,
+        'type': call.type,
+        'note': call.note,
+        'more': extraCount,
+      };
+      if (_overlayVisible) {
+        // Update the existing overlay with new call data.
+        await FlutterOverlayWindow.shareData(data);
+        return;
+      }
+      if (!await FlutterOverlayWindow.isPermissionGranted()) return;
+      await FlutterOverlayWindow.showOverlay(
+        height: WindowSize.fullCover,
+        width: WindowSize.matchParent,
+        alignment: OverlayAlignment.center,
+        flag: OverlayFlag.defaultFlag,
+        overlayTitle: '${call.table} is calling',
+        overlayContent: call.label,
+        enableDrag: false,
+      );
+      _overlayVisible = true;
+      // Send data after a brief delay so the overlay engine is ready.
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      await FlutterOverlayWindow.shareData(data);
+    } catch (e) {
+      debugPrint('show overlay: $e');
+    }
+  }
+
+  Future<void> _closeOverlay() async {
+    if (!_overlayVisible) return;
+    _overlayVisible = false;
+    _currentOverlayId = null;
+    try {
+      if (await FlutterOverlayWindow.isActive()) {
+        await FlutterOverlayWindow.closeOverlay();
+      }
+    } catch (e) {
+      debugPrint('close overlay: $e');
+    }
+  }
+
+  /// Message coming back from the overlay window.
+  void _onOverlayMessage(dynamic message) {
+    if (message is! Map) return;
+    final action = message['action']?.toString();
+    final id = message['id']?.toString() ?? '';
+    if (action == 'accept') {
+      _overlayVisible = false;
+      _currentOverlayId = null;
+      final call = activeCalls.where((c) => c.id == id).firstOrNull;
+      if (call != null) unawaited(accept(call, fromOverlay: true));
+    } else if (action == 'close') {
+      _overlayVisible = false;
+      _currentOverlayId = null;
+      final call = activeCalls.where((c) => c.id == id).firstOrNull;
+      if (call != null) close(call);
+    }
+  }
+
+  /// Waiter taps Accept. Answers the call for everyone (all phones stop).
+  Future<void> accept(CallRequest call, {bool fromOverlay = false}) async {
     _closedByHand.add(call.id);
-    alerts = alerts.where((item) => item.id != call.id).toList();
-    _applyRinging();
+    alerts = alerts.where((c) => c.id != call.id).toList();
+    if (!fromOverlay) await _closeOverlay();
     notifyListeners();
     try {
       await _floor.setCall(call.id, 'acknowledged');
-    } on StaffApiException catch (error) {
-      debugPrint('accept failed: ${error.message}');
+    } on StaffApiException catch (e) {
+      debugPrint('accept failed: ${e.message}');
     }
     unawaited(poll());
   }
 
-  /// Waiter taps Close. This phone goes quiet; the call stays open for others.
+  /// Waiter taps Close. Silences this phone only; others can still answer.
   void close(CallRequest call) {
     _closedByHand.add(call.id);
-    alerts = alerts.where((item) => item.id != call.id).toList();
-    _applyRinging();
+    alerts = alerts.where((c) => c.id != call.id).toList();
+    unawaited(_closeOverlay());
     notifyListeners();
   }
 
   Future<void> resolve(CallRequest call) async {
     try {
       await _floor.setCall(call.id, 'resolved');
-    } on StaffApiException catch (error) {
-      debugPrint('resolve failed: ${error.message}');
+    } on StaffApiException catch (e) {
+      debugPrint('resolve failed: ${e.message}');
     }
     unawaited(poll());
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _resumed = state == AppLifecycleState.resumed;
-    if (_resumed) unawaited(poll());
-    _applyRinging();
-  }
-
-  void _applyRinging() {
-    final shouldRing = alerts.isNotEmpty;
-    if (!shouldRing) {
-      if (_ringing) unawaited(_stopRinging());
-      return;
-    }
-    if (!_ringing) {
-      _ringing = true;
-      unawaited(WakelockPlus.enable().catchError((_) {}));
-    }
-    unawaited(_syncOutput());
-  }
-
-  /// On screen the app rings and vibrates itself. Off screen the insistent
-  /// notification does it, so the two never play together.
-  Future<void> _syncOutput() async {
-    try {
-      if (_resumed) {
-        if (await Vibration.hasVibrator()) {
-          await Vibration.vibrate(pattern: [0, 700, 500, 700, 900], repeat: 0);
-        }
-        await _player.setReleaseMode(ReleaseMode.loop);
-        await _player.setAudioContext(
-          AudioContext(
-            android: const AudioContextAndroid(
-              usageType: AndroidUsageType.alarm,
-              contentType: AndroidContentType.sonification,
-              audioFocus: AndroidAudioFocus.gain,
-              stayAwake: true,
-            ),
-          ),
-        );
-        await _player.setVolume(1.0);
-        if (_player.state != PlayerState.playing) {
-          await _player.play(AssetSource('call_alarm.wav'));
-        }
-      } else {
-        await _player.pause();
-        await Vibration.cancel();
-      }
-    } catch (error) {
-      debugPrint('ring output failed: $error');
-    }
-    await _syncNotification();
-  }
-
-  Future<void> _stopRinging() async {
-    _ringing = false;
-    try {
-      await _player.stop();
-      await Vibration.cancel();
-      await WakelockPlus.disable();
-      await _notifications.cancel(id: _notificationId);
-    } catch (error) {
-      debugPrint('stop ringing failed: $error');
-    }
-  }
-  /// With the app off-screen, a full-screen notification brings the pop-up up
-  /// over the lock screen. On screen, the in-app pop-up does that instead.
-  Future<void> _syncNotification() async {
-    try {
-      if (_resumed) {
-        await _notifications.cancel(id: _notificationId);
-        return;
-      }
-      final first = alerts.first;
-      final more = alerts.length > 1 ? ' (+${alerts.length - 1} more)' : '';
-      await _notifications.show(
-        id: _notificationId,
-        title: '${first.table} is calling the waiter$more',
-        body: 'Tap to open and accept.',
-        notificationDetails: NotificationDetails(
-          android: AndroidNotificationDetails(
-            _channelId,
-            'Customer calls',
-            channelDescription: 'Rings until a waiter accepts the call.',
-            importance: Importance.max,
-            priority: Priority.max,
-            category: AndroidNotificationCategory.alarm,
-            fullScreenIntent: true,
-            ongoing: true,
-            autoCancel: false,
-            playSound: true,
-            sound: const RawResourceAndroidNotificationSound('call_alarm'),
-            audioAttributesUsage: AudioAttributesUsage.alarm,
-            enableVibration: true,
-            vibrationPattern: Int64List.fromList([0, 700, 500, 700, 900]),
-            additionalFlags: Int32List.fromList([4]),
-            onlyAlertOnce: false,
-          ),
-        ),
-      );
-    } catch (error) {
-      debugPrint('call notification failed: $error');
-    }
+    if (state == AppLifecycleState.resumed) unawaited(poll());
   }
 
   @override
   void dispose() {
     _disposed = true;
     _timer?.cancel();
+    _overlaySub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     FlutterForegroundTask.removeTaskDataCallback(_onServiceTick);
-    unawaited(_stopRinging());
-    unawaited(_player.dispose());
+    unawaited(_closeOverlay());
     unawaited(_stopService());
     super.dispose();
   }
@@ -308,8 +273,8 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
       if (await FlutterForegroundTask.isRunningService) {
         await FlutterForegroundTask.stopService();
       }
-    } catch (error) {
-      debugPrint('stop service failed: $error');
+    } catch (e) {
+      debugPrint('stop service: $e');
     }
   }
 }

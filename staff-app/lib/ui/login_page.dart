@@ -72,7 +72,7 @@ class _LoginPageState extends State<LoginPage> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           const Text(
-                            'Staff sign in',
+                            'Restaurant staff sign in',
                             style: TextStyle(
                               fontSize: 28,
                               fontWeight: FontWeight.w900,
@@ -81,7 +81,7 @@ class _LoginPageState extends State<LoginPage> {
                           ),
                           const SizedBox(height: 6),
                           const Text(
-                            'Use the same email or phone and password you use for BookMyTime.',
+                            'Waiter, manager, or floor login for your restaurant. Clinic accounts cannot sign in here.',
                             style: TextStyle(fontSize: 14.5, height: 1.4, color: Palette.muted),
                           ),
                           const SizedBox(height: 22),

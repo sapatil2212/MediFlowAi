@@ -4,7 +4,6 @@ import '../../call_alert.dart';
 import '../../floor.dart';
 import '../../staff_api.dart';
 import '../glass.dart';
-import 'call_alert_overlay.dart';
 import 'home_page.dart';
 import 'kitchen_page.dart';
 import 'menu_page.dart';
@@ -73,9 +72,7 @@ class _WaiterShellState extends State<WaiterShell> {
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        Scaffold(
+    return Scaffold(
           extendBody: true,
           body: AuroraBackground(
             child: IndexedStack(
@@ -114,10 +111,7 @@ class _WaiterShellState extends State<WaiterShell> {
                     ),
             ),
           ),
-        ),
-        CallAlertOverlay(controller: _calls),
-      ],
-    );
+        );
   }
 }
 

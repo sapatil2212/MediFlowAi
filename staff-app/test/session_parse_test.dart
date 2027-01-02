@@ -18,6 +18,8 @@ void main() {
     expect(session.profile.roleLabel, 'Reception');
     expect(session.profile.clinicName, 'City Clinic');
     expect(session.profile.welcomeLine('City Clinic'), "You're signed in as reception at City Clinic.");
-    expect(signedInRoles.contains('admin'), isTrue);
+    expect(signedInRoles.contains('resto_waiter'), isTrue);
+    expect(signedInRoles.contains('admin'), isFalse);
+    expect(signedInRoles.contains('doctor'), isFalse);
   });
 }

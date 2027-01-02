@@ -3,8 +3,8 @@ import 'dart:io';
 
 const bookMyTimeOrigin = 'https://bookmytime.tech';
 
-/// Accounts the website login accepts. The app uses those same rows.
-const signedInRoles = {'admin', 'reception', 'doctor', 'location'};
+/// Accounts this app accepts: restaurant waiter, manager, and floor staff.
+const signedInRoles = {'resto_waiter', 'resto_manager', 'resto_floor'};
 
 class StaffProfile {
   const StaffProfile({
@@ -156,7 +156,9 @@ class StaffApi {
     }
     final profile = StaffProfile.fromJson(Map<String, Object?>.from(user));
     if (!signedInRoles.contains(profile.role)) {
-      throw StaffApiException('This account cannot sign in on the staff app.');
+      throw StaffApiException(
+        'This app is only for restaurant staff. Sign in with a waiter, manager, or floor account.',
+      );
     }
     return StaffSession(
       token: token,

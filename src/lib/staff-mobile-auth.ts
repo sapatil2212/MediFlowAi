@@ -12,6 +12,10 @@ import crypto from "crypto";
 const MOBILE_SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 4_000;
 const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
+const RESTAURANT_PROFESSION = "Restaurant and dining";
+const FLOOR_ROLES = new Set(["resto_waiter", "resto_manager", "resto_floor"]);
+const RESTAURANT_ONLY =
+  "This app is only for restaurant staff. Sign in with a waiter, manager, or floor account.";
 
 const LOGIN_PATH = "/api/staff/login";
 const SESSION_PATH = "/api/staff/session";
@@ -94,14 +98,7 @@ async function login(db: StaffDb, request: Request): Promise<Response> {
       }
       const blocked = ownerBlock(owner);
       if (blocked) return blocked;
-      const issued = await issueToken(db, "Session", "userId", owner.id);
-      clearAttempts(clientKey(request));
-      return json(200, {
-        ok: true,
-        token: issued.token,
-        expiresAt: issued.expiresAt,
-        user: userFromOwner(owner),
-      });
+      return json(403, { ok: false, message: RESTAURANT_ONLY });
     }
 
     const staff = await db.queryOne<any>(
@@ -125,7 +122,10 @@ async function login(db: StaffDb, request: Request): Promise<Response> {
       }
       const blocked = workspaceBlock(staff, "staff");
       if (blocked) return blocked;
-      const role = mobileStaffRole(staff.role);
+      const role = String(staff.role ?? "");
+      if (!FLOOR_ROLES.has(role) || String(staff.profession || "").trim() !== RESTAURANT_PROFESSION) {
+        return json(403, { ok: false, message: RESTAURANT_ONLY });
+      }
       const issued = await issueToken(db, "SubUserSession", "subUserId", staff.id);
       clearAttempts(clientKey(request));
       return json(200, {
@@ -166,23 +166,7 @@ async function login(db: StaffDb, request: Request): Promise<Response> {
       }
       const blocked = workspaceBlock(location, "location");
       if (blocked) return blocked;
-      const issued = await issueToken(db, "LocationSession", "locationId", location.id);
-      clearAttempts(clientKey(request));
-      return json(200, {
-        ok: true,
-        token: issued.token,
-        expiresAt: issued.expiresAt,
-        user: {
-          id: location.id,
-          name: location.name || "",
-          email: location.email || "",
-          phone: location.phone || null,
-          role: "location",
-          clinicName: location.clinicName || location.name || "",
-          profession: location.profession || null,
-          plan: location.subscriptionPlan || null,
-        } satisfies MobileUser,
-      });
+      return json(403, { ok: false, message: RESTAURANT_ONLY });
     }
 
     return json(401, { ok: false, message: "No account found with this email or phone number" });
@@ -206,15 +190,8 @@ async function currentSession(db: StaffDb, request: Request): Promise<Response> 
     [token, new Date()],
   );
   if (owner) {
-    if (owner.subscriptionStatus === "Cancelled" || isExpired(owner.subscriptionExpiresAt)) {
-      await db.execute("DELETE FROM Session WHERE token = ?", [token]);
-      return json(401, { ok: false, message: "Sign in again." });
-    }
-    return json(200, {
-      ok: true,
-      expiresAt: toIso(owner.expiresAt),
-      user: userFromOwner(owner),
-    });
+    await db.execute("DELETE FROM Session WHERE token = ?", [token]);
+    return json(401, { ok: false, message: "Sign in again." });
   }
 
   const staff = await db.queryOne<any>(
@@ -229,7 +206,12 @@ async function currentSession(db: StaffDb, request: Request): Promise<Response> 
     [token, new Date()],
   );
   if (staff) {
-    if (!staff.isActive || staff.subscriptionStatus === "Cancelled" || isExpired(staff.subscriptionExpiresAt)) {
+    if (
+      !staff.isActive ||
+      staff.subscriptionStatus === "Cancelled" ||
+      isExpired(staff.subscriptionExpiresAt) ||
+      !FLOOR_ROLES.has(String(staff.role ?? ""))
+    ) {
       await db.execute("DELETE FROM SubUserSession WHERE token = ?", [token]);
       return json(401, { ok: false, message: "Sign in again." });
     }
@@ -241,7 +223,7 @@ async function currentSession(db: StaffDb, request: Request): Promise<Response> 
         name: staff.name || "",
         email: staff.email || "",
         phone: staff.phone || null,
-        role: mobileStaffRole(staff.role),
+        role: String(staff.role),
         clinicName: staff.clinicName || "",
         profession: staff.profession || null,
         plan: staff.subscriptionPlan || null,
@@ -261,24 +243,8 @@ async function currentSession(db: StaffDb, request: Request): Promise<Response> 
     [token, new Date()],
   );
   if (location) {
-    if (!location.isActive || location.subscriptionStatus === "Cancelled" || isExpired(location.subscriptionExpiresAt)) {
-      await db.execute("DELETE FROM LocationSession WHERE token = ?", [token]);
-      return json(401, { ok: false, message: "Sign in again." });
-    }
-    return json(200, {
-      ok: true,
-      expiresAt: toIso(location.expiresAt),
-      user: {
-        id: location.id,
-        name: location.name || "",
-        email: location.email || "",
-        phone: location.phone || null,
-        role: "location",
-        clinicName: location.clinicName || location.name || "",
-        profession: location.profession || null,
-        plan: location.subscriptionPlan || null,
-      } satisfies MobileUser,
-    });
+    await db.execute("DELETE FROM LocationSession WHERE token = ?", [token]);
+    return json(401, { ok: false, message: "Sign in again." });
   }
 
   return json(401, { ok: false, message: "Sign in again." });
@@ -294,24 +260,10 @@ async function logout(db: StaffDb, request: Request): Promise<Response> {
   return json(200, { ok: true });
 }
 
-/** Keeps restaurant floor roles (resto_waiter, ...) so the app can open the waiter screens. */
+/** Restaurant floor roles the staff app accepts. */
 export function mobileStaffRole(role: unknown): string {
   const value = String(role ?? "");
-  if (value === "doctor" || value.startsWith("resto_")) return value;
-  return "reception";
-}
-
-function userFromOwner(row: any): MobileUser {
-  return {
-    id: row.id,
-    name: row.name || "",
-    email: row.email || "",
-    phone: row.phone || null,
-    role: "admin",
-    clinicName: row.clinicName || "",
-    profession: row.profession || null,
-    plan: row.subscriptionPlan || null,
-  };
+  return FLOOR_ROLES.has(value) ? value : "";
 }
 
 function ownerBlock(row: any): Response | null {
