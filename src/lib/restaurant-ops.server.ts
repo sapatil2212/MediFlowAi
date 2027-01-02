@@ -6,7 +6,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 
-import { createServerFn } from "@tanstack/react-start";
+import { createServerFn, createServerOnlyFn } from "@tanstack/react-start";
 
 import { execute, query, queryOne, withTransaction } from "./db";
 import { isRestaurantProfession } from "./restaurant-availability";
@@ -2200,7 +2200,7 @@ async function issueTableBill(table: TableRow, kind: BillKind, includeOrderId = 
 }
 
 /** One tap from the manager app: generate the open table bill and send it. */
-export async function generateOpenTableBill(tenantId: string, tableId: string) {
+export const generateOpenTableBill = createServerOnlyFn(async (tenantId: string, tableId: string) => {
   const row = await queryOne<any>(
     `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken, assignedStaffId
      FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1`,
@@ -2226,13 +2226,13 @@ export async function generateOpenTableBill(tenantId: string, tableId: string) {
     whatsapp: issued.whatsapp.state,
     orderNo: issued.bill.orderNos[0] ?? 0,
   };
-}
+});
 
 /** A walk-in bill: one amount, cash, taxes on, PDF on WhatsApp when a number is given. */
-export async function createQuickBillForTenant(
+export const createQuickBillForTenant = createServerOnlyFn(async (
   tenantId: string,
   input: { name: string; phone: string; amount: number },
-) {
+) => {
   try {
     const guestName = clip(input.name, 120).trim();
     if (!guestName) return { ok: false as const, error: "Enter the guest name" };
@@ -2315,7 +2315,7 @@ export async function createQuickBillForTenant(
   } catch (err) {
     return fail(err);
   }
-}
+});
 
 /** Shows the bill now, with no side effects. */
 export const previewGuestBillServerFn = createServerFn({ method: "GET" })
@@ -3238,10 +3238,10 @@ async function releaseTable(
 }
 
 /** Moves an order and runs the same guest texts and table follow-up as the dashboard. */
-export async function moveFloorOrderStatus(
+export const moveFloorOrderStatus = createServerOnlyFn(async (
   tenantId: string,
   data: { id: string; status: string; reason: string },
-): Promise<{ ok: true } | { ok: false; error: string; soldOut?: string[] }> {
+): Promise<{ ok: true } | { ok: false; error: string; soldOut?: string[] }> => {
   try {
     if (!isOrderStatus(data.status)) return { ok: false, error: "Unknown status" };
     const next = data.status;
@@ -3326,7 +3326,7 @@ export async function moveFloorOrderStatus(
     } catch (err) {
       return fail(err);
     }
-}
+});
 
 export const setOrderStatusServerFn = createServerFn({ method: "POST" })
   .validator((data: { id?: string; status?: string; reason?: string }) => ({
@@ -3713,11 +3713,11 @@ export const bulkCreateFloorTablesServerFn = createServerFn({ method: "POST" })
   });
 
 /** Changes a table's floor status or on/off switch, then calls the next waiting guest when it becomes free. */
-export async function setFloorTableState(
+export const setFloorTableState = createServerOnlyFn(async (
   tenantId: string,
   data: { id: string; status: string; hidden?: boolean },
   options?: { role?: string; locationId?: string | null },
-): Promise<{ ok: true; called: boolean } | { ok: false; error: string; soldOut?: string[] }> {
+): Promise<{ ok: true; called: boolean } | { ok: false; error: string; soldOut?: string[] }> => {
   try {
     const locationId = options?.locationId || "";
     const scopeSqlText = locationId ? " AND locationId = ?" : "";
@@ -3775,7 +3775,7 @@ export async function setFloorTableState(
   } catch (err) {
     return fail(err);
   }
-}
+});
 
 export const setFloorTableStatusServerFn = createServerFn({ method: "POST" })
   .validator((data: { id?: string; status?: string; hidden?: boolean }) => ({
@@ -3886,10 +3886,10 @@ export const resolveIdleTableServerFn = createServerFn({ method: "POST" })
     }
   });
 
-export async function addFloorTableForTenant(
+export const addFloorTableForTenant = createServerOnlyFn(async (
   tenantId: string,
   input: { name: string; seats: number; area: string },
-): Promise<{ ok: true; id: string } | { ok: false; error: string; soldOut?: string[] }> {
+): Promise<{ ok: true; id: string } | { ok: false; error: string; soldOut?: string[] }> => {
   try {
     const name = clip(input.name, 40).trim();
     if (!name) return { ok: false, error: "Enter a table name" };
@@ -3914,12 +3914,12 @@ export async function addFloorTableForTenant(
   } catch (err) {
     return fail(err);
   }
-}
+});
 
-export async function deleteFloorTableForTenant(
+export const deleteFloorTableForTenant = createServerOnlyFn(async (
   tenantId: string,
   id: string,
-): Promise<{ ok: true } | { ok: false; error: string; soldOut?: string[] }> {
+): Promise<{ ok: true } | { ok: false; error: string; soldOut?: string[] }> => {
   try {
     const active = await queryOne<any>(
       `SELECT COUNT(*) AS total FROM RestaurantOrder WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
@@ -3940,7 +3940,7 @@ export async function deleteFloorTableForTenant(
   } catch (err) {
     return fail(err);
   }
-}
+});
 
 export const deleteFloorTableServerFn = createServerFn({ method: "POST" })
   .validator((data: { id?: string }) => ({ id: String(data?.id ?? "") }))
