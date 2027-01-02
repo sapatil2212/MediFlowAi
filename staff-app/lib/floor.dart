@@ -56,6 +56,7 @@ class KitchenTicket {
     : id = _str(json['id']),
       orderNo = _int(json['orderNo']),
       table = _str(json['table']),
+      status = _str(json['status']),
       lane = _str(json['lane']),
       note = _str(json['note']),
       ageMinutes = _int(json['ageMinutes']),
@@ -65,6 +66,7 @@ class KitchenTicket {
   final String id;
   final int orderNo;
   final String table;
+  final String status;
   final String lane;
   final String note;
   final int ageMinutes;
@@ -81,6 +83,8 @@ class WaitTicket {
       status = _str(json['status']),
       partySize = _int(json['partySize']),
       tableName = _str(json['tableName']),
+      tableId = _str(json['tableId']),
+      whatsapp = _str(json['whatsapp']),
       createdAt = DateTime.tryParse(_str(json['createdAt'])),
       calledAt = DateTime.tryParse(_str(json['calledAt']));
 
@@ -91,8 +95,34 @@ class WaitTicket {
   final String status;
   final int partySize;
   final String tableName;
+  final String tableId;
+  final String whatsapp;
   final DateTime? createdAt;
   final DateTime? calledAt;
+}
+
+class WaitTable {
+  WaitTable(Map<String, Object?> json)
+    : id = _str(json['id']),
+      name = _str(json['name']),
+      seats = _int(json['seats']),
+      status = _str(json['status']);
+
+  final String id;
+  final String name;
+  final int seats;
+  final String status;
+}
+
+class WaitingData {
+  WaitingData(Map<String, Object?> json)
+    : joinUrl = _str(json['joinUrl']),
+      tables = _list(json['tables']).map(WaitTable.new).toList(),
+      tickets = _list(json['tickets']).map(WaitTicket.new).toList();
+
+  final String joinUrl;
+  final List<WaitTable> tables;
+  final List<WaitTicket> tickets;
 }
 
 class Dish {
@@ -229,8 +259,7 @@ class FloorApi {
   Future<TablesData> tables() async => TablesData(await _get('tables'));
   Future<List<KitchenTicket>> kitchen() async =>
       _list((await _get('kitchen'))['tickets']).map(KitchenTicket.new).toList();
-  Future<List<WaitTicket>> waiting() async =>
-      _list((await _get('waiting'))['tickets']).map(WaitTicket.new).toList();
+  Future<WaitingData> waiting() async => WaitingData(await _get('waiting'));
   Future<MenuData> menu() async => MenuData(await _get('menu'));
   Future<QrData> qr() async => QrData(await _get('qr'));
   Future<List<CallRequest>> calls() async =>
@@ -244,4 +273,127 @@ class FloorApi {
       body: {'id': id, 'status': status},
     );
   }
+
+  Future<void> _post(String route, Map<String, Object?> body) async {
+    await api.call('POST', '$_base/$route', token: token, body: body);
+  }
+
+  Future<String> _postNote(String route, Map<String, Object?> body) async {
+    final response = await api.call('POST', '$_base/$route', token: token, body: body);
+    return _str(response['message']);
+  }
+
+  Future<void> setTableStatus(String id, String status) =>
+      _post('tables', {'action': 'status', 'id': id, 'status': status});
+
+  Future<void> setTableEnabled(String id, bool enabled) =>
+      _post('tables', {'action': 'enabled', 'id': id, 'enabled': enabled});
+
+  Future<void> deleteTable(String id) => _post('tables', {'action': 'delete', 'id': id});
+
+  Future<void> addTable({required String name, required int seats, required String area}) =>
+      _post('tables', {'action': 'add', 'name': name, 'seats': seats, 'area': area});
+
+  Future<void> setOrderStatus(String id, String status, {String reason = ''}) =>
+      _post('kitchen', {'id': id, 'status': status, 'reason': reason});
+
+  Future<String> callNextGuest() => _postNote('waiting', {'action': 'next'});
+
+  Future<String> updateGuest({
+    required String id,
+    String? name,
+    String? phone,
+    int? partySize,
+    String? status,
+    String? tableId,
+  }) {
+    final body = <String, Object?>{'action': 'update', 'id': id};
+    if (name != null) body['name'] = name;
+    if (phone != null) body['phone'] = phone;
+    if (partySize != null) body['partySize'] = partySize;
+    if (status != null) body['status'] = status;
+    if (tableId != null) body['tableId'] = tableId;
+    return _postNote('waiting', body);
+  }
+
+  Future<String> deleteGuest(String id) => _postNote('waiting', {'action': 'delete', 'id': id});
+
+  Future<String> resendGuestWhatsApp(String id, {required bool joined}) => _postNote('waiting', {
+    'action': 'resend',
+    'id': id,
+    'kind': joined ? 'joined' : 'called',
+  });
+
+  Future<BillsData> bills() async => BillsData(await _get('bills'));
+
+  Future<BillResult> generateBill(String tableId) async =>
+      BillResult(await api.call('POST', '$_base/bills', token: token, body: {'tableId': tableId}));
+
+  Future<BillResult> quickBill({required String name, required String phone, required num amount}) async =>
+      BillResult(
+        await api.call('POST', '$_base/bills', token: token, body: {
+          'action': 'quick',
+          'name': name,
+          'phone': phone,
+          'amount': amount,
+        }),
+      );
+
+  Future<SalesData> sales() async => SalesData(await _get('sales'));
+}
+
+class OpenBill {
+  OpenBill(Map<String, Object?> json)
+    : tableId = _str(json['tableId']),
+      table = _str(json['table']),
+      area = _str(json['area']),
+      guest = _str(json['guest']),
+      orders = _int(json['orders']),
+      totalMinor = _int(json['totalMinor']),
+      dueMinor = _int(json['dueMinor']);
+
+  final String tableId;
+  final String table;
+  final String area;
+  final String guest;
+  final int orders;
+  final int totalMinor;
+  final int dueMinor;
+}
+
+class BillsData {
+  BillsData(Map<String, Object?> json)
+    : currency = _str(json['currency']).isEmpty ? 'INR' : _str(json['currency']),
+      bills = _list(json['bills']).map(OpenBill.new).toList();
+
+  final String currency;
+  final List<OpenBill> bills;
+}
+
+class BillResult {
+  BillResult(Map<String, Object?> json)
+    : table = _str(json['table']),
+      guest = _str(json['guest']),
+      orderNo = _int(json['orderNo']),
+      totalMinor = _int(json['totalMinor']),
+      currency = _str(json['currency']).isEmpty ? 'INR' : _str(json['currency']),
+      whatsapp = _str(json['whatsapp']);
+
+  final String table;
+  final String guest;
+  final int orderNo;
+  final int totalMinor;
+  final String currency;
+  final String whatsapp;
+}
+
+class SalesData {
+  SalesData(Map<String, Object?> json)
+    : currency = _str(json['currency']).isEmpty ? 'INR' : _str(json['currency']),
+      collectedMinor = _int(json['collectedMinor']),
+      payments = _int(json['payments']);
+
+  final String currency;
+  final int collectedMinor;
+  final int payments;
 }

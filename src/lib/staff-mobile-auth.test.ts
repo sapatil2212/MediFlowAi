@@ -108,11 +108,12 @@ describe("staff mobile sign-in", () => {
     expect(sessions).toHaveLength(0);
   });
 
-  it("refuses clinic owners and clinic staff", async () => {
+  it("signs in a clinic owner and a doctor", async () => {
     const hash = await bcrypt.hash(password, 4);
     const ownerDb = createDb({
       owner: {
         id: "owner-1",
+        tenantId: "clinic-1",
         name: "Swapnil",
         email: "owner@clinic.test",
         phone: "9111111111",
@@ -127,9 +128,9 @@ describe("staff mobile sign-in", () => {
     const owner = await createStaffMobileHandler(ownerDb.db)(
       request("/api/staff/login", { ip: "203.0.113.20", body: { username: "owner@clinic.test", password } }),
     );
-    expect(owner.status).toBe(403);
-    expect((await owner.json()).message).toMatch(/restaurant staff/);
-    expect(ownerDb.sessions).toHaveLength(0);
+    expect(owner.status).toBe(200);
+    expect((await owner.json()).user.role).toBe("admin");
+    expect(ownerDb.sessions).toHaveLength(1);
 
     const { db, sessions } = createDb({
       staff: {
@@ -137,6 +138,7 @@ describe("staff mobile sign-in", () => {
         name: "Dr A",
         email: "doc@clinic.test",
         role: "doctor",
+        doctorId: "d1",
         password: hash,
         isActive: 1,
         clinicName: "City Clinic",
@@ -147,8 +149,9 @@ describe("staff mobile sign-in", () => {
     const doctor = await createStaffMobileHandler(db)(
       request("/api/staff/login", { ip: "203.0.113.21", body: { username: "doc@clinic.test", password } }),
     );
-    expect(doctor.status).toBe(403);
-    expect(sessions).toHaveLength(0);
+    expect(doctor.status).toBe(200);
+    expect((await doctor.json()).user).toMatchObject({ role: "doctor", doctorId: "d1" });
+    expect(sessions).toHaveLength(1);
   });
 
   it("returns the same rejection the website shows for a wrong password or a closed account", async () => {

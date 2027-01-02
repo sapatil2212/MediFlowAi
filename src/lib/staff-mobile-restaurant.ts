@@ -11,6 +11,9 @@
  *   GET  /qr        table QR links
  *   GET  /calls     open customer calls (the app polls this for the alert)
  *   POST /calls     { id, status: "acknowledged" | "resolved" }
+ *   POST /tables    { action: "status"|"enabled"|"delete"|"add", ... }
+ *   POST /kitchen   { id, status, reason? }
+ *   POST /waiting   { action: "next"|"update"|"delete"|"resend", ... }
  */
 
 const PREFIX = "/api/staff/restaurant/";
@@ -60,10 +63,26 @@ export function createFloorHandler(deps: FloorDeps) {
             return json(200, { ok: true, ...(await qr(deps, who)) });
           case "calls":
             return json(200, { ok: true, ...(await calls(deps, who)) });
+          case "bills":
+            return await listBills(deps.db, who);
+          case "sales":
+            return await salesToday(deps.db, who);
         }
       }
       if (request.method === "POST" && route === "calls") {
         return await setCallStatus(deps.db, who, request);
+      }
+      if (request.method === "POST" && route === "tables") {
+        return await changeTable(who, request);
+      }
+      if (request.method === "POST" && route === "kitchen") {
+        return await changeKitchen(who, request);
+      }
+      if (request.method === "POST" && route === "waiting") {
+        return await changeWaiting(deps, who, request);
+      }
+      if (request.method === "POST" && route === "bills") {
+        return await changeBills(who, request);
       }
     } catch (error) {
       console.error("[StaffMobile] floor request failed:", route, error instanceof Error ? error.message : error);
@@ -105,7 +124,12 @@ async function resolveFloor(db: FloorDb, request: Request): Promise<Floor | Resp
      LIMIT 1`,
     [match[1].toLowerCase(), new Date()],
   );
-  if (!row || !row.isActive) return json(401, { ok: false, message: "Sign in again." });
+  if (!row) {
+    const owner = await resolveOwner(db, match[1].toLowerCase());
+    if (owner) return owner;
+    return json(401, { ok: false, message: "Sign in again." });
+  }
+  if (!row.isActive) return json(401, { ok: false, message: "Sign in again." });
   if (row.subscriptionStatus === "Cancelled" || row.subscriptionStatus === "PaymentPending") {
     return json(403, { ok: false, message: "This workspace is not active." });
   }
@@ -123,6 +147,26 @@ async function resolveFloor(db: FloorDb, request: Request): Promise<Floor | Resp
     name: String(row.name || ""),
     role: String(row.role),
     tenantId: String(row.tenantId),
+  };
+}
+
+async function resolveOwner(db: FloorDb, token: string): Promise<Floor | null> {
+  const row = await db.queryOne<any>(
+    `SELECT u.id, u.name, u.tenantId, u.profession, u.subscriptionStatus, u.subscriptionExpiresAt
+     FROM Session s
+     JOIN User u ON s.userId = u.id
+     WHERE s.token = ? AND s.expiresAt > ?
+     LIMIT 1`,
+    [token, new Date()],
+  );
+  if (!row || String(row.profession || "").trim() !== PROFESSION_RESTAURANT) return null;
+  if (row.subscriptionStatus === "Cancelled" || row.subscriptionStatus === "PaymentPending") return null;
+  if (row.subscriptionExpiresAt && new Date(row.subscriptionExpiresAt) < new Date()) return null;
+  return {
+    id: String(row.id),
+    name: String(row.name || ""),
+    role: "resto_admin",
+    tenantId: String(row.tenantId || row.id),
   };
 }
 
@@ -251,6 +295,13 @@ async function waiting(deps: FloorDeps, who: Floor) {
   }
   return {
     name: String(desk.name || ""),
+    joinUrl: String(desk.joinUrl || ""),
+    tables: (desk.tables ?? []).map((table: any) => ({
+      id: String(table.id),
+      name: String(table.name || ""),
+      seats: num(table.seats),
+      status: String(table.status || "available"),
+    })),
     tickets: (desk.tickets ?? []).map((ticket: any) => ({
       id: String(ticket.id),
       tokenNo: num(ticket.tokenNo),
@@ -259,6 +310,10 @@ async function waiting(deps: FloorDeps, who: Floor) {
       status: String(ticket.status || "waiting"),
       partySize: num(ticket.partySize),
       tableName: String(ticket.tableName || ""),
+      tableId: String(ticket.assignedTableId || ""),
+      whatsapp: String(
+        ticket.status === "waiting" || !ticket.waCalled ? ticket.waJoined || "" : ticket.waCalled || "",
+      ),
       createdAt: ticket.createdAt ?? null,
       calledAt: ticket.calledAt ?? null,
     })),
@@ -424,6 +479,193 @@ async function setCallStatus(db: FloorDb, who: Floor, request: Request): Promise
     return json(200, { ok: true, already: true });
   }
   return json(200, { ok: true });
+}
+
+async function readBody(request: Request): Promise<Record<string, unknown>> {
+  const text = await request.text();
+  if (text.length > 20_000) throw new Error("Request is too large.");
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Invalid request");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function listBills(db: FloorDb, who: Floor): Promise<Response> {
+  if (!canBill(who.role)) return json(403, { ok: false, message: "Bills are for the manager or the restaurant admin." });
+  const rows = await db.query<any>(
+    `SELECT t.id, t.name, t.area,
+            COUNT(o.id) AS orders,
+            COALESCE(SUM(o.totalMinor), 0) AS totalMinor,
+            COALESCE(SUM(o.paidMinor), 0) AS paidMinor,
+            SUBSTRING_INDEX(GROUP_CONCAT(NULLIF(o.guestName, '') ORDER BY o.createdAt DESC), ',', 1) AS guestName
+     FROM RestaurantTable t
+     JOIN RestaurantOrder o
+       ON o.tableId = t.id
+      AND o.tenantId COLLATE utf8mb4_unicode_ci = t.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE t.tenantId = ?
+       AND o.billedAt IS NULL
+       AND o.status IN ('placed','accepted','preparing','ready','served')
+     GROUP BY t.id, t.name, t.area
+     ORDER BY t.name`,
+    [who.tenantId],
+  );
+  return json(200, {
+    ok: true,
+    currency: await currencyFor(db, who.tenantId),
+    bills: rows.map((row) => ({
+      tableId: String(row.id),
+      table: String(row.name || "Table"),
+      area: String(row.area || ""),
+      guest: String(row.guestName || ""),
+      orders: num(row.orders),
+      totalMinor: num(row.totalMinor),
+      dueMinor: Math.max(0, num(row.totalMinor) - num(row.paidMinor)),
+    })),
+  });
+}
+
+async function salesToday(db: FloorDb, who: Floor): Promise<Response> {
+  if (who.role !== "resto_admin") {
+    return json(403, { ok: false, message: "Sales stay with the restaurant admin." });
+  }
+  const row = await db.queryOne<any>(
+    `SELECT COALESCE(SUM(amountMinor), 0) AS collected, COUNT(*) AS payments
+     FROM RestaurantOrderPayment
+     WHERE tenantId = ? AND refunded = 0 AND createdAt >= CURDATE()`,
+    [who.tenantId],
+  );
+  return json(200, {
+    ok: true,
+    currency: await currencyFor(db, who.tenantId),
+    collectedMinor: num(row?.collected),
+    payments: num(row?.payments),
+  });
+}
+
+async function changeBills(who: Floor, request: Request): Promise<Response> {
+  if (!canBill(who.role)) return json(403, { ok: false, message: "Bills are for the manager or the restaurant admin." });
+  let body: Record<string, unknown>;
+  try {
+    body = await readBody(request);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const { createQuickBillForTenant, generateOpenTableBill } = await import("./restaurant-ops.server");
+  if (body.action === "quick") {
+    const result = await createQuickBillForTenant(who.tenantId, {
+      name: typeof body.name === "string" ? body.name : "",
+      phone: typeof body.phone === "string" ? body.phone : "",
+      amount: Number(body.amount),
+    });
+    return result.ok ? json(200, { ...result }) : json(400, { ok: false, message: result.error });
+  }
+  const tableId = typeof body.tableId === "string" ? body.tableId : "";
+  if (!tableId) return json(400, { ok: false, message: "Choose a table" });
+  const result = await generateOpenTableBill(who.tenantId, tableId);
+  return result.ok ? json(200, { ...result }) : json(400, { ok: false, message: result.error });
+}
+
+function canBill(role: string): boolean {
+  return role === "resto_manager" || role === "resto_admin" || role === "resto_floor";
+}
+
+async function changeTable(who: Floor, request: Request): Promise<Response> {
+  let body: Record<string, unknown>;
+  try {
+    body = await readBody(request);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const { addFloorTableForTenant, deleteFloorTableForTenant, setFloorTableState } = await import(
+    "./restaurant-ops.server"
+  );
+  const action = String(body.action || "");
+  const id = typeof body.id === "string" ? body.id : "";
+  if (action === "add") {
+    const result = await addFloorTableForTenant(who.tenantId, {
+      name: typeof body.name === "string" ? body.name : "",
+      seats: Number(body.seats),
+      area: typeof body.area === "string" ? body.area : "",
+    });
+    return result.ok
+      ? json(200, { ok: true, id: result.id })
+      : json(400, { ok: false, message: result.error });
+  }
+  if (!id) return json(400, { ok: false, message: "Choose a table" });
+  if (action === "delete") {
+    const result = await deleteFloorTableForTenant(who.tenantId, id);
+    return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
+  }
+  if (action === "status" || action === "enabled") {
+    const result = await setFloorTableState(who.tenantId, {
+      id,
+      status: action === "status" && typeof body.status === "string" ? body.status : "",
+      hidden: action === "enabled" ? body.enabled !== true : undefined,
+    });
+    return result.ok ? json(200, { ok: true, called: result.called }) : json(400, { ok: false, message: result.error });
+  }
+  return json(400, { ok: false, message: "Unknown table action" });
+}
+
+async function changeKitchen(who: Floor, request: Request): Promise<Response> {
+  let body: Record<string, unknown>;
+  try {
+    body = await readBody(request);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const id = typeof body.id === "string" ? body.id : "";
+  const status = typeof body.status === "string" ? body.status : "";
+  const reason = typeof body.reason === "string" ? body.reason.slice(0, 300) : "";
+  if (!id || !status) return json(400, { ok: false, message: "Choose an order" });
+  const { moveFloorOrderStatus } = await import("./restaurant-ops.server");
+  const result = await moveFloorOrderStatus(who.tenantId, { id, status, reason });
+  return result.ok ? json(200, { ok: true }) : json(400, { ok: false, message: result.error });
+}
+
+async function changeWaiting(deps: FloorDeps, who: Floor, request: Request): Promise<Response> {
+  let body: Record<string, unknown>;
+  try {
+    body = await readBody(request);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const wait = await import("./restaurant-wait.impl");
+  const action = String(body.action || "");
+  const id = typeof body.id === "string" ? body.id : "";
+  try {
+    let message = "";
+    if (action === "next") {
+      const result = await wait.callNextWaitGuest(who.tenantId);
+      message = result.called ? "The next guest was called." : result.reason;
+    } else if (action === "delete") {
+      if (!id) return json(400, { ok: false, message: "Choose a guest" });
+      await wait.deleteWaitTicket(who.tenantId, id);
+      message = "Guest removed from the line.";
+    } else if (action === "resend") {
+      if (!id) return json(400, { ok: false, message: "Choose a guest" });
+      const kind = body.kind === "joined" ? "joined" : "called";
+      const result = await wait.resendWaitWhatsApp(who.tenantId, id, kind);
+      message = result.note;
+    } else if (action === "update") {
+      if (!id) return json(400, { ok: false, message: "Choose a guest" });
+      const patch: { name?: string; phone?: string; partySize?: number; status?: string; tableId?: string } = {};
+      if (typeof body.name === "string") patch.name = body.name;
+      if (typeof body.phone === "string") patch.phone = body.phone;
+      if (body.partySize != null) patch.partySize = Number(body.partySize);
+      if (typeof body.status === "string") patch.status = body.status;
+      if (typeof body.tableId === "string") patch.tableId = body.tableId;
+      const result = await wait.updateWaitTicket(who.tenantId, id, patch);
+      message = result.note;
+    } else {
+      return json(400, { ok: false, message: "Unknown waiting action" });
+    }
+    return json(200, { ok: true, message, ...(await waiting(deps, who)) });
+  } catch (error) {
+    if (error instanceof wait.WaitActionError) return json(400, { ok: false, message: error.message });
+    throw error;
+  }
 }
 
 function json(status: number, body: Record<string, unknown>): Response {

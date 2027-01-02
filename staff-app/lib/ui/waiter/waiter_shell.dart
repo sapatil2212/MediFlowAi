@@ -8,6 +8,7 @@ import 'home_page.dart';
 import 'kitchen_page.dart';
 import 'menu_page.dart';
 import 'more_page.dart';
+import 'profile_page.dart';
 import 'qr_page.dart';
 import 'tables_page.dart';
 import 'waiting_page.dart';
@@ -20,12 +21,14 @@ class WaiterShell extends StatefulWidget {
     required this.session,
     required this.onSignOut,
     required this.onSessionEnded,
+    required this.onProfile,
   });
 
   final StaffApi api;
   final StaffSession session;
   final Future<void> Function() onSignOut;
   final VoidCallback onSessionEnded;
+  final ValueChanged<StaffProfile> onProfile;
 
   @override
   State<WaiterShell> createState() => _WaiterShellState();
@@ -42,6 +45,23 @@ class _WaiterShellState extends State<WaiterShell> {
     onSessionEnded: widget.onSessionEnded,
   );
   int _index = 0;
+  final List<int> _history = [0];
+
+  void _selectTab(int index) {
+    if (index == _index) return;
+    setState(() {
+      _history.add(index);
+      _index = index;
+    });
+  }
+
+  void _backTab() {
+    if (_history.length < 2) return;
+    setState(() {
+      _history.removeLast();
+      _index = _history.last;
+    });
+  }
 
   @override
   void initState() {
@@ -58,21 +78,31 @@ class _WaiterShellState extends State<WaiterShell> {
   void _open(String destination) {
     final tab = _tabs.indexOf(destination);
     if (tab >= 0) {
-      setState(() => _index = tab);
+      _selectTab(tab);
       return;
     }
     final Widget page = switch (destination) {
       'menu' => MenuPage(api: _floor, onBack: () => Navigator.of(context).pop()),
+      'profile' => ProfilePage(
+        api: widget.api,
+        session: widget.session,
+        onUpdated: widget.onProfile,
+        onBack: () => Navigator.of(context).pop(),
+      ),
       _ => QrPage(api: _floor, onBack: () => Navigator.of(context).pop()),
     };
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => Scaffold(body: page)),
-    );
+    Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => Scaffold(body: page)));
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return PopScope(
+      canPop: _index == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _backTab();
+      },
+      child: Scaffold(
           extendBody: true,
           body: AuroraBackground(
             child: IndexedStack(
@@ -99,7 +129,7 @@ class _WaiterShellState extends State<WaiterShell> {
           ),
           bottomNavigationBar: _NavBar(
             index: _index,
-            onSelected: (value) => setState(() => _index = value),
+            onSelected: _selectTab,
             badge: ListenableBuilder(
               listenable: _calls,
               builder: (context, _) => _calls.openCalls.isEmpty
@@ -111,7 +141,8 @@ class _WaiterShellState extends State<WaiterShell> {
                     ),
             ),
           ),
-        );
+        ),
+    );
   }
 }
 

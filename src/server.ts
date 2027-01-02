@@ -85,7 +85,10 @@ export default {
       if (
         url.pathname === "/api/staff/login" ||
         url.pathname === "/api/staff/session" ||
-        url.pathname === "/api/staff/logout"
+        url.pathname === "/api/staff/logout" ||
+        url.pathname === "/api/staff/profile" ||
+        url.pathname === "/api/staff/profile/photo" ||
+        url.pathname === "/api/staff/profile/password"
       ) {
         const { handleStaffMobileRequest } = await import("./lib/staff-mobile-auth");
         return handleStaffMobileRequest(request);
@@ -94,6 +97,11 @@ export default {
       if (url.pathname.startsWith("/api/staff/restaurant/")) {
         const { handleFloorRequest } = await import("./lib/staff-mobile-restaurant");
         return handleFloorRequest(request);
+      }
+
+      if (url.pathname.startsWith("/api/staff/clinic/")) {
+        const { handleClinicRequest } = await import("./lib/staff-mobile-clinic");
+        return handleClinicRequest(request);
       }
 
       if (request.method === "GET" && url.pathname === "/api/public/queue/events") {

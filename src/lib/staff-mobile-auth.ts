@@ -13,13 +13,19 @@ const MOBILE_SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 4_000;
 const TOKEN_PATTERN = /^[a-f0-9]{64}$/;
 const RESTAURANT_PROFESSION = "Restaurant and dining";
+const HEALTHCARE_PROFESSION = "Healthcare and medical";
 const FLOOR_ROLES = new Set(["resto_waiter", "resto_manager", "resto_floor"]);
-const RESTAURANT_ONLY =
-  "This app is only for restaurant staff. Sign in with a waiter, manager, or floor account.";
+const CLINIC_ROLES = new Set(["doctor", "reception"]);
+const APP_ONLY =
+  "This app is for restaurant and clinic teams. This login belongs to another business.";
 
 const LOGIN_PATH = "/api/staff/login";
 const SESSION_PATH = "/api/staff/session";
 const LOGOUT_PATH = "/api/staff/logout";
+const PROFILE_PATH = "/api/staff/profile";
+const PHOTO_PATH = "/api/staff/profile/photo";
+const PASSWORD_PATH = "/api/staff/profile/password";
+const MAX_PHOTO_DATA_URI_LENGTH = Math.ceil((5 * 1024 * 1024 * 4) / 3) + 64;
 
 export type StaffDb = {
   queryOne: <T = any>(sql: string, params?: any[]) => Promise<T | null>;
@@ -37,6 +43,8 @@ type MobileUser = {
   clinicName: string;
   profession: string | null;
   plan: string | null;
+  photo: string | null;
+  doctorId: string | null;
 };
 
 export function createStaffMobileHandler(db: StaffDb) {
@@ -53,6 +61,18 @@ export function createStaffMobileHandler(db: StaffDb) {
     if (url.pathname === LOGOUT_PATH) {
       if (request.method !== "POST") return methodNotAllowed("POST");
       return logout(db, request);
+    }
+    if (url.pathname === PROFILE_PATH) {
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      return updateName(db, request);
+    }
+    if (url.pathname === PHOTO_PATH) {
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      return updatePhoto(db, request);
+    }
+    if (url.pathname === PASSWORD_PATH) {
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      return updatePassword(db, request);
     }
     return json(404, { ok: false, message: "Not found" });
   };
@@ -87,7 +107,7 @@ async function login(db: StaffDb, request: Request): Promise<Response> {
 
   try {
     const owner = await db.queryOne<any>(
-      `SELECT id, name, email, phone, password, clinicName, profession, subscriptionPlan,
+      `SELECT id, tenantId, name, email, phone, password, clinicName, profession, profilePhoto, subscriptionPlan,
               subscriptionStatus, subscriptionExpiresAt
        FROM User WHERE email = ? OR phone = ? LIMIT 1`,
       [username, username],
@@ -98,11 +118,20 @@ async function login(db: StaffDb, request: Request): Promise<Response> {
       }
       const blocked = ownerBlock(owner);
       if (blocked) return blocked;
-      return json(403, { ok: false, message: RESTAURANT_ONLY });
+      const role = mobileStaffRole("admin", owner.profession);
+      if (!role) return json(403, { ok: false, message: APP_ONLY });
+      const issued = await issueToken(db, "Session", "userId", owner.id);
+      clearAttempts(clientKey(request));
+      return json(200, {
+        ok: true,
+        token: issued.token,
+        expiresAt: issued.expiresAt,
+        user: asMobileUser({ ...owner, doctorId: null }, role),
+      });
     }
 
     const staff = await db.queryOne<any>(
-      `SELECT su.id, su.name, su.email, su.phone, su.role, su.password, su.isActive,
+      `SELECT su.id, su.tenantId, su.name, su.email, su.phone, su.role, su.doctorId, su.password, su.isActive, su.profilePhoto,
               u.clinicName, u.profession, u.subscriptionPlan, u.subscriptionStatus, u.subscriptionExpiresAt
        FROM SubUser su
        JOIN User u ON su.tenantId COLLATE utf8mb4_unicode_ci = u.tenantId COLLATE utf8mb4_unicode_ci
@@ -122,26 +151,15 @@ async function login(db: StaffDb, request: Request): Promise<Response> {
       }
       const blocked = workspaceBlock(staff, "staff");
       if (blocked) return blocked;
-      const role = String(staff.role ?? "");
-      if (!FLOOR_ROLES.has(role) || String(staff.profession || "").trim() !== RESTAURANT_PROFESSION) {
-        return json(403, { ok: false, message: RESTAURANT_ONLY });
-      }
+      const role = mobileStaffRole(staff.role, staff.profession);
+      if (!role) return json(403, { ok: false, message: APP_ONLY });
       const issued = await issueToken(db, "SubUserSession", "subUserId", staff.id);
       clearAttempts(clientKey(request));
       return json(200, {
         ok: true,
         token: issued.token,
         expiresAt: issued.expiresAt,
-        user: {
-          id: staff.id,
-          name: staff.name || "",
-          email: staff.email || "",
-          phone: staff.phone || null,
-          role,
-          clinicName: staff.clinicName || "",
-          profession: staff.profession || null,
-          plan: staff.subscriptionPlan || null,
-        } satisfies MobileUser,
+        user: asMobileUser(staff, role),
       });
     }
 
@@ -166,7 +184,7 @@ async function login(db: StaffDb, request: Request): Promise<Response> {
       }
       const blocked = workspaceBlock(location, "location");
       if (blocked) return blocked;
-      return json(403, { ok: false, message: RESTAURANT_ONLY });
+      return json(403, { ok: false, message: APP_ONLY });
     }
 
     return json(401, { ok: false, message: "No account found with this email or phone number" });
@@ -181,7 +199,7 @@ async function currentSession(db: StaffDb, request: Request): Promise<Response> 
   if (!token) return json(401, { ok: false, message: "Sign in again." });
 
   const owner = await db.queryOne<any>(
-    `SELECT u.id, u.name, u.email, u.phone, u.clinicName, u.profession, u.subscriptionPlan,
+    `SELECT u.id, u.tenantId, u.name, u.email, u.phone, u.clinicName, u.profession, u.profilePhoto, u.subscriptionPlan,
             u.subscriptionStatus, u.subscriptionExpiresAt, s.expiresAt
      FROM Session s
      JOIN User u ON s.userId = u.id
@@ -190,12 +208,25 @@ async function currentSession(db: StaffDb, request: Request): Promise<Response> 
     [token, new Date()],
   );
   if (owner) {
-    await db.execute("DELETE FROM Session WHERE token = ?", [token]);
-    return json(401, { ok: false, message: "Sign in again." });
+    const role = mobileStaffRole("admin", owner.profession);
+    if (
+      !role ||
+      owner.subscriptionStatus === "Cancelled" ||
+      owner.subscriptionStatus === "PaymentPending" ||
+      isExpired(owner.subscriptionExpiresAt)
+    ) {
+      await db.execute("DELETE FROM Session WHERE token = ?", [token]);
+      return json(401, { ok: false, message: "Sign in again." });
+    }
+    return json(200, {
+      ok: true,
+      expiresAt: toIso(owner.expiresAt),
+      user: asMobileUser(owner, role),
+    });
   }
 
   const staff = await db.queryOne<any>(
-    `SELECT su.id, su.name, su.email, su.phone, su.role, su.isActive,
+    `SELECT su.id, su.tenantId, su.name, su.email, su.phone, su.role, su.doctorId, su.isActive, su.profilePhoto,
             u.clinicName, u.profession, u.subscriptionPlan, u.subscriptionStatus, u.subscriptionExpiresAt,
             ss.expiresAt
      FROM SubUserSession ss
@@ -206,28 +237,15 @@ async function currentSession(db: StaffDb, request: Request): Promise<Response> 
     [token, new Date()],
   );
   if (staff) {
-    if (
-      !staff.isActive ||
-      staff.subscriptionStatus === "Cancelled" ||
-      isExpired(staff.subscriptionExpiresAt) ||
-      !FLOOR_ROLES.has(String(staff.role ?? ""))
-    ) {
+    const role = mobileStaffRole(staff.role, staff.profession);
+    if (!staff.isActive || !role || staff.subscriptionStatus === "Cancelled" || isExpired(staff.subscriptionExpiresAt)) {
       await db.execute("DELETE FROM SubUserSession WHERE token = ?", [token]);
       return json(401, { ok: false, message: "Sign in again." });
     }
     return json(200, {
       ok: true,
       expiresAt: toIso(staff.expiresAt),
-      user: {
-        id: staff.id,
-        name: staff.name || "",
-        email: staff.email || "",
-        phone: staff.phone || null,
-        role: String(staff.role),
-        clinicName: staff.clinicName || "",
-        profession: staff.profession || null,
-        plan: staff.subscriptionPlan || null,
-      } satisfies MobileUser,
+      user: asMobileUser(staff, role),
     });
   }
 
@@ -261,9 +279,15 @@ async function logout(db: StaffDb, request: Request): Promise<Response> {
 }
 
 /** Restaurant floor roles the staff app accepts. */
-export function mobileStaffRole(role: unknown): string {
+export function mobileStaffRole(role: unknown, profession?: unknown): string {
   const value = String(role ?? "");
-  return FLOOR_ROLES.has(value) ? value : "";
+  const business = String(profession ?? "").trim();
+  if (business === RESTAURANT_PROFESSION && FLOOR_ROLES.has(value)) return value;
+  if (business === HEALTHCARE_PROFESSION && CLINIC_ROLES.has(value)) return value;
+  if (value === "admin" && (business === RESTAURANT_PROFESSION || business === HEALTHCARE_PROFESSION)) {
+    return business === RESTAURANT_PROFESSION ? "resto_admin" : "admin";
+  }
+  return "";
 }
 
 function ownerBlock(row: any): Response | null {
@@ -362,6 +386,190 @@ function bearer(request: Request): string | null {
   if (!match) return null;
   const token = match[1].toLowerCase();
   return TOKEN_PATTERN.test(token) ? token : null;
+}
+
+async function loadFloorStaff(db: StaffDb, request: Request): Promise<any | Response> {
+  const token = bearer(request);
+  if (!token) return json(401, { ok: false, message: "Sign in again." });
+  const staff = await db.queryOne<any>(
+    `SELECT su.id, su.tenantId, su.name, su.email, su.phone, su.role, su.doctorId, su.password, su.isActive, su.profilePhoto,
+            u.clinicName, u.profession, u.subscriptionPlan, u.subscriptionStatus, u.subscriptionExpiresAt
+     FROM SubUserSession ss
+     JOIN SubUser su ON ss.subUserId = su.id
+     JOIN User u ON su.tenantId COLLATE utf8mb4_unicode_ci = u.tenantId COLLATE utf8mb4_unicode_ci
+     WHERE ss.token = ? AND ss.expiresAt > ?
+     LIMIT 1`,
+    [token, new Date()],
+  );
+  const owner = staff
+    ? null
+    : await db.queryOne<any>(
+        `SELECT u.id, u.tenantId, u.name, u.email, u.phone, u.password, u.profilePhoto, u.clinicName, u.profession,
+                u.subscriptionPlan, u.subscriptionStatus, u.subscriptionExpiresAt
+         FROM Session s
+         JOIN User u ON s.userId = u.id
+         WHERE s.token = ? AND s.expiresAt > ?
+         LIMIT 1`,
+        [token, new Date()],
+      );
+  const account = staff ?? (owner ? { ...owner, role: "admin", accountTable: "User", isActive: 1 } : null);
+  if (!account || !account.isActive || !mobileStaffRole(account.role, account.profession)) {
+    return json(401, { ok: false, message: "Sign in again." });
+  }
+  if (account.subscriptionStatus === "Cancelled" || account.subscriptionStatus === "PaymentPending") {
+    return json(403, { ok: false, message: "This workspace is not active." });
+  }
+  if (isExpired(account.subscriptionExpiresAt)) {
+    return json(403, { ok: false, message: "The clinic subscription has expired." });
+  }
+  account.appRole = mobileStaffRole(account.role, account.profession);
+  return account;
+}
+
+function asMobileUser(staff: any, role = String(staff.role || "")): MobileUser {
+  return {
+    id: String(staff.id),
+    name: staff.name || "",
+    email: staff.email || "",
+    phone: staff.phone || null,
+    role,
+    clinicName: staff.clinicName || "",
+    profession: staff.profession || null,
+    plan: staff.subscriptionPlan || null,
+    photo: staff.profilePhoto ? String(staff.profilePhoto) : null,
+    doctorId: staff.doctorId ? String(staff.doctorId) : null,
+  };
+}
+
+async function readObject(request: Request, maxBytes: number): Promise<Record<string, unknown>> {
+  const text = await request.text();
+  if (text.length > maxBytes) throw new Error("Request is too large.");
+  const parsed = JSON.parse(text);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid request");
+  return parsed as Record<string, unknown>;
+}
+
+async function updateName(db: StaffDb, request: Request): Promise<Response> {
+  const staff = await loadFloorStaff(db, request);
+  if (staff instanceof Response) return staff;
+  let body: Record<string, unknown>;
+  try {
+    body = await readObject(request, MAX_BODY_BYTES);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  if (name.length < 2 || name.length > 80) {
+    return json(400, { ok: false, message: "Enter a name between 2 and 80 characters." });
+  }
+  const saved = await writeAccount(db, staff, "name = ?", name);
+  if (saved) return saved;
+  staff.name = name;
+  return json(200, { ok: true, user: asMobileUser(staff, staff.appRole) });
+}
+
+async function updatePhoto(db: StaffDb, request: Request): Promise<Response> {
+  const staff = await loadFloorStaff(db, request);
+  if (staff instanceof Response) return staff;
+  let body: Record<string, unknown>;
+  try {
+    body = await readObject(request, MAX_PHOTO_DATA_URI_LENGTH + 2000);
+  } catch (error) {
+    const message = error instanceof Error && error.message === "Request is too large."
+      ? "File too large. Max 5MB."
+      : "Invalid request";
+    return json(400, { ok: false, message });
+  }
+  if (body.remove === true) {
+    const saved = await writeAccount(db, staff, "profilePhoto = ?", null);
+    if (saved) return saved;
+    staff.profilePhoto = null;
+    return json(200, { ok: true, user: asMobileUser(staff, staff.appRole) });
+  }
+  const dataUri = typeof body.base64 === "string" ? body.base64 : "";
+  if (!/^data:image\/(jpeg|png|webp);base64,/.test(dataUri)) {
+    return json(400, { ok: false, message: "Please upload a JPEG, PNG or WebP image." });
+  }
+  if (dataUri.length > MAX_PHOTO_DATA_URI_LENGTH) {
+    return json(400, { ok: false, message: "File too large. Max 5MB." });
+  }
+  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
+  const apiKey = process.env.CLOUDINARY_API_KEY;
+  const apiSecret = process.env.CLOUDINARY_API_SECRET;
+  if (!cloudName || !apiKey || !apiSecret) {
+    return json(500, { ok: false, message: "Photo upload is not set up on the server yet." });
+  }
+  const cloudinary = await import("cloudinary");
+  const cloud = cloudinary.v2;
+  cloud.config({ cloud_name: cloudName, api_key: apiKey, api_secret: apiSecret });
+  const uploaded = await cloud.uploader.upload(dataUri, {
+    folder: "bookmytime/profiles",
+    public_id: `profile_${staff.id}`,
+    overwrite: true,
+    transformation: [{ width: 400, height: 400, crop: "fill", gravity: "face" }],
+  });
+  const url = String(uploaded.secure_url || "");
+  if (!url || url.length > 500) {
+    return json(500, { ok: false, message: "The photo could not be saved." });
+  }
+  const saved = await writeAccount(db, staff, "profilePhoto = ?", url);
+  if (saved) return saved;
+  staff.profilePhoto = url;
+  return json(200, { ok: true, user: asMobileUser(staff, staff.appRole) });
+}
+
+async function updatePassword(db: StaffDb, request: Request): Promise<Response> {
+  const staff = await loadFloorStaff(db, request);
+  if (staff instanceof Response) return staff;
+  let body: Record<string, unknown>;
+  try {
+    body = await readObject(request, MAX_BODY_BYTES);
+  } catch {
+    return json(400, { ok: false, message: "Invalid request" });
+  }
+  const current = typeof body.currentPassword === "string" ? body.currentPassword : "";
+  const next = typeof body.newPassword === "string" ? body.newPassword : "";
+  const confirmation = typeof body.confirmation === "string" ? body.confirmation : "";
+  if (!current || !next) return json(400, { ok: false, message: "Enter the current password and a new one." });
+  if (next.length < 8) return json(400, { ok: false, message: "Password must be at least 8 characters." });
+  if (next !== confirmation) return json(400, { ok: false, message: "Passwords do not match." });
+  if (!(await passwordMatches(current, staff.password))) {
+    return json(400, { ok: false, message: "The current password is incorrect." });
+  }
+  const hash = await bcrypt.hash(next, 10);
+  const saved = await writeAccount(db, staff, "password = ?", hash);
+  if (saved) return saved;
+  return json(200, { ok: true });
+}
+
+function accountSql(staff: { accountTable?: string }, assignment: string): string {
+  const where =
+    staff.accountTable === "User"
+      ? "WHERE id COLLATE utf8mb4_unicode_ci = ?"
+      : "WHERE id COLLATE utf8mb4_unicode_ci = ? AND tenantId COLLATE utf8mb4_unicode_ci = ?";
+  const table = staff.accountTable === "User" ? "User" : "SubUser";
+  return `UPDATE ${table} SET ${assignment} ${where}`;
+}
+
+async function writeAccount(
+  db: StaffDb,
+  staff: { id: string; tenantId?: string; accountTable?: string },
+  assignment: string,
+  value: string | null,
+): Promise<Response | null> {
+  try {
+    const result = (await db.execute(
+      accountSql(staff, assignment),
+      staff.accountTable === "User" ? [value, staff.id] : [value, staff.id, staff.tenantId],
+    )) as { affectedRows?: number };
+    if (!result?.affectedRows) {
+      return json(400, { ok: false, message: "That account could not be updated." });
+    }
+    return null;
+  } catch (error) {
+    console.error("[StaffMobile] profile save failed:", error instanceof Error ? error.message : error);
+    return json(500, { ok: false, message: "Could not save that change. Try again." });
+  }
 }
 
 async function readJson(request: Request): Promise<{ username?: unknown; password?: unknown }> {

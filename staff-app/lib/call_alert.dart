@@ -1,35 +1,27 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
-import 'package:flutter_overlay_window/flutter_overlay_window.dart';
 
 import 'floor.dart';
 import 'staff_api.dart';
 
-/// Runs inside the foreground service. It only ticks so Android keeps the app
-/// process alive while the screen is locked.
-@pragma('vm:entry-point')
-void waiterServiceCallback() {
-  FlutterForegroundTask.setTaskHandler(_TickHandler());
-}
+const _alertChannel = MethodChannel('bookmytime.staff/call_alert');
 
-class _TickHandler extends TaskHandler {
-  @override
-  Future<void> onStart(DateTime timestamp, TaskStarter starter) async {}
-
-  @override
-  void onRepeatEvent(DateTime timestamp) {
-    FlutterForegroundTask.sendDataToMain({
-      'tick': timestamp.millisecondsSinceEpoch,
-    });
+/// Stops the native watcher. Call this on sign-out only. Do not call it when
+/// the waiter shell is disposed: swiping the app away disposes that widget,
+/// and the watcher has to keep running.
+Future<void> stopCallWatch() async {
+  try {
+    await _alertChannel.invokeMethod<void>('stop');
+  } catch (e) {
+    debugPrint('stop call watch: $e');
   }
-
-  @override
-  Future<void> onDestroy(DateTime timestamp, bool isTimeout) async {}
 }
 
-/// Polls for customer calls and shows the overlay pop-up when one arrives.
+/// Polls for customer calls while the app is open, and asks Android to keep
+/// watching after the app leaves the recent-apps list.
 class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
   CallAlertController({
     required this.api,
@@ -46,11 +38,11 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
   late final FloorApi _floor = FloorApi(api, token);
 
   Timer? _timer;
-  StreamSubscription<dynamic>? _overlaySub;
   bool _polling = false;
   bool _started = false;
   bool _disposed = false;
   bool _overlayVisible = false;
+  bool _askedOverlay = false;
   String? _currentOverlayId;
   final Set<String> _closedByHand = {};
 
@@ -62,25 +54,21 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
     if (_started) return;
     _started = true;
     WidgetsBinding.instance.addObserver(this);
-    _overlaySub = FlutterOverlayWindow.overlayListener.listen(_onOverlayMessage);
-    await _startService();
-    FlutterForegroundTask.addTaskDataCallback(_onServiceTick);
-    _timer = Timer.periodic(const Duration(seconds: 3), (_) => poll());
-    await _requestOverlayPermission();
+    _alertChannel.setMethodCallHandler(_onAlertAction);
+    await _preparePhone();
+    try {
+      await _alertChannel.invokeMethod<void>('watch', {
+        'token': token,
+        'origin': api.origin,
+      });
+    } catch (e) {
+      debugPrint('start call watch: $e');
+    }
+    _timer = Timer.periodic(const Duration(seconds: 8), (_) => poll());
     unawaited(poll());
   }
 
-  Future<void> _requestOverlayPermission() async {
-    try {
-      if (!await FlutterOverlayWindow.isPermissionGranted()) {
-        await FlutterOverlayWindow.requestPermission();
-      }
-    } catch (e) {
-      debugPrint('overlay permission: $e');
-    }
-  }
-
-  Future<void> _startService() async {
+  Future<void> _preparePhone() async {
     try {
       final permission = await FlutterForegroundTask.checkNotificationPermission();
       if (permission != NotificationPermission.granted) {
@@ -89,35 +77,10 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
       if (!await FlutterForegroundTask.isIgnoringBatteryOptimizations) {
         await FlutterForegroundTask.requestIgnoreBatteryOptimization();
       }
-      FlutterForegroundTask.init(
-        androidNotificationOptions: AndroidNotificationOptions(
-          channelId: 'waiter_service_v2',
-          channelName: 'BookMyTime Staff',
-          channelDescription:
-              'Keeps customer call alerts working while the phone is locked.',
-          channelImportance: NotificationChannelImportance.LOW,
-          priority: NotificationPriority.LOW,
-        ),
-        iosNotificationOptions: const IOSNotificationOptions(),
-        foregroundTaskOptions: ForegroundTaskOptions(
-          eventAction: ForegroundTaskEventAction.repeat(4000),
-          allowWakeLock: true,
-          allowWifiLock: true,
-        ),
-      );
-      if (!await FlutterForegroundTask.isRunningService) {
-        await FlutterForegroundTask.startService(
-          notificationTitle: 'BookMyTime Staff on duty',
-          notificationText: 'Watching for customer calls…',
-          callback: waiterServiceCallback,
-        );
-      }
     } catch (e) {
-      debugPrint('foreground service: $e');
+      debugPrint('duty permission: $e');
     }
   }
-
-  void _onServiceTick(Object data) => unawaited(poll());
 
   Future<void> poll() async {
     if (_polling || _disposed) return;
@@ -128,9 +91,7 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
       activeCalls = all;
       openCalls = all.where((c) => c.status == 'open').toList();
       _closedByHand.removeWhere((id) => !all.any((c) => c.id == id));
-      alerts = all
-          .where((c) => c.alert && !_closedByHand.contains(c.id))
-          .toList();
+      alerts = all.where((c) => c.alert && !_closedByHand.contains(c.id)).toList();
       await _applyOverlay();
       notifyListeners();
     } on StaffApiException catch (e) {
@@ -149,9 +110,7 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     final call = alerts.first;
-    // Already showing this call — just update the badge count if needed.
     if (_overlayVisible && _currentOverlayId == call.id) return;
-    // Show/update overlay.
     _currentOverlayId = call.id;
     await _showOverlay(call, alerts.length - 1);
   }
@@ -161,29 +120,17 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
       final data = {
         'id': call.id,
         'table': call.table,
-        'type': call.type,
+        'label': call.label,
         'note': call.note,
         'more': extraCount,
       };
       if (_overlayVisible) {
-        // Update the existing overlay with new call data.
-        await FlutterOverlayWindow.shareData(data);
+        await _alertChannel.invokeMethod<void>('show', data);
         return;
       }
-      if (!await FlutterOverlayWindow.isPermissionGranted()) return;
-      await FlutterOverlayWindow.showOverlay(
-        height: WindowSize.fullCover,
-        width: WindowSize.matchParent,
-        alignment: OverlayAlignment.center,
-        flag: OverlayFlag.defaultFlag,
-        overlayTitle: '${call.table} is calling',
-        overlayContent: call.label,
-        enableDrag: false,
-      );
+      if (!await _overlayAllowed()) return;
+      await _alertChannel.invokeMethod<void>('show', data);
       _overlayVisible = true;
-      // Send data after a brief delay so the overlay engine is ready.
-      await Future<void>.delayed(const Duration(milliseconds: 400));
-      await FlutterOverlayWindow.shareData(data);
     } catch (e) {
       debugPrint('show overlay: $e');
     }
@@ -194,29 +141,53 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
     _overlayVisible = false;
     _currentOverlayId = null;
     try {
-      if (await FlutterOverlayWindow.isActive()) {
-        await FlutterOverlayWindow.closeOverlay();
-      }
+      await _alertChannel.invokeMethod<void>('close');
     } catch (e) {
       debugPrint('close overlay: $e');
     }
   }
 
-  /// Message coming back from the overlay window.
-  void _onOverlayMessage(dynamic message) {
-    if (message is! Map) return;
-    final action = message['action']?.toString();
-    final id = message['id']?.toString() ?? '';
+  Future<void> _silence(String id) async {
+    if (id.isEmpty) return;
+    try {
+      await _alertChannel.invokeMethod<void>('silence', {'id': id});
+    } catch (e) {
+      debugPrint('silence call: $e');
+    }
+  }
+
+  Future<bool> _overlayAllowed() async {
+    try {
+      final allowed = await _alertChannel.invokeMethod<bool>('allowed');
+      if (allowed == true) return true;
+      if (!_askedOverlay) {
+        _askedOverlay = true;
+        await _alertChannel.invokeMethod<void>('request');
+      }
+    } catch (e) {
+      debugPrint('overlay permission: $e');
+    }
+    return false;
+  }
+
+  Future<void> _onAlertAction(MethodCall call) async {
+    if (call.method != 'action') return;
+    final data = call.arguments;
+    if (data is! Map) return;
+    final action = data['action']?.toString();
+    final id = data['id']?.toString() ?? '';
+    if (action == 'sessionEnded') {
+      if (!_disposed) onSessionEnded();
+      return;
+    }
+    _overlayVisible = false;
+    _currentOverlayId = null;
+    final match = activeCalls.where((item) => item.id == id).firstOrNull;
+    if (match == null) return;
     if (action == 'accept') {
-      _overlayVisible = false;
-      _currentOverlayId = null;
-      final call = activeCalls.where((c) => c.id == id).firstOrNull;
-      if (call != null) unawaited(accept(call, fromOverlay: true));
+      await accept(match, fromOverlay: true);
     } else if (action == 'close') {
-      _overlayVisible = false;
-      _currentOverlayId = null;
-      final call = activeCalls.where((c) => c.id == id).firstOrNull;
-      if (call != null) close(call);
+      close(match);
     }
   }
 
@@ -224,7 +195,10 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> accept(CallRequest call, {bool fromOverlay = false}) async {
     _closedByHand.add(call.id);
     alerts = alerts.where((c) => c.id != call.id).toList();
-    if (!fromOverlay) await _closeOverlay();
+    if (!fromOverlay) {
+      await _silence(call.id);
+      await _closeOverlay();
+    }
     notifyListeners();
     try {
       await _floor.setCall(call.id, 'acknowledged');
@@ -238,6 +212,7 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
   void close(CallRequest call) {
     _closedByHand.add(call.id);
     alerts = alerts.where((c) => c.id != call.id).toList();
+    unawaited(_silence(call.id));
     unawaited(_closeOverlay());
     notifyListeners();
   }
@@ -260,21 +235,8 @@ class CallAlertController extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     _disposed = true;
     _timer?.cancel();
-    _overlaySub?.cancel();
+    _alertChannel.setMethodCallHandler(null);
     WidgetsBinding.instance.removeObserver(this);
-    FlutterForegroundTask.removeTaskDataCallback(_onServiceTick);
-    unawaited(_closeOverlay());
-    unawaited(_stopService());
     super.dispose();
-  }
-
-  Future<void> _stopService() async {
-    try {
-      if (await FlutterForegroundTask.isRunningService) {
-        await FlutterForegroundTask.stopService();
-      }
-    } catch (e) {
-      debugPrint('stop service: $e');
-    }
   }
 }

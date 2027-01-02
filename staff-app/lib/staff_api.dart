@@ -1,10 +1,19 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 const bookMyTimeOrigin = 'https://bookmytime.tech';
 
-/// Accounts this app accepts: restaurant waiter, manager, and floor staff.
-const signedInRoles = {'resto_waiter', 'resto_manager', 'resto_floor'};
+/// Accounts this app accepts.
+const signedInRoles = {
+  'resto_waiter',
+  'resto_manager',
+  'resto_floor',
+  'resto_admin',
+  'admin',
+  'doctor',
+  'reception',
+};
 
 class StaffProfile {
   const StaffProfile({
@@ -16,6 +25,7 @@ class StaffProfile {
     this.clinicName,
     this.profession,
     this.plan,
+    this.photo,
   });
 
   final String id;
@@ -26,6 +36,7 @@ class StaffProfile {
   final String? clinicName;
   final String? profession;
   final String? plan;
+  final String? photo;
 
   String get roleLabel => switch (role) {
     'reception' => 'Reception',
@@ -52,6 +63,7 @@ class StaffProfile {
       clinicName: _filled(other.clinicName) ?? clinicName,
       profession: _filled(other.profession) ?? profession,
       plan: _filled(other.plan) ?? plan,
+      photo: other.photo ?? photo,
     );
   }
 
@@ -64,6 +76,7 @@ class StaffProfile {
     'clinicName': clinicName,
     'profession': profession,
     'plan': plan,
+    'photo': photo,
   };
 
   static StaffProfile fromJson(Map<String, Object?> json) {
@@ -76,6 +89,7 @@ class StaffProfile {
       clinicName: _filled(json['clinicName']?.toString()),
       profession: _filled(json['profession']?.toString()),
       plan: _filled(json['plan']?.toString() ?? json['subscriptionPlan']?.toString()),
+      photo: _filled(json['photo']?.toString()),
     );
   }
 }
@@ -157,7 +171,7 @@ class StaffApi {
     final profile = StaffProfile.fromJson(Map<String, Object?>.from(user));
     if (!signedInRoles.contains(profile.role)) {
       throw StaffApiException(
-        'This app is only for restaurant staff. Sign in with a waiter, manager, or floor account.',
+        'This app is for restaurant and clinic teams. This login is not one of those.',
       );
     }
     return StaffSession(
@@ -189,6 +203,54 @@ class StaffApi {
     }
   }
 
+  Future<StaffProfile> saveProfile({required String token, required String name}) async {
+    final response = await _send(
+      method: 'POST',
+      path: '/api/staff/profile',
+      token: token,
+      body: {'name': name},
+    );
+    return _profileFrom(response);
+  }
+
+  Future<StaffProfile> savePhoto({
+    required String token,
+    String? dataUri,
+    bool remove = false,
+  }) async {
+    final response = await _send(
+      method: 'POST',
+      path: '/api/staff/profile/photo',
+      token: token,
+      body: remove ? {'remove': true} : {'base64': dataUri ?? ''},
+    );
+    return _profileFrom(response);
+  }
+
+  Future<void> changePassword({
+    required String token,
+    required String currentPassword,
+    required String newPassword,
+    required String confirmation,
+  }) async {
+    await _send(
+      method: 'POST',
+      path: '/api/staff/profile/password',
+      token: token,
+      body: {
+        'currentPassword': currentPassword,
+        'newPassword': newPassword,
+        'confirmation': confirmation,
+      },
+    );
+  }
+
+  StaffProfile _profileFrom(Map<String, Object?> response) {
+    final user = response['user'];
+    if (user is! Map) throw StaffApiException('The profile did not come back. Try again.');
+    return StaffProfile.fromJson(Map<String, Object?>.from(user));
+  }
+
   /// Authenticated JSON call for the waiter screens.
   Future<Map<String, Object?>> call(
     String method,
@@ -204,6 +266,10 @@ class StaffApi {
     Map<String, Object?>? body,
   }) async {
     final client = _clientFactory();
+    final payload = body == null ? null : utf8.encode(jsonEncode(body));
+    final slow = payload != null && payload.length > 50000;
+    final limit = Duration(seconds: slow ? 45 : 12);
+    client.connectionTimeout = limit;
     try {
       final uri = Uri.parse('$origin$path');
       final request = method == 'GET' ? await client.getUrl(uri) : await client.postUrl(uri);
@@ -213,13 +279,15 @@ class StaffApi {
       }
       if (body != null) {
         request.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
-        request.add(utf8.encode(jsonEncode(body)));
+        request.add(payload!);
       }
-      final response = await request.close().timeout(const Duration(seconds: 25));
-      final text = await response.transform(utf8.decoder).join();
+      final response = await request.close().timeout(limit);
+      final text = await response.transform(utf8.decoder).join().timeout(limit);
       return _read(response.statusCode, text);
     } on StaffApiException {
       rethrow;
+    } on TimeoutException {
+      throw StaffApiException("We couldn't reach BookMyTime. Check the internet connection and try again.");
     } on SocketException {
       throw StaffApiException("We couldn't reach BookMyTime. Check the internet connection and try again.");
     } on HandshakeException {
@@ -234,7 +302,9 @@ class StaffApi {
   Map<String, Object?> _read(int status, String text) {
     if (text.trimLeft().startsWith('<')) {
       throw StaffApiException(
-        'BookMyTime is still missing the staff sign-in service. Update the server, then try again.',
+        path.contains('/profile')
+            ? 'Profile saving is not on the server yet. The website needs the latest update.'
+            : 'BookMyTime is still missing the staff sign-in service. Update the server, then try again.',
       );
     }
     Object? decoded;

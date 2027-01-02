@@ -1,22 +1,21 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
-import 'floor.dart';
-import 'overlay_main.dart';
+import 'call_alert.dart';
 import 'session_store.dart';
 import 'staff_api.dart';
+import 'ui/clinic/clinic_shell.dart';
 import 'ui/glass.dart';
 import 'ui/login_page.dart';
+import 'ui/manager/manager_shell.dart';
 import 'ui/waiter/waiter_shell.dart';
 import 'ui/welcome_page.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   FlutterForegroundTask.initCommunicationPort();
-  // overlayMain is the entry point for the call-alert overlay window.
-  // Keeping the reference here ensures the compiler does not tree-shake it.
-  // ignore: unused_local_variable
-  const overlayEntryPoint = overlayMain;
   runApp(const StaffApp());
 }
 
@@ -55,13 +54,22 @@ class _StaffGateState extends State<StaffGate> {
   }
 
   Future<void> _restore() async {
-    final saved = await widget.store.read();
+    StaffSession? saved;
+    try {
+      saved = await widget.store.read().timeout(const Duration(seconds: 4));
+    } catch (_) {
+      saved = null;
+    }
+    if (!mounted) return;
     if (saved == null) {
-      if (mounted) setState(() => _ready = true);
+      setState(() => _ready = true);
       return;
     }
     try {
-      final lookup = await widget.api.lookupCurrentUser(saved.token);
+      final lookup = await widget.api
+          .lookupCurrentUser(saved.token)
+          .timeout(const Duration(seconds: 8));
+      if (!mounted) return;
       if (lookup.signedOut) {
         await widget.store.clear();
         if (mounted) setState(() => _ready = true);
@@ -74,15 +82,15 @@ class _StaffGateState extends State<StaffGate> {
               expiresAt: lookup.expiresAt ?? saved.expiresAt,
               profile: saved.profile.merge(lookup.profile!),
             );
-      if (lookup.profile != null) await widget.store.write(session);
-      if (mounted) {
-        setState(() {
-          _session = session;
-          _ready = true;
-        });
+      if (lookup.profile != null) {
+        unawaited(widget.store.write(session));
       }
-    } on StaffApiException {
-      // Offline at launch: keep the saved session so alerts resume when the network returns.
+      setState(() {
+        _session = session;
+        _ready = true;
+      });
+    } catch (_) {
+      // A slow or failed check must not trap the waiter on the spinner.
       if (mounted) {
         setState(() {
           _session = saved;
@@ -98,6 +106,7 @@ class _StaffGateState extends State<StaffGate> {
   }
 
   Future<void> _signOut() async {
+    await stopCallWatch();
     final current = _session;
     if (current != null) await widget.api.signOut(current.token);
     await widget.store.clear();
@@ -106,6 +115,7 @@ class _StaffGateState extends State<StaffGate> {
 
   /// The server no longer accepts this session (expired, switched off, or signed out elsewhere).
   Future<void> _sessionEnded() async {
+    await stopCallWatch();
     await widget.store.clear();
     if (mounted && _session != null) setState(() => _session = null);
   }
@@ -123,15 +133,44 @@ class _StaffGateState extends State<StaffGate> {
     if (session == null) {
       return LoginPage(api: widget.api, onSignedIn: _signedIn);
     }
-    if (isFloorRole(session.profile.role)) {
+    final role = session.profile.role;
+    if (role == 'resto_waiter' || role == 'resto_floor') {
       return WaiterShell(
         key: ValueKey(session.token),
         api: widget.api,
         session: session,
         onSignOut: _signOut,
         onSessionEnded: _sessionEnded,
+        onProfile: _saveProfile,
+      );
+    }
+    if (role == 'resto_manager' || role == 'resto_admin') {
+      return ManagerShell(
+        key: ValueKey(session.token),
+        api: widget.api,
+        session: session,
+        sales: role == 'resto_admin',
+        onSignOut: _signOut,
+        onSessionEnded: _sessionEnded,
+        onProfile: _saveProfile,
+      );
+    }
+    if (role == 'admin' || role == 'doctor' || role == 'reception') {
+      return ClinicShell(
+        key: ValueKey(session.token),
+        api: widget.api,
+        session: session,
+        onSignOut: _signOut,
       );
     }
     return WelcomePage(session: session, onSignOut: _signOut);
+  }
+
+  void _saveProfile(StaffProfile profile) {
+    final current = _session;
+    if (current == null) return;
+    final next = StaffSession(token: current.token, expiresAt: current.expiresAt, profile: profile);
+    widget.store.write(next);
+    if (mounted) setState(() => _session = next);
   }
 }

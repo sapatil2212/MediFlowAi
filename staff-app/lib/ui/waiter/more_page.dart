@@ -21,7 +21,6 @@ class MorePage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final profile = session.profile;
     return SafeArea(
       bottom: false,
       child: ListView(
@@ -34,6 +33,14 @@ class MorePage extends StatelessWidget {
           const SizedBox(height: 4),
           const Text('Menu, QR codes and your account', style: TextStyle(color: Palette.muted)),
           const SizedBox(height: 18),
+          _Row(
+            icon: Icons.person_rounded,
+            color: Palette.violet,
+            title: 'Profile',
+            subtitle: session.profile.name.isEmpty ? 'Photo, name and password' : session.profile.name,
+            onTap: () => onOpen('profile'),
+          ),
+          const SizedBox(height: 12),
           _Row(
             icon: Icons.restaurant_menu_rounded,
             color: Palette.green,
@@ -60,23 +67,6 @@ class MorePage extends StatelessWidget {
                   ? 'No one is calling'
                   : '${calls.activeCalls.length} active',
               onTap: () => showCallsSheet(context, calls),
-            ),
-          ),
-          const SectionTitle('Your account'),
-          GlassCard(
-            child: Column(
-              children: [
-                _Info('Name', profile.name.isEmpty ? '—' : profile.name),
-                _Info('Role', switch (profile.role) {
-                  'resto_waiter' => 'Waiter',
-                  'resto_manager' => 'Manager',
-                  'resto_floor' => 'Floor staff',
-                  _ => profile.roleLabel,
-                }),
-                _Info('Email', profile.email.isEmpty ? '—' : profile.email),
-                _Info('Restaurant', profile.clinicName ?? '—'),
-                _Info('Session until', _when(session.expiresAt), last: true),
-              ],
             ),
           ),
           const SizedBox(height: 22),
@@ -116,14 +106,6 @@ class MorePage extends StatelessWidget {
       ),
     );
     if (leave == true) await onSignOut();
-  }
-
-  String _when(DateTime value) {
-    final local = value.toLocal();
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    final hour = local.hour % 12 == 0 ? 12 : local.hour % 12;
-    final minute = local.minute.toString().padLeft(2, '0');
-    return '${local.day} ${months[local.month - 1]}, $hour:$minute ${local.hour >= 12 ? 'pm' : 'am'}';
   }
 }
 
@@ -166,29 +148,3 @@ class _Row extends StatelessWidget {
   }
 }
 
-class _Info extends StatelessWidget {
-  const _Info(this.label, this.value, {this.last = false});
-
-  final String label;
-  final String value;
-  final bool last;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: EdgeInsets.only(bottom: last ? 0 : 12),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 108,
-            child: Text(label, style: const TextStyle(color: Palette.muted)),
-          ),
-          Expanded(
-            child: Text(value, style: const TextStyle(fontWeight: FontWeight.w600, height: 1.3)),
-          ),
-        ],
-      ),
-    );
-  }
-}

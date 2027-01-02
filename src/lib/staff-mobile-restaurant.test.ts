@@ -20,7 +20,7 @@ function post(path: string, body: unknown) {
 function setup(opts: { role?: string; profession?: string; requests?: any[]; affected?: number } = {}) {
   const updates: { sql: string; params: any[] }[] = [];
   const db: FloorDb = {
-    async queryOne(sql) {
+    async queryOne(sql: string, _params?: any[]): Promise<any> {
       if (sql.includes("FROM SubUserSession")) {
         return {
           id: "w1",

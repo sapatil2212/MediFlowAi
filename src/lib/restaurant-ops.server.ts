@@ -2199,6 +2199,124 @@ async function issueTableBill(table: TableRow, kind: BillKind, includeOrderId = 
   return { bill, currency: sent.currency, tableFreed, whatsapp: sent.whatsapp };
 }
 
+/** One tap from the manager app: generate the open table bill and send it. */
+export async function generateOpenTableBill(tenantId: string, tableId: string) {
+  const row = await queryOne<any>(
+    `SELECT id, tenantId, locationId, name, area, seatCapacity, state, floorStatus, qrToken, assignedStaffId
+     FROM RestaurantTable WHERE tenantId = ? AND id = ? LIMIT 1`,
+    [tenantId, tableId],
+  );
+  if (!row) return { ok: false as const, error: "Table not found" };
+  const table = mapTable(row);
+  if (table.state !== "active") return { ok: false as const, error: "That table is turned off" };
+  const issued = await issueTableBill(table, "generated");
+  if (!issued) {
+    return {
+      ok: false as const,
+      error: "There is no open order on this table, or its bill was already generated.",
+    };
+  }
+  return {
+    ok: true as const,
+    table: issued.bill.tableName,
+    guest: issued.bill.guestName,
+    totalMinor: issued.bill.totalMinor,
+    dueMinor: issued.bill.dueMinor,
+    currency: issued.currency,
+    whatsapp: issued.whatsapp.state,
+    orderNo: issued.bill.orderNos[0] ?? 0,
+  };
+}
+
+/** A walk-in bill: one amount, cash, taxes on, PDF on WhatsApp when a number is given. */
+export async function createQuickBillForTenant(
+  tenantId: string,
+  input: { name: string; phone: string; amount: number },
+) {
+  try {
+    const guestName = clip(input.name, 120).trim();
+    if (!guestName) return { ok: false as const, error: "Enter the guest name" };
+    const phoneText = input.phone.trim();
+    const phone = phoneText ? (normaliseMobile(phoneText) ?? "") : "";
+    if (phoneText && !phone) {
+      return { ok: false as const, error: "Enter a valid WhatsApp number, or leave it empty" };
+    }
+    const unit = majorToMinor(input.amount);
+    if (unit == null || unit <= 0) return { ok: false as const, error: "Enter an amount greater than zero" };
+    const settings = await loadSettings(tenantId);
+    if (!settings.methods.includes("cash")) {
+      return { ok: false as const, error: "Cash payments are turned off in QR Settings" };
+    }
+    const billProfile = await loadBillProfile(tenantId);
+    const priced = computeBill({
+      subtotalMinor: unit,
+      serviceHundredths: settings.serviceHundredths,
+      taxHundredths: settings.taxHundredths,
+      discountMinor: 0,
+      taxes: billProfile.taxes,
+    });
+    if (priced.totalMinor <= 0) return { ok: false as const, error: "The bill total must be more than zero" };
+    const id = randomUUID();
+    const orderNo = await withTransaction(async (conn) => {
+      await conn.query(
+        `INSERT INTO RestaurantOrderCounter (tenantId, lastNo) VALUES (?, 1)
+         ON DUPLICATE KEY UPDATE lastNo = lastNo + 1`,
+        [tenantId],
+      );
+      const counter = await conn.query(
+        "SELECT lastNo FROM RestaurantOrderCounter WHERE tenantId = ? LIMIT 1 FOR UPDATE",
+        [tenantId],
+      );
+      const no = asNumber(counter?.[0]?.lastNo);
+      if (no < 1) throw new FloorError("Could not number this bill");
+      const contactId = await rememberGuest(conn, tenantId, guestName, phone);
+      await conn.query(
+        `INSERT INTO RestaurantOrder
+          (id, tenantId, locationId, orderNo, trackingToken, tableId, tableName, source, service,
+           guestName, guestPhone, contactId, status, paymentStatus, subtotalMinor, serviceMinor,
+           taxMinor, discountMinor, totalMinor, paidMinor, kitchenNote, acceptedAt, completedAt, billedAt, createdAt)
+         VALUES (?, ?, NULL, ?, ?, NULL, '', 'staff', 'counter', ?, ?, ?, 'completed', 'paid', ?, ?, ?, 0, ?, ?, '', NOW(), NOW(), NOW(), NOW())`,
+        [
+          id,
+          tenantId,
+          no,
+          token(),
+          guestName,
+          phone,
+          contactId,
+          priced.subtotalMinor,
+          priced.serviceMinor,
+          priced.taxMinor,
+          priced.totalMinor,
+          priced.totalMinor,
+        ],
+      );
+      await conn.query(
+        `INSERT INTO RestaurantOrderLine
+          (id, orderId, tenantId, itemId, name, dietType, unitMinor, quantity, note, lineTotalMinor)
+         VALUES (?, ?, ?, NULL, 'Bill', 'veg', ?, 1, '', ?)`,
+        [randomUUID(), id, tenantId, unit, unit],
+      );
+      await conn.query(
+        `INSERT INTO RestaurantOrderPayment (id, orderId, tenantId, method, amountMinor, reference, refunded, createdAt)
+         VALUES (?, ?, ?, 'cash', ?, '', 0, NOW())`,
+        [randomUUID(), id, tenantId, priced.totalMinor],
+      );
+      return no;
+    });
+    const whatsapp = phone ? await notifyPaidBill(tenantId, id) : null;
+    return {
+      ok: true as const,
+      orderNo,
+      totalMinor: priced.totalMinor,
+      currency: settings.currency,
+      whatsapp: whatsapp?.state ?? "no_phone",
+    };
+  } catch (err) {
+    return fail(err);
+  }
+}
+
 /** Shows the bill now, with no side effects. */
 export const previewGuestBillServerFn = createServerFn({ method: "GET" })
   .validator((data: { token?: string }) => ({ token: String(data?.token ?? "") }))
@@ -3119,24 +3237,21 @@ async function releaseTable(
   );
 }
 
-export const setOrderStatusServerFn = createServerFn({ method: "POST" })
-  .validator((data: { id?: string; status?: string; reason?: string }) => ({
-    id: String(data?.id ?? ""),
-    status: String(data?.status ?? ""),
-    reason: clip(data?.reason, 300),
-  }))
-  .handler(async ({ data }) => {
-    try {
-      const session = await requireFloor("orders.write");
-      if (!isOrderStatus(data.status)) return { ok: false as const, error: "Unknown status" };
-      const next = data.status;
-      const moved = await withTransaction(async (conn) => {
-        const rows = await conn.query(
-          "SELECT * FROM RestaurantOrder WHERE tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
-          [session.tenantId, data.id],
-        );
-        const row = rows?.[0];
-        if (!row) throw new FloorError("Order not found");
+/** Moves an order and runs the same guest texts and table follow-up as the dashboard. */
+export async function moveFloorOrderStatus(
+  tenantId: string,
+  data: { id: string; status: string; reason: string },
+): Promise<{ ok: true } | { ok: false; error: string; soldOut?: string[] }> {
+  try {
+    if (!isOrderStatus(data.status)) return { ok: false, error: "Unknown status" };
+    const next = data.status;
+    const moved = await withTransaction(async (conn) => {
+      const rows = await conn.query(
+        "SELECT * FROM RestaurantOrder WHERE tenantId = ? AND id = ? LIMIT 1 FOR UPDATE",
+        [tenantId, data.id],
+      );
+      const row = rows?.[0];
+      if (!row) throw new FloorError("Order not found");
         const from = String(row.status) as OrderStatus;
         if (!canMoveOrder(from, next)) throw new FloorError("That status move is not allowed");
         if (next === "cancelled" && !data.reason)
@@ -3153,7 +3268,7 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
           sets.push("cancelReason = ?");
           params.push(data.reason);
         }
-        params.push(session.tenantId, data.id);
+        params.push(tenantId, data.id);
         await conn.query(
           `UPDATE RestaurantOrder SET ${sets.join(", ")} WHERE tenantId = ? AND id = ?`,
           params,
@@ -3161,7 +3276,7 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
         if (next === "completed" || next === "cancelled") {
           await releaseTable(
             conn,
-            session.tenantId,
+            tenantId,
             row.tableId ? String(row.tableId) : null,
             String(row.id),
           );
@@ -3193,21 +3308,36 @@ export const setOrderStatusServerFn = createServerFn({ method: "POST" })
         };
       });
       const event = guestEventForMove(moved.from, next);
-      if (event) await notifyOrder(session.tenantId, moved.order, event, data.reason);
-      if (next === "served") await settleTableIfPaid(session.tenantId, data.id);
+      if (event) await notifyOrder(tenantId, moved.order, event, data.reason);
+      if (next === "served") await settleTableIfPaid(tenantId, data.id);
       if ((next === "completed" || next === "cancelled") && moved.tableId) {
         const still = await queryOne<any>(
           `SELECT COUNT(*) AS total FROM RestaurantOrder
             WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
-          [session.tenantId, moved.tableId, ...ACTIVE_ORDER_STATUSES],
+          [tenantId, moved.tableId, ...ACTIVE_ORDER_STATUSES],
         );
         if (asNumber(still?.total) === 0) {
           const { completeTableGuests, seatNextGuest } = await import("./restaurant-wait.impl");
-          if (next === "completed") await completeTableGuests(session.tenantId, moved.tableId);
-          await seatNextGuest(session.tenantId);
+          if (next === "completed") await completeTableGuests(tenantId, moved.tableId);
+          await seatNextGuest(tenantId);
         }
       }
       return { ok: true as const };
+    } catch (err) {
+      return fail(err);
+    }
+}
+
+export const setOrderStatusServerFn = createServerFn({ method: "POST" })
+  .validator((data: { id?: string; status?: string; reason?: string }) => ({
+    id: String(data?.id ?? ""),
+    status: String(data?.status ?? ""),
+    reason: clip(data?.reason, 300),
+  }))
+  .handler(async ({ data }) => {
+    try {
+      const session = await requireFloor("orders.write");
+      return await moveFloorOrderStatus(session.tenantId, data);
     } catch (err) {
       return fail(err);
     }
@@ -3582,6 +3712,71 @@ export const bulkCreateFloorTablesServerFn = createServerFn({ method: "POST" })
     }
   });
 
+/** Changes a table's floor status or on/off switch, then calls the next waiting guest when it becomes free. */
+export async function setFloorTableState(
+  tenantId: string,
+  data: { id: string; status: string; hidden?: boolean },
+  options?: { role?: string; locationId?: string | null },
+): Promise<{ ok: true; called: boolean } | { ok: false; error: string; soldOut?: string[] }> {
+  try {
+    const locationId = options?.locationId || "";
+    const scopeSqlText = locationId ? " AND locationId = ?" : "";
+    const scopeParams = locationId ? [locationId] : [];
+    const table = await queryOne<any>(
+      `SELECT id, state, floorStatus FROM RestaurantTable WHERE tenantId = ? AND id = ? ${scopeSqlText} LIMIT 1`,
+      [tenantId, data.id, ...scopeParams],
+    );
+    if (!table) return { ok: false, error: "Table not found" };
+    if (data.hidden != null) {
+      if (data.hidden) {
+        const open = await queryOne<any>(
+          `SELECT COUNT(*) AS total FROM RestaurantOrder WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+          [tenantId, data.id, ...ACTIVE_ORDER_STATUSES],
+        );
+        if (asNumber(open?.total) > 0) {
+          return {
+            ok: false,
+            error: "This table has an open order. Close or move it before turning the table off.",
+          };
+        }
+      }
+      await execute("UPDATE RestaurantTable SET state = ? WHERE tenantId = ? AND id = ?", [
+        data.hidden ? "inactive" : "active",
+        tenantId,
+        data.id,
+      ]);
+    }
+    let freed = false;
+    if (data.status) {
+      if (!["available", "occupied", "reserved", "cleaning"].includes(data.status)) {
+        return { ok: false, error: "Unknown table status" };
+      }
+      if (options?.role && !floorAllows(options.role, "tables.status")) {
+        return { ok: false, error: "You cannot do that on this login" };
+      }
+      await execute("UPDATE RestaurantTable SET floorStatus = ? WHERE tenantId = ? AND id = ?", [
+        data.status,
+        tenantId,
+        data.id,
+      ]);
+      await ensureOrderColumns();
+      await execute(
+        "UPDATE RestaurantTable SET scanAt = NULL, idleWaitUntil = NULL WHERE tenantId = ? AND id = ?",
+        [tenantId, data.id],
+      );
+      freed = data.status === "available" && String(table.floorStatus) !== "available";
+    }
+    let called = false;
+    if (freed || (data.hidden === false && String(table.floorStatus) === "available")) {
+      const { seatNextGuest } = await import("./restaurant-wait.impl");
+      called = await seatNextGuest(tenantId);
+    }
+    return { ok: true, called };
+  } catch (err) {
+    return fail(err);
+  }
+}
+
 export const setFloorTableStatusServerFn = createServerFn({ method: "POST" })
   .validator((data: { id?: string; status?: string; hidden?: boolean }) => ({
     id: String(data?.id ?? ""),
@@ -3591,58 +3786,10 @@ export const setFloorTableStatusServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor(data.hidden == null ? "tables.status" : "tables.write");
-      const scope = scopeSql(session, "locationId");
-      const table = await queryOne<any>(
-        `SELECT id, state, floorStatus FROM RestaurantTable WHERE tenantId = ? AND id = ? ${scope.sql} LIMIT 1`,
-        [session.tenantId, data.id, ...scope.params],
-      );
-      if (!table) return { ok: false as const, error: "Table not found" };
-      if (data.hidden != null) {
-        if (data.hidden) {
-          const open = await queryOne<any>(
-            `SELECT COUNT(*) AS total FROM RestaurantOrder WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
-            [session.tenantId, data.id, ...ACTIVE_ORDER_STATUSES],
-          );
-          if (asNumber(open?.total) > 0) {
-            return {
-              ok: false as const,
-              error: "This table has an open order. Close or move it before turning the table off.",
-            };
-          }
-        }
-        await execute("UPDATE RestaurantTable SET state = ? WHERE tenantId = ? AND id = ?", [
-          data.hidden ? "inactive" : "active",
-          session.tenantId,
-          data.id,
-        ]);
-      }
-      let freed = false;
-      if (data.status) {
-        if (!["available", "occupied", "reserved", "cleaning"].includes(data.status)) {
-          return { ok: false as const, error: "Unknown table status" };
-        }
-        if (!floorAllows(session.role, "tables.status"))
-          return { ok: false as const, error: "You cannot do that on this login" };
-        await execute("UPDATE RestaurantTable SET floorStatus = ? WHERE tenantId = ? AND id = ?", [
-          data.status,
-          session.tenantId,
-          data.id,
-        ]);
-        // A status set by hand is staff's call: the no-order timer stops.
-        await ensureOrderColumns();
-        await execute(
-          "UPDATE RestaurantTable SET scanAt = NULL, idleWaitUntil = NULL WHERE tenantId = ? AND id = ?",
-          [session.tenantId, data.id],
-        );
-        freed = data.status === "available" && String(table.floorStatus) !== "available";
-      }
-      // A table made free (or switched back on while free) calls the next guest in line.
-      let called = false;
-      if (freed || (data.hidden === false && String(table.floorStatus) === "available")) {
-        const { seatNextGuest } = await import("./restaurant-wait.impl");
-        called = await seatNextGuest(session.tenantId);
-      }
-      return { ok: true as const, called };
+      return await setFloorTableState(session.tenantId, data, {
+        role: session.role,
+        locationId: session.locationId,
+      });
     } catch (err) {
       return fail(err);
     }
@@ -3739,30 +3886,68 @@ export const resolveIdleTableServerFn = createServerFn({ method: "POST" })
     }
   });
 
+export async function addFloorTableForTenant(
+  tenantId: string,
+  input: { name: string; seats: number; area: string },
+): Promise<{ ok: true; id: string } | { ok: false; error: string; soldOut?: string[] }> {
+  try {
+    const name = clip(input.name, 40).trim();
+    if (!name) return { ok: false, error: "Enter a table name" };
+    const seats = Number(input.seats);
+    if (!Number.isInteger(seats) || seats < 1 || seats > 100) {
+      return { ok: false, error: "Seats must be from 1 to 100" };
+    }
+    const area = clip(input.area, 30).trim() || "Main";
+    const id = randomUUID();
+    try {
+      await execute(
+        `INSERT INTO RestaurantTable
+          (id, tenantId, locationId, name, seatCapacity, area, displayOrder, state, qrToken, floorStatus, createdAt)
+         VALUES (?, ?, NULL, ?, ?, ?, 0, 'active', ?, 'available', NOW())`,
+        [id, tenantId, name, seats, area, token()],
+      );
+    } catch (err) {
+      if (isDup(err)) return { ok: false, error: "A table with that name already exists" };
+      throw err;
+    }
+    return { ok: true, id };
+  } catch (err) {
+    return fail(err);
+  }
+}
+
+export async function deleteFloorTableForTenant(
+  tenantId: string,
+  id: string,
+): Promise<{ ok: true } | { ok: false; error: string; soldOut?: string[] }> {
+  try {
+    const active = await queryOne<any>(
+      `SELECT COUNT(*) AS total FROM RestaurantOrder WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
+      [tenantId, id, ...ACTIVE_ORDER_STATUSES],
+    );
+    if (asNumber(active?.total) > 0) return { ok: false, error: "This table still has an open order" };
+    const booking = await queryOne<any>(
+      `SELECT COUNT(*) AS total FROM Appointment
+       WHERE tenantId = ? AND tableId = ? AND dateTime > ? AND status IN ('Pending','Confirmed','Seated','Completed')`,
+      [tenantId, id, new Date()],
+    );
+    if (asNumber(booking?.total) > 0) {
+      return { ok: false, error: "This table has an upcoming reservation" };
+    }
+    const result = await execute("DELETE FROM RestaurantTable WHERE tenantId = ? AND id = ?", [tenantId, id]);
+    if (result.affectedRows === 0) return { ok: false, error: "Table not found" };
+    return { ok: true };
+  } catch (err) {
+    return fail(err);
+  }
+}
+
 export const deleteFloorTableServerFn = createServerFn({ method: "POST" })
   .validator((data: { id?: string }) => ({ id: String(data?.id ?? "") }))
   .handler(async ({ data }) => {
     try {
       const session = await requireFloor("tables.write");
-      const active = await queryOne<any>(
-        `SELECT COUNT(*) AS total FROM RestaurantOrder WHERE tenantId = ? AND tableId = ? AND status IN (${ACTIVE_SQL})`,
-        [session.tenantId, data.id, ...ACTIVE_ORDER_STATUSES],
-      );
-      if (asNumber(active?.total) > 0)
-        return { ok: false as const, error: "This table still has an open order" };
-      const booking = await queryOne<any>(
-        `SELECT COUNT(*) AS total FROM Appointment
-         WHERE tenantId = ? AND tableId = ? AND dateTime > ? AND status IN ('Pending','Confirmed','Seated','Completed')`,
-        [session.tenantId, data.id, new Date()],
-      );
-      if (asNumber(booking?.total) > 0)
-        return { ok: false as const, error: "This table has an upcoming reservation" };
-      const result = await execute("DELETE FROM RestaurantTable WHERE tenantId = ? AND id = ?", [
-        session.tenantId,
-        data.id,
-      ]);
-      if (result.affectedRows === 0) return { ok: false as const, error: "Table not found" };
-      return { ok: true as const };
+      return await deleteFloorTableForTenant(session.tenantId, data.id);
     } catch (err) {
       return fail(err);
     }

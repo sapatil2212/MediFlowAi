@@ -15,6 +15,7 @@ class LiveScreen<T> extends StatefulWidget {
     required this.builder,
     this.active = true,
     this.interval = const Duration(seconds: 10),
+    this.reloadToken = 0,
     this.trailing,
     this.leading,
     this.header,
@@ -26,6 +27,7 @@ class LiveScreen<T> extends StatefulWidget {
   final List<Widget> Function(BuildContext context, T data) builder;
   final bool active;
   final Duration interval;
+  final int reloadToken;
   final Widget? trailing;
   final Widget? leading;
 
@@ -54,7 +56,9 @@ class _LiveScreenState<T> extends State<LiveScreen<T>> {
   @override
   void didUpdateWidget(covariant LiveScreen<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active && !oldWidget.active) _fetch();
+    if (widget.reloadToken != oldWidget.reloadToken || (widget.active && !oldWidget.active)) {
+      _fetch();
+    }
   }
 
   @override

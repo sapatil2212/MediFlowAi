@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../floor.dart';
+import '../../staff_api.dart';
 import '../glass.dart';
 import 'live_screen.dart';
 
@@ -48,6 +49,50 @@ class KitchenPage extends StatefulWidget {
 class _KitchenPageState extends State<KitchenPage> {
   static const _lanes = ['new', 'preparing', 'ready'];
   int _lane = 0;
+  int _reload = 0;
+  String? _busy;
+
+  Future<void> _move(KitchenTicket ticket, String status, {String reason = ''}) async {
+    if (_busy != null) return;
+    setState(() => _busy = ticket.id);
+    try {
+      await widget.api.setOrderStatus(ticket.id, status, reason: reason);
+      if (mounted) setState(() => _reload++);
+    } on StaffApiException catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error.message)));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = null);
+    }
+  }
+
+  Future<void> _cancel(KitchenTicket ticket) async {
+    final reason = TextEditingController();
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Cancel order #${ticket.orderNo}?'),
+        content: TextField(
+          controller: reason,
+          decoration: const InputDecoration(labelText: 'Reason'),
+          textCapitalization: TextCapitalization.sentences,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Keep')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            style: FilledButton.styleFrom(backgroundColor: Palette.red),
+            child: const Text('Cancel order'),
+          ),
+        ],
+      ),
+    );
+    final text = reason.text.trim();
+    reason.dispose();
+    if (yes != true) return;
+    await _move(ticket, 'cancelled', reason: text);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -55,6 +100,7 @@ class _KitchenPageState extends State<KitchenPage> {
       title: 'Kitchen',
       subtitle: 'What the kitchen is working on',
       active: widget.active,
+      reloadToken: _reload,
       interval: const Duration(seconds: 6),
       load: widget.api.kitchen,
       builder: (context, tickets) {
@@ -82,17 +128,39 @@ class _KitchenPageState extends State<KitchenPage> {
             )
           else
             for (final ticket in shown)
-              Padding(padding: const EdgeInsets.only(bottom: 12), child: _TicketCard(ticket: ticket)),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _TicketCard(
+                  ticket: ticket,
+                  busy: _busy == ticket.id,
+                  onAdvance: () => _move(ticket, _nextStatus(ticket)),
+                  onCancel: () => _cancel(ticket),
+                ),
+              ),
         ];
       },
     );
   }
+
+  String _nextStatus(KitchenTicket ticket) => switch (ticket.lane) {
+    'preparing' => 'ready',
+    'ready' => 'served',
+    _ => 'preparing',
+  };
 }
 
 class _TicketCard extends StatelessWidget {
-  const _TicketCard({required this.ticket});
+  const _TicketCard({
+    required this.ticket,
+    required this.busy,
+    required this.onAdvance,
+    required this.onCancel,
+  });
 
   final KitchenTicket ticket;
+  final bool busy;
+  final VoidCallback onAdvance;
+  final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -184,8 +252,37 @@ class _TicketCard extends StatelessWidget {
               padding: const EdgeInsets.only(top: 8),
               child: StatusPill(label: 'Delayed ${ticket.delayMinutes} min', color: Palette.red),
             ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton(
+                  onPressed: busy ? null : onAdvance,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: Palette.violet,
+                    minimumSize: const Size.fromHeight(44),
+                  ),
+                  child: busy
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                        )
+                      : Text(_advanceLabel(ticket)),
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(onPressed: busy ? null : onCancel, child: const Text('Cancel')),
+            ],
+          ),
         ],
       ),
     );
   }
+
+  String _advanceLabel(KitchenTicket ticket) => switch (ticket.lane) {
+    'preparing' => 'Ready',
+    'ready' => 'Mark served',
+    _ => 'Start cooking',
+  };
 }
